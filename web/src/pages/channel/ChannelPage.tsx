@@ -645,6 +645,14 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     setSelectedPluginSlot((prev) => (prev === slot ? null : slot));
   }, []);
 
+  const handlePluginLoaded = useCallback((slot: number) => {
+    setSelectedPluginSlot(slot);
+  }, []);
+
+  const handlePluginRemoved = useCallback((slot: number) => {
+    setSelectedPluginSlot((prev) => (prev === slot ? null : prev));
+  }, []);
+
   const handleToggleRackBypass = useCallback(
     (slot: number, currentlyBypassed: boolean) => {
       if (!wmsdStore || !strip) return;
@@ -705,7 +713,10 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     selectedPluginSlot,
     dsp: dspState,
     meterSnap,
+    wmsdStore,
     onSelectRackSlot: handleSelectRackSlot,
+    onPluginLoaded: handlePluginLoaded,
+    onPluginRemoved: handlePluginRemoved,
     onToggleRackBypass: handleToggleRackBypass,
     onToggleRackDisable: handleToggleRackDisable,
     onSelectTrack,
@@ -721,7 +732,10 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
       selectedPluginSlot,
       dsp: dspState,
       meterSnap,
+      wmsdStore,
       onSelectRackSlot: handleSelectRackSlot,
+      onPluginLoaded: handlePluginLoaded,
+      onPluginRemoved: handlePluginRemoved,
       onToggleRackBypass: handleToggleRackBypass,
       onToggleRackDisable: handleToggleRackDisable,
       onSelectTrack,

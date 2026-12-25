@@ -14,12 +14,13 @@ use yourremote_core::{
 use crate::cert::EphemeralTlsCert;
 use crate::lv1_assets::Lv1AssetStore;
 
-/// Per-connection client subscription state for meters and live WMSD change events.
+/// Per-connection client subscription state for meters, live WMSD events, and plugin RTA graph.
 #[derive(Debug, Default, Clone)]
 pub struct ClientSessionState {
     pub subscribed_tracks: Vec<TrackId>,
     pub use_ext_meters: bool,
     pub wmsd_subs: Vec<WmsdSubscription>,
+    pub plugin_graph_sub: Option<(TrackId, u8)>,
 }
 
 /// Filter an outgoing broadcast message for a specific client's live WMSD subscriptions.
@@ -368,6 +369,90 @@ impl AppState {
                 subs.truncate(64);
                 session.wmsd_subs = subs.clone();
                 self.update_client_wmsd_subs(client_id, subs);
+                Vec::new()
+            }
+            ClientReliableMsg::WmsdListAvailablePlugins {
+                req_id,
+                track,
+                slot,
+            } => {
+                let backend = Arc::clone(&self.backend);
+                let plugins = tokio::task::spawn_blocking(move || {
+                    backend.wmsd_list_available_plugins(track, slot)
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+                vec![ServerReliableMsg::WmsdAvailablePlugins {
+                    req_id,
+                    track,
+                    slot,
+                    plugins,
+                }]
+            }
+            ClientReliableMsg::WmsdLoadPlugin {
+                req_id,
+                track,
+                slot,
+                plugin_index,
+                plugin_name,
+            } => {
+                let backend = Arc::clone(&self.backend);
+                let res = tokio::task::spawn_blocking(move || {
+                    backend.wmsd_load_plugin(track, slot, plugin_index, &plugin_name)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("backend task failed: {e}")));
+                match res {
+                    Ok(()) => vec![ServerReliableMsg::WmsdRackOpResult {
+                        req_id,
+                        track,
+                        slot,
+                        ok: true,
+                        error: None,
+                    }],
+                    Err(err) => vec![ServerReliableMsg::WmsdRackOpResult {
+                        req_id,
+                        track,
+                        slot,
+                        ok: false,
+                        error: Some(err),
+                    }],
+                }
+            }
+            ClientReliableMsg::WmsdRemovePlugin {
+                req_id,
+                track,
+                slot,
+            } => {
+                let backend = Arc::clone(&self.backend);
+                let res =
+                    tokio::task::spawn_blocking(move || backend.wmsd_remove_plugin(track, slot))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("backend task failed: {e}")));
+                match res {
+                    Ok(()) => vec![ServerReliableMsg::WmsdRackOpResult {
+                        req_id,
+                        track,
+                        slot,
+                        ok: true,
+                        error: None,
+                    }],
+                    Err(err) => vec![ServerReliableMsg::WmsdRackOpResult {
+                        req_id,
+                        track,
+                        slot,
+                        ok: false,
+                        error: Some(err),
+                    }],
+                }
+            }
+            ClientReliableMsg::SubscribePluginGraph { track, slot } => {
+                session.plugin_graph_sub = match (track, slot) {
+                    (Some(t), Some(s)) if s < 8 => Some((t, s)),
+                    _ => None,
+                };
                 Vec::new()
             }
         }

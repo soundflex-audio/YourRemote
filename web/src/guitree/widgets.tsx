@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   formatParamDisplay,
   getNormalizedParamDefault,
@@ -1750,8 +1751,70 @@ export const RadioButtonWidget: GuiWidgetComponent = ({
 };
 
 // ---------------------------------------------------------------------------
-// 8. DynamicPopup & Popup
+// 8. DynamicPopup & Popup (Radix LV1 V17 flat dropdown with auto cascading submenus)
 // ---------------------------------------------------------------------------
+
+interface PopupOptionEntry {
+  idx: number;
+  label: string;
+  leafLabel: string;
+  imgId?: string;
+}
+
+interface PopupOptionGroup {
+  prefix: string | null;
+  entries: PopupOptionEntry[];
+}
+
+function buildPopupOptionGroups(
+  items: string[],
+  menuItemImages?: ReadonlyArray<string | undefined>,
+): PopupOptionGroup[] | null {
+  if (items.length <= 16) return null;
+
+  // Detect common hierarchical separator (` / `, `/`, `: `, ` - `) used by SoundGrid I/O & bank menus.
+  const separators = [' / ', '/', ': ', ' - '];
+  let bestSep: string | null = null;
+  let bestGroupCount = 0;
+  for (const sep of separators) {
+    const groups = new Set<string>();
+    let matched = 0;
+    for (const label of items) {
+      const pos = label.indexOf(sep);
+      if (pos > 0 && pos + sep.length < label.length) {
+        groups.add(label.slice(0, pos).trim());
+        matched++;
+      }
+    }
+    if (matched >= Math.ceil(items.length * 0.5) && groups.size >= 2 && groups.size < items.length) {
+      if (groups.size > bestGroupCount) {
+        bestGroupCount = groups.size;
+        bestSep = sep;
+      }
+    }
+  }
+  if (!bestSep) return null;
+
+  const order: Array<string | null> = [];
+  const byPrefix = new Map<string | null, PopupOptionEntry[]>();
+  for (let idx = 0; idx < items.length; idx++) {
+    const label = items[idx];
+    const pos = label.indexOf(bestSep);
+    const prefix = pos > 0 && pos + bestSep.length < label.length ? label.slice(0, pos).trim() : null;
+    const leafLabel = prefix ? label.slice(pos + bestSep.length).trim() : label;
+    let list = byPrefix.get(prefix);
+    if (!list) {
+      list = [];
+      byPrefix.set(prefix, list);
+      order.push(prefix);
+    }
+    list.push({ idx, label, leafLabel, imgId: menuItemImages?.[idx] });
+  }
+  return order.map((prefix) => ({
+    prefix,
+    entries: byPrefix.get(prefix)!,
+  }));
+}
 
 export const PopupWidget: GuiWidgetComponent = ({
   controller,
@@ -1759,33 +1822,12 @@ export const PopupWidget: GuiWidgetComponent = ({
   param,
   binding,
   resolveSprite,
-  viewRect,
   disabled,
   isFocused,
 }) => {
   const [open, setOpen] = useState(false);
   const [hovered, setHovered] = useState(false);
-  const rootRef = useRef<HTMLDivElement | null>(null);
   const val = binding.getValue(bindKey);
-
-  // Close popup on outside click or Escape
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
 
   const hostOptions = binding.getParamOptions?.(bindKey);
   const staticItems =
@@ -1879,16 +1921,58 @@ export const PopupWidget: GuiWidgetComponent = ({
           padding: '0 4px',
         };
 
-  const viewH = viewRect?.h ?? 600;
-  const viewW = viewRect?.w ?? 800;
-  const spaceBelow = viewH - (controller.rect.t + controller.rect.h);
-  const openUpward = spaceBelow < 160 && controller.rect.t > spaceBelow;
-  const menuMaxH = Math.max(96, Math.min(220, (openUpward ? controller.rect.t : spaceBelow) - 8));
-  const alignRight = controller.rect.l + 150 > viewW;
+  const selectIndex = (idx: number, label: string) => {
+    setOpen(false);
+    const next = items.length > 1 ? idx / (items.length - 1) : 0;
+    binding.setValue(bindKey, next);
+    binding.onAction?.(bindKey, { index: idx, label });
+  };
+
+  const groups = buildPopupOptionGroups(items, controller.menuItemImages);
+
+  const triggerBody = (
+    <div
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onClick={(e) => {
+        if (disabled) return;
+        e.stopPropagation();
+        if (items.length === 0) {
+          binding.onAction?.(bindKey, { openPopup: true });
+        }
+      }}
+      style={{
+        position: 'relative',
+        width: '100%',
+        height: '100%',
+      }}
+    >
+      <SpriteImg src={bgSrc ?? eraseSrc} />
+      {overlaySrc && <SpriteImg src={overlaySrc} />}
+      {showInlineText && (
+        <div
+          style={{
+            ...textBoxStyle,
+            ...fontStyleFromTextWin(tw, tw?.rect?.h ?? controller.rect.h),
+          }}
+        >
+          {bgSrc && eraseSrc && <SpriteImg src={eraseSrc} />}
+          <span style={{ position: 'relative', zIndex: 1 }}>{display}</span>
+        </div>
+      )}
+    </div>
+  );
+
+  if (items.length === 0 || disabled) {
+    return (
+      <div style={baseControlStyle(controller.rect, controller.zIndex, !disabled, disabled)}>
+        {triggerBody}
+      </div>
+    );
+  }
 
   return (
     <div
-      ref={rootRef}
       style={baseControlStyle(
         controller.rect,
         open ? controller.zIndex + 5000 : controller.zIndex,
@@ -1896,83 +1980,114 @@ export const PopupWidget: GuiWidgetComponent = ({
         disabled,
       )}
     >
-      <div
-        onPointerEnter={() => setHovered(true)}
-        onPointerLeave={() => setHovered(false)}
-        onClick={(e) => {
-          if (disabled) return;
-          e.stopPropagation();
-          if (items.length > 0) {
-            setOpen((v) => !v);
-          } else {
-            binding.onAction?.(bindKey, { openPopup: true });
-          }
-        }}
-        style={{
-          position: 'relative',
-          width: '100%',
-          height: '100%',
-        }}
-      >
-        <SpriteImg src={bgSrc ?? eraseSrc} />
-        {overlaySrc && <SpriteImg src={overlaySrc} />}
-        {showInlineText && (
-          <div
+      <DropdownMenu.Root modal={false} open={open} onOpenChange={setOpen}>
+        <DropdownMenu.Trigger asChild>{triggerBody}</DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            className="lv1-menu-content"
+            sideOffset={3}
+            align="start"
+            collisionPadding={8}
+            onClick={(e) => e.stopPropagation()}
             style={{
-              ...textBoxStyle,
-              ...fontStyleFromTextWin(tw, tw?.rect?.h ?? controller.rect.h),
+              minWidth: `${Math.max(controller.rect.w, 150)}px`,
+              maxHeight: '320px',
+              overflowY: 'auto',
+              zIndex: 10050,
             }}
           >
-            {bgSrc && eraseSrc && <SpriteImg src={eraseSrc} />}
-            <span style={{ position: 'relative', zIndex: 1 }}>{display}</span>
-          </div>
-        )}
-      </div>
-
-      {open && items.length > 0 && (
-        <div
-          className="lv1-menu-content"
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            position: 'absolute',
-            left: alignRight ? undefined : 0,
-            right: alignRight ? 0 : undefined,
-            top: openUpward ? undefined : `${controller.rect.h + 2}px`,
-            bottom: openUpward ? `${controller.rect.h + 2}px` : undefined,
-            minWidth: `${Math.max(controller.rect.w, 140)}px`,
-            maxHeight: `${menuMaxH}px`,
-            zIndex: 9999,
-          }}
-        >
-          {items.map((item, idx) => {
-            const itemImgId = controller.menuItemImages?.[idx];
-            const itemImgSrc = itemImgId ? resolveSprite(itemImgId) : undefined;
-            const isSelected = idx === activeIdx;
-            return (
-              <div
-                key={`${item}_${idx}`}
-                className={`lv1-menu-item lv1-popup-opt${isSelected ? ' is-current' : ''}`}
-                onClick={() => {
-                  setOpen(false);
-                  const next = items.length > 1 ? idx / (items.length - 1) : 0;
-                  binding.setValue(bindKey, next);
-                  binding.onAction?.(bindKey, { index: idx, label: item });
-                }}
-              >
-                {itemImgSrc && (
-                  <img
-                    src={itemImgSrc}
-                    alt=""
-                    draggable={false}
-                    style={{ height: '14px', width: 'auto', flexShrink: 0, pointerEvents: 'none' }}
-                  />
-                )}
-                <span className="lv1-menu-item-label">{item}</span>
-              </div>
-            );
-          })}
-        </div>
-      )}
+            {groups
+              ? groups.map((grp, gIdx) => {
+                  if (grp.prefix === null || grp.entries.length === 1) {
+                    return grp.entries.map((entry) => {
+                      const itemImgSrc = entry.imgId ? resolveSprite(entry.imgId) : undefined;
+                      const isSelected = entry.idx === activeIdx;
+                      return (
+                        <DropdownMenu.Item
+                          key={`${entry.label}_${entry.idx}`}
+                          className={`lv1-menu-item lv1-popup-opt${isSelected ? ' is-current' : ''}`}
+                          onSelect={() => selectIndex(entry.idx, entry.label)}
+                        >
+                          {itemImgSrc && (
+                            <img
+                              src={itemImgSrc}
+                              alt=""
+                              draggable={false}
+                              style={{ height: '14px', width: 'auto', flexShrink: 0, pointerEvents: 'none' }}
+                            />
+                          )}
+                          <span className="lv1-menu-item-label">{entry.label}</span>
+                        </DropdownMenu.Item>
+                      );
+                    });
+                  }
+                  const hasActiveChild = grp.entries.some((e) => e.idx === activeIdx);
+                  return (
+                    <DropdownMenu.Sub key={`grp_${grp.prefix}_${gIdx}`}>
+                      <DropdownMenu.SubTrigger
+                        className={`lv1-menu-item lv1-menu-subtrigger${hasActiveChild ? ' is-current' : ''}`}
+                      >
+                        <span className="lv1-menu-item-label">{grp.prefix}</span>
+                        <span className="lv1-menu-arrow">▸</span>
+                      </DropdownMenu.SubTrigger>
+                      <DropdownMenu.Portal>
+                        <DropdownMenu.SubContent
+                          className="lv1-menu-content"
+                          sideOffset={2}
+                          collisionPadding={8}
+                          style={{ maxHeight: '320px', overflowY: 'auto', zIndex: 10060 }}
+                        >
+                          {grp.entries.map((entry) => {
+                            const itemImgSrc = entry.imgId ? resolveSprite(entry.imgId) : undefined;
+                            const isSelected = entry.idx === activeIdx;
+                            return (
+                              <DropdownMenu.Item
+                                key={`${entry.label}_${entry.idx}`}
+                                className={`lv1-menu-item lv1-popup-opt${isSelected ? ' is-current' : ''}`}
+                                onSelect={() => selectIndex(entry.idx, entry.label)}
+                              >
+                                {itemImgSrc && (
+                                  <img
+                                    src={itemImgSrc}
+                                    alt=""
+                                    draggable={false}
+                                    style={{ height: '14px', width: 'auto', flexShrink: 0, pointerEvents: 'none' }}
+                                  />
+                                )}
+                                <span className="lv1-menu-item-label">{entry.leafLabel}</span>
+                              </DropdownMenu.Item>
+                            );
+                          })}
+                        </DropdownMenu.SubContent>
+                      </DropdownMenu.Portal>
+                    </DropdownMenu.Sub>
+                  );
+                })
+              : items.map((item, idx) => {
+                  const itemImgId = controller.menuItemImages?.[idx];
+                  const itemImgSrc = itemImgId ? resolveSprite(itemImgId) : undefined;
+                  const isSelected = idx === activeIdx;
+                  return (
+                    <DropdownMenu.Item
+                      key={`${item}_${idx}`}
+                      className={`lv1-menu-item lv1-popup-opt${isSelected ? ' is-current' : ''}`}
+                      onSelect={() => selectIndex(idx, item)}
+                    >
+                      {itemImgSrc && (
+                        <img
+                          src={itemImgSrc}
+                          alt=""
+                          draggable={false}
+                          style={{ height: '14px', width: 'auto', flexShrink: 0, pointerEvents: 'none' }}
+                        />
+                      )}
+                      <span className="lv1-menu-item-label">{item}</span>
+                    </DropdownMenu.Item>
+                  );
+                })}
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
     </div>
   );
 };

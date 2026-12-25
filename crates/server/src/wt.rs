@@ -9,7 +9,8 @@ use tokio::time::{interval, MissedTickBehavior};
 use wtransport::{Endpoint, Identity, ServerConfig};
 
 use yourremote_core::{
-    encode_meter_datagram, encode_meter_datagram_v2, ClientReliableMsg, TrackId,
+    encode_meter_datagram, encode_meter_datagram_v2, encode_plugin_graph_datagram,
+    ClientReliableMsg, TrackId,
 };
 
 use crate::session::{filter_broadcast_for_client, AppState, ClientSessionState};
@@ -91,17 +92,22 @@ async fn handle_wt_connection(
 
     let subscribed_tracks: Arc<Mutex<Vec<TrackId>>> = Arc::new(Mutex::new(Vec::new()));
     let use_ext_meters = Arc::new(AtomicBool::new(false));
+    let plugin_graph_sub: Arc<Mutex<Option<(TrackId, u8)>>> = Arc::new(Mutex::new(None));
     let mut session = ClientSessionState::default();
 
     let dgram_conn = conn.clone();
     let dgram_state = Arc::clone(&state);
     let dgram_tracks = Arc::clone(&subscribed_tracks);
     let dgram_ext = Arc::clone(&use_ext_meters);
+    let dgram_graph = Arc::clone(&plugin_graph_sub);
     let mut dgram_shutdown = shutdown.clone();
     let dgram_task = tokio::spawn(async move {
         let mut seq: u32 = 0;
+        let mut graph_seq: u32 = 0;
         let mut tick = interval(Duration::from_millis(33));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut graph_tick = interval(Duration::from_millis(50));
+        graph_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = dgram_shutdown.changed() => {
@@ -131,6 +137,25 @@ async fn handle_wt_connection(
                     };
                     if let Some(payload) = payload {
                         let _ = dgram_conn.send_datagram(&payload);
+                    }
+                }
+                _ = graph_tick.tick() => {
+                    let target = *dgram_graph.lock().await;
+                    if let Some((track, slot)) = target {
+                        let backend = Arc::clone(&dgram_state.backend);
+                        let frame = tokio::task::spawn_blocking(move || {
+                            backend.read_plugin_graph(track, slot)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(frame) = frame {
+                            if !frame.primitives.is_empty() {
+                                graph_seq = graph_seq.wrapping_add(1);
+                                let payload = encode_plugin_graph_datagram(graph_seq, &frame);
+                                let _ = dgram_conn.send_datagram(&payload);
+                            }
+                        }
                     }
                 }
             }
@@ -172,6 +197,7 @@ async fn handle_wt_connection(
                                 .await;
                             *subscribed_tracks.lock().await = session.subscribed_tracks.clone();
                             use_ext_meters.store(session.use_ext_meters, Ordering::Relaxed);
+                            *plugin_graph_sub.lock().await = session.plugin_graph_sub;
                             for reply in replies {
                                 if write_ndjson(&mut send_stream, &reply).await.is_err() {
                                     break;

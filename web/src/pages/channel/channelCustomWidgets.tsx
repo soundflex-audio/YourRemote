@@ -18,6 +18,8 @@ import {
 import type { ParsedTrackDspState } from '../overview/DynEqBay';
 import type { RackSlotSummary } from './channelGuiTreeBinding';
 import { meterDbToRatio } from '../../faderCurve';
+import { PluginPickerMenu } from '../../components/PluginPickerMenu';
+import type { WmsdClientStore } from '../../wmsdClient';
 
 const EQ_MIN_FREQ = 16;
 const EQ_MAX_FREQ = 21357;
@@ -53,7 +55,10 @@ export interface ChannelCustomWidgetDeps {
   selectedPluginSlot: number | null;
   dsp: ParsedTrackDspState;
   meterSnap: MeterExtReading | null;
+  wmsdStore: WmsdClientStore | null;
   onSelectRackSlot: (slot: number) => void;
+  onPluginLoaded: (slot: number) => void;
+  onPluginRemoved: (slot: number) => void;
   onToggleRackBypass: (slot: number, currentlyBypassed: boolean) => void;
   onToggleRackDisable: (slot: number, currentlyDisabled: boolean) => void;
   onSelectTrack: (track: StripState['id']) => void;
@@ -132,7 +137,7 @@ export function createChannelCustomWidgets(
           const bypSrc = rs.bypassed ? bypassOnSrc : bypassOffSrc;
           const accent = roleAccentColor(rs.role);
 
-          return (
+          const slotCard = (
             <div
               key={rs.slot}
               className={`yr-emo-slot${rs.populated ? ' is-populated' : ' is-empty'}${isSelected ? ' is-selected' : ''}${rs.bypassed ? ' is-bypassed' : ''}${rs.disabled ? ' is-disabled' : ''}`}
@@ -183,7 +188,7 @@ export function createChannelCustomWidgets(
                   overflow: 'hidden',
                   whiteSpace: 'nowrap',
                   textOverflow: 'ellipsis',
-                  pointerEvents: 'none',
+                  pointerEvents: rs.populated ? 'auto' : 'none',
                 }}
               >
                 <span
@@ -191,20 +196,52 @@ export function createChannelCustomWidgets(
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     flex: '1 1 auto',
+                    pointerEvents: 'none',
                   }}
                 >
                   {rs.populated ? rs.name : 'Add Plugin'}
                 </span>
-                <span
-                  style={{
-                    fontSize: '9px',
-                    color: rs.populated ? '#9ba7b8' : '#7a8494',
-                    flexShrink: 0,
-                    marginLeft: '4px',
-                  }}
-                >
-                  ▾
-                </span>
+                {rs.populated ? (
+                  <PluginPickerMenu
+                    store={deps.wmsdStore}
+                    track={deps.strip.id}
+                    trackChannels={deps.strip.channels}
+                    slot={rs.slot}
+                    populated={true}
+                    currentPluginName={rs.name}
+                    onPluginLoaded={deps.onPluginLoaded}
+                    onPluginRemoved={deps.onPluginRemoved}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => e.stopPropagation()}
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        padding: '0 2px',
+                        marginLeft: '4px',
+                        fontSize: '10px',
+                        lineHeight: '16px',
+                        color: '#9ba7b8',
+                        cursor: 'pointer',
+                        flexShrink: 0,
+                      }}
+                    >
+                      ▾
+                    </button>
+                  </PluginPickerMenu>
+                ) : (
+                  <span
+                    style={{
+                      fontSize: '9px',
+                      color: '#7a8494',
+                      flexShrink: 0,
+                      marginLeft: '4px',
+                    }}
+                  >
+                    ▾
+                  </span>
+                )}
               </div>
 
               {/* Bypass Button (<SlotBypass l=13 t=28 w=28 h=28>) */}
@@ -395,6 +432,25 @@ export function createChannelCustomWidgets(
               )}
             </div>
           );
+
+          if (!rs.populated) {
+            return (
+              <PluginPickerMenu
+                key={rs.slot}
+                store={deps.wmsdStore}
+                track={deps.strip.id}
+                trackChannels={deps.strip.channels}
+                slot={rs.slot}
+                populated={false}
+                onPluginLoaded={deps.onPluginLoaded}
+                onPluginRemoved={deps.onPluginRemoved}
+              >
+                {slotCard}
+              </PluginPickerMenu>
+            );
+          }
+
+          return slotCard;
         })}
       </div>
     );

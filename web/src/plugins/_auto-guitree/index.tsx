@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useZipAssetsVersion } from '../../lv1Skin';
 import {
+  GraphicStreamCanvas,
   WavesGUITreeRenderer,
   findPluginBundleByName,
   type CustomWidgetRegistry,
@@ -44,9 +45,11 @@ export const AutoGuiTreePanel: React.FC<AutoGuiTreePanelProps> = ({
   const effectiveSubcomp = (subcomp || hookRes.data?.subcomp || '').trim();
 
   const [xmlFailed, setXmlFailed] = useState(false);
+  const [viewSize, setViewSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
   useEffect(() => {
     setXmlFailed(false);
+    setViewSize({ w: 0, h: 0 });
   }, [effectiveName, effectiveSubcomp, track.track_type, track.index, slot]);
 
   const bundleEntry = useMemo(() => {
@@ -106,8 +109,25 @@ export const AutoGuiTreePanel: React.FC<AutoGuiTreePanelProps> = ({
           onLoaded={(tree) => {
             if (tree.controllers.length === 0 && tree.picts.length === 0) {
               setXmlFailed(true);
+            } else {
+              setViewSize((prev) =>
+                prev.w === tree.viewRect.w && prev.h === tree.viewRect.h
+                  ? prev
+                  : { w: tree.viewRect.w, h: tree.viewRect.h },
+              );
             }
           }}
+          overlay={
+            store && viewSize.w > 0 && viewSize.h > 0 ? (
+              <GraphicStreamCanvas
+                store={store}
+                track={track}
+                slot={slot}
+                width={viewSize.w}
+                height={viewSize.h}
+              />
+            ) : undefined
+          }
           fallback={
             <div className="yr-plg-empty">
               Unpacking native Waves skin for {bundleEntry.name}...

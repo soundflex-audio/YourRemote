@@ -28,8 +28,8 @@ use std::ffi::{c_char, c_void, CString};
 use std::sync::OnceLock;
 
 use yourremote_core::{
-    PluginParamOption, PluginPresetAction, PluginPresetItem, PluginPresetState, TrackId,
-    WmsdValueEntry,
+    AvailablePluginItem, PluginGraphFrame, PluginGraphPrimitive, PluginParamOption,
+    PluginPresetAction, PluginPresetItem, PluginPresetState, TrackId, WmsdValueEntry,
 };
 
 use super::protocol::read_cstr_bounded_slice;
@@ -46,7 +46,7 @@ pub(super) fn overlay_live_plugin_param_text(core: usize, entry: &mut WmsdValueE
         || !(0..8).contains(&entry.addr.sec_type)
         || !(0..=u16::MAX as i32).contains(&entry.addr.sec_idx)
         || entry.value.fract().abs() >= 1e-6
-        || !(0.0..=256.0).contains(&entry.value)
+        || !(0.0..=1024.0).contains(&entry.value)
     {
         return;
     }
@@ -114,17 +114,15 @@ fn safe_vtable_fn(obj: usize, vtable_byte_offset: usize) -> Option<usize> {
     Some(fn_ptr)
 }
 
-/// Resolve the live slot plugin host interface (`IPluginHost` / `WCPluginInstance*`) inside LV1's
-/// `MixerChainerCore` (`EMO-Track.dll`) for `(track, slot)`, strictly on LV1's callback thread.
+/// Resolve the live `MixerChainerCore*` (`EMO-Track.dll`) for a given `TrackId`
+/// strictly on LV1's callback thread.
 ///
 /// Verified pointer chain against live `MixerCoreSG.dll` + `EMO-Track.dll`:
 /// - `core + 344`: RB-tree sentinel (`WCMixerCore` map of `(tt: u32, track: u32) -> TrackEntry*`)
 /// - `track_entry + 408`: valid flag (`u8 != 0`), `+64`: chainer holder, `+32`: adapter
 /// - `adapter + 8`: `WCChainerInstanceProxy*`, `+1000` (`0x3E8`): chainer handle, `+880` (`0x370`): `MixerChainerCore*`
-/// - `chainer->vtable[+3592](slot)` -> `slot_id`; `chainer->vtable[+5416](&slot_id)` -> `cPluginSlot*`
-/// - `slot_obj->vtable[+8]()` != 0 -> `slot_obj->vtable[+112]()` -> `plugin_inst`
-pub(super) fn resolve_plugin_instance(core: usize, track: TrackId, slot: u8) -> Option<usize> {
-    if core < 0x10000 || slot >= 8 {
+pub(super) fn resolve_track_chainer(core: usize, track: TrackId) -> Option<usize> {
+    if core < 0x10000 {
         return None;
     }
     // 1. Lookup (tt, track) in WCMixerCore's TrackId RB-tree (`core + 312 + 24 + 8`).
@@ -170,8 +168,21 @@ pub(super) fn resolve_plugin_instance(core: usize, track: TrackId, slot: u8) -> 
     let chainer_proxy = safe_read_usize(chainer_adap.checked_add(8)?)?;
     let chainer_handle = safe_read_usize(chainer_proxy.checked_add(1000)?)?;
     let chainer = safe_read_usize(chainer_handle.checked_add(880)?)?;
+    if chainer < 0x10000 {
+        return None;
+    }
+    Some(chainer)
+}
 
-    // 3. Resolve slot -> cPluginSlot* -> plugin_inst via verified EMO-Track vtable offsets.
+/// Resolve the live slot plugin host interface (`IPluginHost` / `WCPluginInstance*`) inside LV1's
+/// `MixerChainerCore` (`EMO-Track.dll`) for `(track, slot)`, strictly on LV1's callback thread.
+pub(super) fn resolve_plugin_instance(core: usize, track: TrackId, slot: u8) -> Option<usize> {
+    if slot >= 8 {
+        return None;
+    }
+    let chainer = resolve_track_chainer(core, track)?;
+
+    // Resolve slot -> cPluginSlot* -> plugin_inst via verified EMO-Track vtable offsets.
     let fn_slot_id: unsafe extern "C" fn(*mut c_void, u16) -> u32 =
         unsafe { std::mem::transmute(safe_vtable_fn(chainer, 3592)?) };
     let slot_id = unsafe { fn_slot_id(chainer as *mut c_void, slot as u16) };
@@ -724,21 +735,591 @@ pub(super) fn finalize_plugin_param_options(raw_pairs: Vec<(f64, String)>) -> Ve
 }
 
 /// Enumerate all valid discrete options for a plugin parameter via read-only `TranslateController`.
+///
+/// Supports up to `1024` steps (covering External Insert `IOsMenu` with `num_steps = 1001`) with
+/// early-termination once we encounter 24 consecutive empty/`"Unused"` entries after seeing valid
+/// labels, or 8 consecutive clamped trailing duplicates.
 pub(super) fn enumerate_plugin_param_options(
     plugin_inst: usize,
     param_idx: u16,
     num_steps: i32,
 ) -> Vec<PluginParamOption> {
-    if !(2..=256).contains(&num_steps) {
+    if !(2..=1024).contains(&num_steps) {
         return Vec::new();
     }
-    let mut raw_pairs = Vec::with_capacity(num_steps as usize);
-    for step in 0..num_steps {
-        if let Some(label) = translate_plugin_param_value(plugin_inst, param_idx, step as f64) {
-            raw_pairs.push((step as f64, label));
+    enumerate_options_with_reader(num_steps, |step| {
+        translate_plugin_param_value(plugin_inst, param_idx, step as f64)
+    })
+}
+
+pub(super) fn enumerate_options_with_reader<F>(
+    num_steps: i32,
+    mut read_step: F,
+) -> Vec<PluginParamOption>
+where
+    F: FnMut(i32) -> Option<String>,
+{
+    let cap = (num_steps.max(0) as usize).min(1024);
+    let mut raw_pairs = Vec::with_capacity(cap.min(128));
+    let mut valid_seen = 0usize;
+    let mut empty_run = 0usize;
+    let mut last_valid = String::new();
+    let mut same_run = 0usize;
+
+    for step in 0..num_steps.min(1024) {
+        match read_step(step) {
+            Some(label) => {
+                let trimmed = label.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unused") {
+                    empty_run += 1;
+                    same_run = 0;
+                    if valid_seen >= 2 && empty_run >= 24 {
+                        break;
+                    }
+                    continue;
+                }
+                empty_run = 0;
+                valid_seen += 1;
+                if trimmed == last_valid {
+                    same_run += 1;
+                    if same_run >= 8 {
+                        break;
+                    }
+                } else {
+                    last_valid.clear();
+                    last_valid.push_str(trimmed);
+                    same_run = 1;
+                }
+                raw_pairs.push((step as f64, trimmed.to_string()));
+            }
+            None => {
+                empty_run += 1;
+                same_run = 0;
+                if valid_seen >= 2 && empty_run >= 24 {
+                    break;
+                }
+            }
         }
     }
     finalize_plugin_param_options(raw_pairs)
+}
+
+// ---------------------------------------------------------------------------
+// Native Rack Plugin Catalog / Load / Remove (`MixerChainerCore` vtable)
+// ---------------------------------------------------------------------------
+
+fn waves_category_name(raw_cat: u32, plugin_name: &str) -> &'static str {
+    if plugin_name.contains("Stomp") || plugin_name.contains("GTR") {
+        return "Guitars";
+    }
+    match raw_cat {
+        1 => "Dynamics",
+        2 => "EQ",
+        3 => "Delay",
+        4 => "Reverb",
+        5 => "Modulation",
+        6 => "Pitch & Time",
+        7 => "Harmonics",
+        8 => "Distortion",
+        9 => "Mastering",
+        10 => "Spatial",
+        11 => "Meters",
+        12 => "Post Production",
+        13 => "Restoration",
+        14 => "Vocals",
+        15 => "Live",
+        16 => "Channel Strips",
+        17 => "Signature Series",
+        18 => "Guitars",
+        19 => "Bass",
+        20 => "Drums",
+        21 => "Instruments",
+        _ => "Other",
+    }
+}
+
+fn read_plugin_info_name(plugin_info: usize) -> Option<String> {
+    let fn_name: unsafe extern "C" fn(*mut c_void) -> *const c_char =
+        unsafe { std::mem::transmute(safe_vtable_fn(plugin_info, 208)?) };
+    let ptr = unsafe { fn_name(plugin_info as *mut c_void) };
+    if ptr.is_null() || !win_safe::is_readable(ptr as *const u8, 1) {
+        return None;
+    }
+    let mut buf = [0u8; 128];
+    let mut len = 0usize;
+    while len < buf.len() {
+        let p = (ptr as usize).checked_add(len)?;
+        let b = safe_read_u8(p)?;
+        if b == 0 {
+            break;
+        }
+        buf[len] = b;
+        len += 1;
+    }
+    let s = String::from_utf8_lossy(&buf[..len]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn read_plugin_info_category(plugin_info: usize, plugin_name: &str) -> &'static str {
+    let Some(fn_cats_ptr) = safe_vtable_fn(plugin_info, 296) else {
+        return waves_category_name(0, plugin_name);
+    };
+    let fn_cats: unsafe extern "C" fn(*mut c_void) -> usize =
+        unsafe { std::mem::transmute(fn_cats_ptr) };
+    let vec_ptr = unsafe { fn_cats(plugin_info as *mut c_void) };
+    if let (Some(begin), Some(end)) = (safe_read_usize(vec_ptr), safe_read_usize(vec_ptr + 8)) {
+        if begin >= 0x10000 && end >= begin + 4 && (end - begin) <= 256 {
+            if let Some(cat_id) = safe_read_u32(begin) {
+                return waves_category_name(cat_id, plugin_name);
+            }
+        }
+    }
+    waves_category_name(0, plugin_name)
+}
+
+fn read_chainer_plugin_catalog(chainer: usize) -> Option<(usize, usize)> {
+    let fn_list: unsafe extern "C" fn(*mut c_void) -> usize =
+        unsafe { std::mem::transmute(safe_vtable_fn(chainer, 4888)?) };
+    let vec_ptr = unsafe { fn_list(chainer as *mut c_void) };
+    let begin = safe_read_usize(vec_ptr)?;
+    let end = safe_read_usize(vec_ptr.checked_add(8)?)?;
+    if begin < 0x10000 || end < begin {
+        return None;
+    }
+    let count = ((end - begin) / std::mem::size_of::<usize>()).min(4096);
+    Some((begin, count))
+}
+
+/// Enumerate all licensed, track-compatible Waves plugins installable into `(track, slot)`
+/// via `MixerChainerCore::vtable[+4888]` + `vtable[+4432]` (`IsPluginCompatibleForSlot`).
+pub(super) fn exec_wmsd_list_available_plugins(
+    core: usize,
+    track: TrackId,
+    slot: u8,
+) -> Vec<AvailablePluginItem> {
+    if slot >= 8 {
+        return Vec::new();
+    }
+    let Some(chainer) = resolve_track_chainer(core, track) else {
+        return Vec::new();
+    };
+    let Some(fn_slot_id_ptr) = safe_vtable_fn(chainer, 3592) else {
+        return Vec::new();
+    };
+    let fn_slot_id: unsafe extern "C" fn(*mut c_void, u16) -> u32 =
+        unsafe { std::mem::transmute(fn_slot_id_ptr) };
+    let slot_id = unsafe { fn_slot_id(chainer as *mut c_void, slot as u16) };
+    if slot_id == u32::MAX {
+        return Vec::new();
+    }
+    let Some((begin, count)) = read_chainer_plugin_catalog(chainer) else {
+        return Vec::new();
+    };
+    let Some(fn_compat_ptr) = safe_vtable_fn(chainer, 4432) else {
+        return Vec::new();
+    };
+    let fn_compat: unsafe extern "C" fn(*mut c_void, usize, u32) -> u8 =
+        unsafe { std::mem::transmute(fn_compat_ptr) };
+
+    let mut out = Vec::new();
+    for idx in 0..count {
+        let Some(plugin_info) = safe_read_usize(begin + idx * std::mem::size_of::<usize>()) else {
+            continue;
+        };
+        if plugin_info < 0x10000 {
+            continue;
+        }
+        if unsafe { fn_compat(chainer as *mut c_void, plugin_info, slot_id) } == 0 {
+            continue;
+        }
+        let Some(name) = read_plugin_info_name(plugin_info) else {
+            continue;
+        };
+        let category = read_plugin_info_category(plugin_info, &name).to_string();
+        out.push(AvailablePluginItem {
+            index: idx as u32,
+            name,
+            category,
+        });
+    }
+    out
+}
+
+/// Remove the currently loaded plugin from `(track, slot)` via `MixerChainerCore::DeleteSlot`
+/// (`vtable[+3176]`). Must run strictly on LV1's callback thread.
+pub(super) fn exec_wmsd_remove_plugin(core: usize, track: TrackId, slot: u8) -> Result<(), String> {
+    if slot >= 8 {
+        return Err(format!("invalid rack slot {slot}"));
+    }
+    let chainer = resolve_track_chainer(core, track)
+        .ok_or_else(|| "unable to resolve track chainer".to_string())?;
+    let fn_slot_id: unsafe extern "C" fn(*mut c_void, u16) -> u32 = unsafe {
+        std::mem::transmute(
+            safe_vtable_fn(chainer, 3592).ok_or_else(|| "missing GetSlotId vtable".to_string())?,
+        )
+    };
+    let slot_id = unsafe { fn_slot_id(chainer as *mut c_void, slot as u16) };
+    if slot_id == u32::MAX {
+        return Err(format!("invalid slot_id for slot {slot}"));
+    }
+    let fn_delete: unsafe extern "C" fn(*mut c_void, u32) -> i32 = unsafe {
+        std::mem::transmute(
+            safe_vtable_fn(chainer, 3176)
+                .ok_or_else(|| "missing DeleteSlot vtable".to_string())?,
+        )
+    };
+    let rc = unsafe { fn_delete(chainer as *mut c_void, slot_id) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("LV1 DeleteSlot returned {rc}"))
+    }
+}
+
+/// Load a Waves plugin from LV1's native `CPluginInfo*` catalog into `(track, slot)` via
+/// `MixerChainerCore::vtable[+3664]` (replacing any occupied slot via `DeleteSlot` `+3176`).
+pub(super) fn exec_wmsd_load_plugin(
+    core: usize,
+    track: TrackId,
+    slot: u8,
+    plugin_index: u32,
+    plugin_name: &str,
+) -> Result<(), String> {
+    if slot >= 8 {
+        return Err(format!("invalid rack slot {slot}"));
+    }
+    let chainer = resolve_track_chainer(core, track)
+        .ok_or_else(|| "unable to resolve track chainer".to_string())?;
+    let fn_slot_id: unsafe extern "C" fn(*mut c_void, u16) -> u32 = unsafe {
+        std::mem::transmute(
+            safe_vtable_fn(chainer, 3592).ok_or_else(|| "missing GetSlotId vtable".to_string())?,
+        )
+    };
+    let slot_id = unsafe { fn_slot_id(chainer as *mut c_void, slot as u16) };
+    if slot_id == u32::MAX {
+        return Err(format!("invalid slot_id for slot {slot}"));
+    }
+    let (begin, count) = read_chainer_plugin_catalog(chainer)
+        .ok_or_else(|| "unable to read LV1 plugin catalog".to_string())?;
+    let fn_compat: unsafe extern "C" fn(*mut c_void, usize, u32) -> u8 = unsafe {
+        std::mem::transmute(
+            safe_vtable_fn(chainer, 4432)
+                .ok_or_else(|| "missing IsPluginCompatibleForSlot vtable".to_string())?,
+        )
+    };
+
+    // Prefer exact catalog index when name matches; fallback to name lookup if catalog shifted.
+    let mut chosen: Option<usize> = None;
+    if (plugin_index as usize) < count {
+        if let Some(pi) = safe_read_usize(begin + (plugin_index as usize) * std::mem::size_of::<usize>()) {
+            if pi >= 0x10000
+                && unsafe { fn_compat(chainer as *mut c_void, pi, slot_id) } != 0
+                && read_plugin_info_name(pi).as_deref() == Some(plugin_name)
+            {
+                chosen = Some(pi);
+            }
+        }
+    }
+    if chosen.is_none() {
+        for idx in 0..count {
+            let Some(pi) = safe_read_usize(begin + idx * std::mem::size_of::<usize>()) else {
+                continue;
+            };
+            if pi < 0x10000 || unsafe { fn_compat(chainer as *mut c_void, pi, slot_id) } == 0 {
+                continue;
+            }
+            if let Some(nm) = read_plugin_info_name(pi) {
+                if nm == plugin_name || nm.eq_ignore_ascii_case(plugin_name) {
+                    chosen = Some(pi);
+                    break;
+                }
+            }
+        }
+    }
+    let plugin_info =
+        chosen.ok_or_else(|| format!("plugin '{plugin_name}' not compatible with track slot"))?;
+
+    // Clear existing plugin if slot is occupied.
+    if resolve_plugin_instance(core, track, slot).is_some() {
+        let _ = exec_wmsd_remove_plugin(core, track, slot);
+    }
+
+    let fn_get_uid: unsafe extern "C" fn(*mut c_void, *mut u8) -> *const c_void = unsafe {
+        std::mem::transmute(
+            safe_vtable_fn(plugin_info, 88)
+                .ok_or_else(|| "missing CPluginInfo::GetUniqueID vtable".to_string())?,
+        )
+    };
+    let fn_load: unsafe extern "C" fn(*mut c_void, u32, *const c_void, *const c_void) -> i32 = unsafe {
+        std::mem::transmute(
+            safe_vtable_fn(chainer, 3664)
+                .ok_or_else(|| "missing LoadPlugin vtable".to_string())?,
+        )
+    };
+    let mut uid_buf = [0u8; 256];
+    let uid_ptr = unsafe { fn_get_uid(plugin_info as *mut c_void, uid_buf.as_mut_ptr()) };
+    if uid_ptr.is_null() {
+        return Err("CPluginInfo::GetUniqueID returned null".into());
+    }
+    let rc = unsafe { fn_load(chainer as *mut c_void, slot_id, uid_ptr, std::ptr::null()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("LV1 LoadPlugin returned {rc}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Universal Real-Time Plugin `GraphicStream` Reader (`proxy->vtable[+0xC8]`)
+// ---------------------------------------------------------------------------
+
+const GS_CMD_BEGIN_FRAME: u32 = 1297237570; // 'BFRM'
+const GS_CMD_DATA_HERE: u32 = 1044266509;
+const GS_CMD_DATA_PTR: u32 = 707406378;
+const GS_CMD_DRAW_VERTICES: u32 = 1313429092;
+const GS_PURPOSE_VERTICES: u32 = 1601793633;
+const GS_DTYPE_F32: u32 = 1953459302;
+const GS_DTYPE_I32: u32 = 1852387891;
+const GS_DTYPE_I16: u32 = 1852388913;
+const GS_MODE_POLYGON_FILL: u32 = 1886350457;
+
+fn decode_vertex_pairs(raw: &[u8], data_type: u32, scalar_count: usize) -> Vec<(f32, f32)> {
+    let elem_size = match data_type {
+        GS_DTYPE_F32 | GS_DTYPE_I32 => 4usize,
+        GS_DTYPE_I16 => 2usize,
+        _ => return Vec::new(),
+    };
+    let clamped = scalar_count.min(raw.len() / elem_size).min(4096);
+    let pair_count = clamped / 2;
+    let mut pts = Vec::with_capacity(pair_count);
+    for i in 0..pair_count {
+        let base = i * 2 * elem_size;
+        let (x, y) = match data_type {
+            GS_DTYPE_F32 => (
+                f32::from_le_bytes(raw[base..base + 4].try_into().unwrap()),
+                f32::from_le_bytes(raw[base + 4..base + 8].try_into().unwrap()),
+            ),
+            GS_DTYPE_I32 => (
+                i32::from_le_bytes(raw[base..base + 4].try_into().unwrap()) as f32,
+                i32::from_le_bytes(raw[base + 4..base + 8].try_into().unwrap()) as f32,
+            ),
+            GS_DTYPE_I16 => (
+                i16::from_le_bytes(raw[base..base + 2].try_into().unwrap()) as f32,
+                i16::from_le_bytes(raw[base + 2..base + 4].try_into().unwrap()) as f32,
+            ),
+            _ => unreachable!(),
+        };
+        if x.is_finite() && y.is_finite() {
+            pts.push((x, y));
+        }
+    }
+    pts
+}
+
+/// Parse Waves binary `GraphicStream` command records into a compact `PluginGraphFrame`.
+///
+/// Verified binary offsets from `WavesLib1_17.9.43.dll` (`WCStGSFrameStructWriter`, `ExecStream`,
+/// `WCGraphicStreamToSVG::DrawVertices`, `SGSRGBAColorToHTMLColor`):
+/// - Record header: `u32 cmd` (`+0`), `i32 size` (`+4`), advance `off += size`.
+/// - `BeginFrame` (`1297237570`, `>=32B`): `x(+16), y(+20), w(+24), h(+28)` (`i32` LE).
+/// - `DataHere` (`1044266509`, `>=28B`) & `DataPtr` (`707406378`, `>=28B`):
+///   `data_type(+8), purpose(+12), count(+16)`, inline bytes at `+28` or raw `u64` ptr at `+20`.
+/// - `DrawVertices` (`1313429092`, `>=44B`):
+///   `mode(+8), stroke_width(+12:f32), rgba(+24..+28), scale_w(+28:i32), scale_h(+32:i32)`.
+pub(super) fn parse_graphic_stream_bytes(
+    bytes: &[u8],
+    allow_data_ptr: bool,
+    track: TrackId,
+    slot: u8,
+) -> Option<PluginGraphFrame> {
+    let mut off = 0usize;
+    let mut cur_frame = (0i32, 0i32, 0i32, 0i32); // (x, y, w, h)
+    let mut has_frame = false;
+    let mut latest_vertices: Vec<(f32, f32)> = Vec::new();
+    // Collect primitives in plugin-global native pixel coordinates along with frame bounds.
+    let mut global_prims: Vec<PluginGraphPrimitive> = Vec::new();
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+
+    let mut steps = 0usize;
+    while off + 8 <= bytes.len() && steps < 4096 {
+        steps += 1;
+        let cmd = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let size = i32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+        if size < 8 {
+            break;
+        }
+        let rec_len = size as usize;
+        if off + rec_len > bytes.len() {
+            break;
+        }
+        let rec = &bytes[off..off + rec_len];
+        off += rec_len;
+
+        match cmd {
+            GS_CMD_BEGIN_FRAME if rec.len() >= 32 => {
+                let fx = i32::from_le_bytes(rec[16..20].try_into().unwrap());
+                let fy = i32::from_le_bytes(rec[20..24].try_into().unwrap());
+                let fw = i32::from_le_bytes(rec[24..28].try_into().unwrap());
+                let fh = i32::from_le_bytes(rec[28..32].try_into().unwrap());
+                if fw > 0 && fh > 0 && fw <= 4096 && fh <= 4096 {
+                    cur_frame = (fx, fy, fw, fh);
+                    has_frame = true;
+                    min_x = min_x.min(fx);
+                    min_y = min_y.min(fy);
+                    max_x = max_x.max(fx + fw);
+                    max_y = max_y.max(fy + fh);
+                }
+            }
+            GS_CMD_DATA_HERE if rec.len() >= 28 => {
+                let data_type = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+                let purpose = u32::from_le_bytes(rec[12..16].try_into().unwrap());
+                let count = u32::from_le_bytes(rec[16..20].try_into().unwrap()) as usize;
+                if purpose == GS_PURPOSE_VERTICES {
+                    latest_vertices = decode_vertex_pairs(&rec[28..], data_type, count);
+                }
+            }
+            GS_CMD_DATA_PTR if rec.len() >= 28 && allow_data_ptr => {
+                let data_type = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+                let purpose = u32::from_le_bytes(rec[12..16].try_into().unwrap());
+                let count = u32::from_le_bytes(rec[16..20].try_into().unwrap()) as usize;
+                if purpose == GS_PURPOSE_VERTICES && count >= 4 && count <= 8192 {
+                    let raw_ptr = u64::from_le_bytes(rec[20..28].try_into().unwrap()) as usize;
+                    let elem_size = match data_type {
+                        GS_DTYPE_F32 | GS_DTYPE_I32 => 4usize,
+                        GS_DTYPE_I16 => 2usize,
+                        _ => 0,
+                    };
+                    let byte_len = count.saturating_mul(elem_size);
+                    if raw_ptr >= 0x10000
+                        && byte_len > 0
+                        && byte_len <= 65536
+                        && win_safe::is_readable(raw_ptr as *const u8, byte_len)
+                    {
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(raw_ptr as *const u8, byte_len) };
+                        latest_vertices = decode_vertex_pairs(slice, data_type, count);
+                    }
+                }
+            }
+            GS_CMD_DRAW_VERTICES if rec.len() >= 36 && has_frame && latest_vertices.len() >= 2 => {
+                let mode = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+                let stroke_width = f32::from_le_bytes(rec[12..16].try_into().unwrap());
+                let rgba = [rec[24], rec[25], rec[26], rec[27]];
+                let scale_w = i32::from_le_bytes(rec[28..32].try_into().unwrap());
+                let scale_h = i32::from_le_bytes(rec[32..36].try_into().unwrap());
+
+                let (fx, fy, fw, fh) = cur_frame;
+                let sx = if scale_w > 0 {
+                    fw as f32 / scale_w as f32
+                } else {
+                    1.0
+                };
+                let sy = if scale_h > 0 {
+                    fh as f32 / scale_h as f32
+                } else {
+                    1.0
+                };
+                let pts: Vec<(f32, f32)> = latest_vertices
+                    .iter()
+                    .map(|&(vx, vy)| (fx as f32 + vx * sx, fy as f32 + vy * sy))
+                    .collect();
+                global_prims.push(PluginGraphPrimitive {
+                    is_fill: mode == GS_MODE_POLYGON_FILL,
+                    stroke_width: if stroke_width.is_finite() && stroke_width > 0.0 {
+                        stroke_width
+                    } else {
+                        1.25
+                    },
+                    rgba,
+                    points: pts,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if !has_frame || global_prims.is_empty() || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    let frame_w = (max_x - min_x).clamp(1, u16::MAX as i32) as u16;
+    let frame_h = (max_y - min_y).clamp(1, u16::MAX as i32) as u16;
+    let fx_off = min_x as f32;
+    let fy_off = min_y as f32;
+    for p in &mut global_prims {
+        for pt in &mut p.points {
+            pt.0 -= fx_off;
+            pt.1 -= fy_off;
+        }
+    }
+    Some(PluginGraphFrame {
+        track,
+        slot,
+        frame_x: min_x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        frame_y: min_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        frame_w,
+        frame_h,
+        primitives: global_prims,
+    })
+}
+
+/// Poll one live `GraphicStream` frame from `WCPluginInstanceProxy::GetGraphDataAsGraphicStream`
+/// (`proxy->vtable[+0xC8]`). Ticks `DoIdleAlg` (`proxy->vtable[+0x40]`) first so headless plugins
+/// refresh RTA/dynamic curve data even when their desktop GUI is closed in LV1.
+#[cfg(windows)]
+pub(super) fn exec_read_plugin_graph(
+    core: usize,
+    track: TrackId,
+    slot: u8,
+) -> Option<PluginGraphFrame> {
+    let plugin_inst = resolve_plugin_instance(core, track, slot)?;
+    let proxy = resolve_plugin_proxy(plugin_inst)?;
+    if let Some(fn_idle_ptr) = safe_vtable_fn(proxy, 0x40) {
+        let fn_idle: unsafe extern "C" fn(*mut c_void) -> i32 =
+            unsafe { std::mem::transmute(fn_idle_ptr) };
+        let _ = unsafe { fn_idle(proxy as *mut c_void) };
+    }
+    let fn_graph_ptr = safe_vtable_fn(proxy, 0xC8)?;
+    let fn_graph: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(fn_graph_ptr) };
+    let mem_fns = win_interop::resolve_memobj(crate::log_line)?;
+
+    let mut mem_obj = [0u64; 8];
+    let mem_ptr = mem_obj.as_mut_ptr() as *mut c_void;
+    unsafe { (mem_fns.ctor)(mem_ptr) };
+    let rc = unsafe { fn_graph(proxy as *mut c_void, mem_ptr) };
+    let parsed = if rc == 0 {
+        let data_ptr = mem_obj[0] as usize;
+        let data_len = mem_obj[1] as usize;
+        if data_ptr >= 0x10000
+            && (8..=2 * 1024 * 1024).contains(&data_len)
+            && win_safe::is_readable(data_ptr as *const u8, data_len)
+        {
+            let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, data_len) };
+            parse_graphic_stream_bytes(slice, true, track, slot)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe { (mem_fns.dtor)(mem_ptr) };
+    parsed
+}
+
+#[cfg(not(windows))]
+pub(super) fn exec_read_plugin_graph(
+    _core: usize,
+    _track: TrackId,
+    _slot: u8,
+) -> Option<PluginGraphFrame> {
+    None
 }
 
 #[cfg(windows)]

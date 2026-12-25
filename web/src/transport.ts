@@ -3,6 +3,8 @@ import type {
   MeterExtSample,
   MeterSample,
   MixerOp,
+  PluginGraphFrame,
+  PluginGraphPrimitive,
   ServerReliableMsg,
   TrackId,
   TransportMeta,
@@ -34,8 +36,57 @@ export interface TransportCallbacks {
 
 const DGRAM_TAG_METERS_V1 = 0x01;
 const DGRAM_TAG_METERS_V2 = 0x03;
+const DGRAM_TAG_PLUGIN_GRAPH = 0x04;
 const METER_V1_ENTRY_BYTES = 8;
 const METER_V2_ENTRY_BYTES = 22;
+
+export function decodePluginGraphBinary(u8: Uint8Array): PluginGraphFrame | null {
+  if (u8.byteLength < 18 || u8[0] !== DGRAM_TAG_PLUGIN_GRAPH) return null;
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const seq = dv.getUint32(1, true);
+  const track: TrackId = {
+    track_type: dv.getUint8(5),
+    index: dv.getUint16(6, true),
+  };
+  const slot = dv.getUint8(8);
+  const frameX = dv.getInt16(9, true);
+  const frameY = dv.getInt16(11, true);
+  const frameW = dv.getUint16(13, true);
+  const frameH = dv.getUint16(15, true);
+  const primCount = dv.getUint8(17);
+  const fw = Math.max(1, frameW);
+  const fh = Math.max(1, frameH);
+
+  let off = 18;
+  const primitives: PluginGraphPrimitive[] = [];
+  for (let i = 0; i < primCount && off + 8 <= u8.byteLength; i++) {
+    const flags = dv.getUint8(off);
+    const rgba: [number, number, number, number] = [
+      dv.getUint8(off + 1),
+      dv.getUint8(off + 2),
+      dv.getUint8(off + 3),
+      dv.getUint8(off + 4),
+    ];
+    const strokeWidth = dv.getUint8(off + 5) / 4;
+    const ptCount = dv.getUint16(off + 6, true);
+    off += 8;
+    if (off + ptCount * 4 > u8.byteLength) break;
+    const points: Array<[number, number]> = new Array(ptCount);
+    for (let j = 0; j < ptCount; j++) {
+      const nx = dv.getUint16(off, true) / 65535;
+      const ny = dv.getUint16(off + 2, true) / 65535;
+      points[j] = [nx * fw, ny * fh];
+      off += 4;
+    }
+    primitives.push({
+      isFill: (flags & 1) !== 0,
+      strokeWidth,
+      rgba,
+      points,
+    });
+  }
+  return { seq, track, slot, frameX, frameY, frameW, frameH, primitives };
+}
 
 function base64ToUint8Array(b64: string): Uint8Array {
   const bin = atob(b64);
@@ -196,12 +247,14 @@ export class YourRemoteTransport {
   private subscribedMeters: TrackId[] = [];
   private useExtMeters = false;
   private wmsdSubs: WmsdSubscription[] = [];
+  private pluginGraphSub: { track: TrackId; slot: number } | null = null;
   private generation = 0;
   private statusListeners = new Set<(status: ConnectionStatus, mode: TransportMode) => void>();
   private reliableListeners = new Set<(msg: ServerReliableMsg) => void>();
   private extMeterListeners = new Set<
     (samples: MeterExtSample[], seq: number, droppedTotal: number) => void
   >();
+  private pluginGraphListeners = new Set<(frame: PluginGraphFrame) => void>();
 
   constructor(private readonly cb: TransportCallbacks) {}
 
@@ -230,6 +283,55 @@ export class YourRemoteTransport {
     return () => {
       this.extMeterListeners.delete(fn);
     };
+  }
+
+  addPluginGraphListener(fn: (frame: PluginGraphFrame) => void): () => void {
+    this.pluginGraphListeners.add(fn);
+    return () => {
+      this.pluginGraphListeners.delete(fn);
+    };
+  }
+
+  setSubscribedPluginGraph(track: TrackId | null, slot: number | null): void {
+    this.pluginGraphSub = track && slot !== null && slot >= 0 && slot < 8 ? { track, slot } : null;
+    if (this.sendRaw) {
+      this.sendRaw({
+        type: 'subscribe_plugin_graph',
+        track: this.pluginGraphSub?.track ?? null,
+        slot: this.pluginGraphSub?.slot ?? null,
+      });
+    }
+  }
+
+  sendWmsdListAvailablePlugins(req_id: number, track: TrackId, slot: number): boolean {
+    if (!this.sendRaw) return false;
+    this.sendRaw({ type: 'wmsd_list_available_plugins', req_id, track, slot });
+    return true;
+  }
+
+  sendWmsdLoadPlugin(
+    req_id: number,
+    track: TrackId,
+    slot: number,
+    plugin_index: number,
+    plugin_name: string,
+  ): boolean {
+    if (!this.sendRaw) return false;
+    this.sendRaw({
+      type: 'wmsd_load_plugin',
+      req_id,
+      track,
+      slot,
+      plugin_index,
+      plugin_name,
+    });
+    return true;
+  }
+
+  sendWmsdRemovePlugin(req_id: number, track: TrackId, slot: number): boolean {
+    if (!this.sendRaw) return false;
+    this.sendRaw({ type: 'wmsd_remove_plugin', req_id, track, slot });
+    return true;
   }
 
   start(): void {
@@ -399,6 +501,13 @@ export class YourRemoteTransport {
     if (this.wmsdSubs.length > 0) {
       this.sendRaw({ type: 'wmsd_subscribe', subs: this.wmsdSubs });
     }
+    if (this.pluginGraphSub) {
+      this.sendRaw({
+        type: 'subscribe_plugin_graph',
+        track: this.pluginGraphSub.track,
+        slot: this.pluginGraphSub.slot,
+      });
+    }
   }
 
   private scheduleReconnect(gen: number): void {
@@ -416,6 +525,15 @@ export class YourRemoteTransport {
   }
 
   private handleMeterBytes(u8: Uint8Array): void {
+    if (u8.byteLength >= 18 && u8[0] === DGRAM_TAG_PLUGIN_GRAPH) {
+      const frame = decodePluginGraphBinary(u8);
+      if (frame) {
+        for (const fn of this.pluginGraphListeners) {
+          fn(frame);
+        }
+      }
+      return;
+    }
     const decoded = decodeMeterBinary(u8);
     if (!decoded) return;
     if (this.lastSeq > 0 && decoded.seq > this.lastSeq + 1) {

@@ -248,6 +248,30 @@ export type PluginPresetAction =
   | { action: 'set_setup'; setup: 'A' | 'B' }
   | { action: 'copy_setup' };
 
+export interface AvailablePluginItem {
+  index: number;
+  name: string;
+  category: string;
+}
+
+export interface PluginGraphPrimitive {
+  isFill: boolean;
+  strokeWidth: number;
+  rgba: [number, number, number, number];
+  points: Array<[number, number]>;
+}
+
+export interface PluginGraphFrame {
+  seq: number;
+  track: TrackId;
+  slot: number;
+  frameX: number;
+  frameY: number;
+  frameW: number;
+  frameH: number;
+  primitives: PluginGraphPrimitive[];
+}
+
 export type ClientReliableMsg =
   | { type: 'sync'; last_rev: number | null }
   | { type: 'command'; cmd_id: number; op: MixerOp }
@@ -268,7 +292,18 @@ export type ClientReliableMsg =
       value?: number | null;
       text?: string | null;
     }
-  | { type: 'wmsd_subscribe'; subs: WmsdSubscription[] };
+  | { type: 'wmsd_subscribe'; subs: WmsdSubscription[] }
+  | { type: 'wmsd_list_available_plugins'; req_id: number; track: TrackId; slot: number }
+  | {
+      type: 'wmsd_load_plugin';
+      req_id: number;
+      track: TrackId;
+      slot: number;
+      plugin_index: number;
+      plugin_name: string;
+    }
+  | { type: 'wmsd_remove_plugin'; req_id: number; track: TrackId; slot: number }
+  | { type: 'subscribe_plugin_graph'; track: TrackId | null; slot: number | null };
 
 export type StatePatch =
   | { kind: 'strip_updated'; strip: StripState }
@@ -342,7 +377,22 @@ export type ServerReliableMsg =
       error: string | null;
       entry: WmsdValueEntry | null;
     }
-  | { type: 'wmsd_changed'; events: WmsdValueEntry[] };
+  | { type: 'wmsd_changed'; events: WmsdValueEntry[] }
+  | {
+      type: 'wmsd_available_plugins';
+      req_id: number;
+      track: TrackId;
+      slot: number;
+      plugins: AvailablePluginItem[];
+    }
+  | {
+      type: 'wmsd_rack_op_result';
+      req_id: number;
+      track: TrackId;
+      slot: number;
+      ok: boolean;
+      error: string | null;
+    };
 
 export interface TransportMeta {
   port: number;

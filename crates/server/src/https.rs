@@ -17,7 +17,8 @@ use tokio_rustls::TlsAcceptor;
 use tower::Service;
 
 use yourremote_core::{
-    encode_meter_datagram, encode_meter_datagram_v2, ClientReliableMsg,
+    encode_meter_datagram, encode_meter_datagram_v2, encode_plugin_graph_datagram,
+    ClientReliableMsg,
 };
 
 use crate::session::{filter_broadcast_for_client, AppState, ClientSessionState};
@@ -235,8 +236,11 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>) {
     let mut delta_rx = state.delta_tx.subscribe();
     let mut session = ClientSessionState::default();
     let mut meter_seq: u32 = 0;
+    let mut graph_seq: u32 = 0;
     let mut meter_tick = interval(Duration::from_millis(33));
     meter_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut graph_tick = interval(Duration::from_millis(50));
+    graph_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -300,6 +304,26 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>) {
                 if let Some(bin) = bin {
                     if sink.send(Message::Binary(bin.into())).await.is_err() {
                         break;
+                    }
+                }
+            }
+            _ = graph_tick.tick() => {
+                if let Some((track, slot)) = session.plugin_graph_sub {
+                    let backend = Arc::clone(&state.backend);
+                    let frame = tokio::task::spawn_blocking(move || {
+                        backend.read_plugin_graph(track, slot)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(frame) = frame {
+                        if !frame.primitives.is_empty() {
+                            graph_seq = graph_seq.wrapping_add(1);
+                            let bin = encode_plugin_graph_datagram(graph_seq, &frame);
+                            if sink.send(Message::Binary(bin.into())).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             }

@@ -64,6 +64,8 @@ export interface WavesGUITreeRendererProps {
   style?: React.CSSProperties;
   onLoaded?: (tree: ParsedGuiTree, params: ParsedParamTable | null) => void;
   fallback?: React.ReactNode;
+  /** Optional native-coordinate overlay (e.g. real-time GraphicStream RTA canvas) */
+  overlay?: React.ReactNode;
 }
 
 interface LoadedBundleDocs {
@@ -165,6 +167,7 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
   style,
   onLoaded,
   fallback,
+  overlay,
 }) => {
   // Re-render automatically once JSZip finishes unpacking the bundle's raw ZIP(s)
   const zipVersion = useSyncExternalStore(
@@ -1401,6 +1404,7 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
           })}
         </div>
       ))}
+      {overlay}
     </div>
   );
 

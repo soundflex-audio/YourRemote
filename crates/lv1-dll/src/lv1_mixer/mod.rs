@@ -19,19 +19,21 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use yourremote_core::{
-    is_wmsd_write_allowed, parse_display_db, AuxBusInfo, CustomLayoutsState, GlobalControlsState,
-    InternalRoute, MatrixInputState, MeterExtSample, MixerBackend, MixerOp, MixerStore,
-    PluginParamEntry, PluginPresetAction, PluginPresetState, ScenesState, SendState, SpillGroup,
-    StatePatch, StripState, TrackGroupInfo, TrackId, WmsdAddr, WmsdPluginParamsSnapshot,
-    WmsdPropsEntry, WmsdQueryItem, WmsdSubscription, WmsdValueEntry, MAX_WMSD_BATCH,
-    MUTE_GROUP_COUNT,
+    is_wmsd_write_allowed, parse_display_db, AvailablePluginItem, AuxBusInfo, CustomLayoutsState,
+    GlobalControlsState, InternalRoute, MatrixInputState, MeterExtSample, MixerBackend, MixerOp,
+    MixerStore, PluginGraphFrame, PluginParamEntry, PluginPresetAction, PluginPresetState,
+    ScenesState, SendState, SpillGroup, StatePatch, StripState, TrackGroupInfo, TrackId, WmsdAddr,
+    WmsdPluginParamsSnapshot, WmsdPropsEntry, WmsdQueryItem, WmsdSubscription, WmsdValueEntry,
+    MAX_WMSD_BATCH, MUTE_GROUP_COUNT,
 };
 use yourremote_server::StatePublisher;
 
 use crate::win_safe;
 use native_abi::{
-    enumerate_plugin_param_options, exec_wmsd_get_plugin_presets, exec_wmsd_plugin_preset_action,
-    read_plugin_disabled_params, resolve_plugin_instance, translate_plugin_param_value,
+    enumerate_plugin_param_options, exec_read_plugin_graph, exec_wmsd_get_plugin_presets,
+    exec_wmsd_list_available_plugins, exec_wmsd_load_plugin, exec_wmsd_plugin_preset_action,
+    exec_wmsd_remove_plugin, read_plugin_disabled_params, resolve_plugin_instance,
+    translate_plugin_param_value,
 };
 use protocol::{
     call_ctl_get, call_ctl_get_ex, call_ctl_get_name_debug, call_ctl_get_props_entry,
@@ -97,6 +99,28 @@ enum PendingWmsdReq {
         slot: u8,
         action: PluginPresetAction,
         reply: mpsc::SyncSender<Result<PluginPresetState, String>>,
+    },
+    ListAvailablePlugins {
+        track: TrackId,
+        slot: u8,
+        reply: mpsc::SyncSender<Result<Vec<AvailablePluginItem>, String>>,
+    },
+    LoadPlugin {
+        track: TrackId,
+        slot: u8,
+        plugin_index: u32,
+        plugin_name: String,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    RemovePlugin {
+        track: TrackId,
+        slot: u8,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    ReadPluginGraph {
+        track: TrackId,
+        slot: u8,
+        reply: mpsc::SyncSender<Option<PluginGraphFrame>>,
     },
     Set {
         addr: WmsdAddr,
@@ -292,6 +316,18 @@ impl Lv1Bridge {
                     }
                     PendingWmsdReq::PluginPresetAction { reply, .. } => {
                         let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::ListAvailablePlugins { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::LoadPlugin { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::RemovePlugin { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::ReadPluginGraph { reply, .. } => {
+                        let _ = reply.send(None);
                     }
                     PendingWmsdReq::Set { reply, .. } => {
                         let _ = reply.send(Err(err));
@@ -522,6 +558,38 @@ impl Lv1Bridge {
                 } => {
                     let res = exec_wmsd_plugin_preset_action(core, track, slot, &action);
                     let _ = reply.send(res);
+                }
+                PendingWmsdReq::ListAvailablePlugins { track, slot, reply } => {
+                    let list = exec_wmsd_list_available_plugins(core, track, slot);
+                    let _ = reply.send(Ok(list));
+                }
+                PendingWmsdReq::LoadPlugin {
+                    track,
+                    slot,
+                    plugin_index,
+                    plugin_name,
+                    reply,
+                } => {
+                    let res = exec_wmsd_load_plugin(core, track, slot, plugin_index, &plugin_name);
+                    if res.is_ok() {
+                        if let Ok(mut q) = self.queues.lock() {
+                            q.refresh_strip.push_back(track);
+                        }
+                    }
+                    let _ = reply.send(res);
+                }
+                PendingWmsdReq::RemovePlugin { track, slot, reply } => {
+                    let res = exec_wmsd_remove_plugin(core, track, slot);
+                    if res.is_ok() {
+                        if let Ok(mut q) = self.queues.lock() {
+                            q.refresh_strip.push_back(track);
+                        }
+                    }
+                    let _ = reply.send(res);
+                }
+                PendingWmsdReq::ReadPluginGraph { track, slot, reply } => {
+                    let frame = exec_read_plugin_graph(core, track, slot);
+                    let _ = reply.send(frame);
                 }
                 PendingWmsdReq::Set {
                     addr,
@@ -2118,6 +2186,110 @@ impl MixerBackend for Lv1Bridge {
             .map_err(|_| "timed out waiting for LV1 plugin preset action".to_string())?
     }
 
+    fn wmsd_list_available_plugins(
+        &self,
+        track: TrackId,
+        slot: u8,
+    ) -> Result<Vec<AvailablePluginItem>, String> {
+        if slot >= 8 {
+            return Err(format!("invalid plugin rack slot {slot}"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD query queue busy".into());
+            }
+            q.pending_wmsd
+                .push_back(PendingWmsdReq::ListAvailablePlugins {
+                    track,
+                    slot,
+                    reply: tx,
+                });
+        }
+        rx.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "timed out waiting for LV1 available plugins".to_string())?
+    }
+
+    fn wmsd_load_plugin(
+        &self,
+        track: TrackId,
+        slot: u8,
+        plugin_index: u32,
+        plugin_name: &str,
+    ) -> Result<(), String> {
+        if slot >= 8 {
+            return Err(format!("invalid plugin rack slot {slot}"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD write queue busy".into());
+            }
+            q.pending_wmsd.push_back(PendingWmsdReq::LoadPlugin {
+                track,
+                slot,
+                plugin_index,
+                plugin_name: plugin_name.to_string(),
+                reply: tx,
+            });
+        }
+        rx.recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "timed out waiting for LV1 plugin load".to_string())?
+    }
+
+    fn wmsd_remove_plugin(&self, track: TrackId, slot: u8) -> Result<(), String> {
+        if slot >= 8 {
+            return Err(format!("invalid plugin rack slot {slot}"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD write queue busy".into());
+            }
+            q.pending_wmsd.push_back(PendingWmsdReq::RemovePlugin {
+                track,
+                slot,
+                reply: tx,
+            });
+        }
+        rx.recv_timeout(Duration::from_secs(4))
+            .map_err(|_| "timed out waiting for LV1 plugin remove".to_string())?
+    }
+
+    fn read_plugin_graph(&self, track: TrackId, slot: u8) -> Option<PluginGraphFrame> {
+        if slot >= 8 {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let Ok(mut q) = self.queues.lock() else {
+                return None;
+            };
+            // Drop graph polls whenever interactive WMSD traffic is queued.
+            if q.pending_wmsd.len() >= 4 {
+                return None;
+            }
+            q.pending_wmsd.push_back(PendingWmsdReq::ReadPluginGraph {
+                track,
+                slot,
+                reply: tx,
+            });
+        }
+        rx.recv_timeout(Duration::from_millis(80)).ok().flatten()
+    }
+
     fn wmsd_set(
         &self,
         addr: &WmsdAddr,
@@ -2267,7 +2439,7 @@ fn exec_wmsd_enum_plugin_params(
             continue;
         }
         misses = 0;
-        let options = if (2..=256).contains(&props_entry.num_steps) {
+        let options = if (2..=1024).contains(&props_entry.num_steps) {
             plugin_inst
                 .map(|inst| enumerate_plugin_param_options(inst, param_idx, props_entry.num_steps))
                 .unwrap_or_default()
@@ -2325,7 +2497,9 @@ fn exec_wmsd_enum_plugin_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::native_abi::finalize_plugin_param_options;
+    use super::native_abi::{
+        enumerate_options_with_reader, finalize_plugin_param_options, parse_graphic_stream_bytes,
+    };
 
     #[test]
     fn rejects_lv1_out_of_range_plugin_param_ghosts() {
@@ -2410,6 +2584,77 @@ mod tests {
         assert_eq!(mic_opts.len(), 3);
         assert_eq!(mic_opts[2].value, 2.0);
         assert_eq!(mic_opts[2].label, "Cond87_Room");
+    }
+
+    #[test]
+    fn enumerate_options_supports_1001_steps_with_early_stop() {
+        let mut calls = 0usize;
+        let opts = enumerate_options_with_reader(1001, |step| {
+            calls += 1;
+            match step {
+                0 => Some("None".into()),
+                1..=16 => Some(format!("IOX / Ch {step}")),
+                _ => Some("Unused".into()),
+            }
+        });
+        assert_eq!(opts.len(), 17);
+        assert_eq!(opts[0].label, "None");
+        assert_eq!(opts[16].label, "IOX / Ch 16");
+        // Stopped early after 24 consecutive Unused entries instead of scanning all 1001 steps.
+        assert!(calls < 50, "expected early stop, got {calls} calls");
+    }
+
+    #[test]
+    fn parse_graphic_stream_decodes_frame_data_here_and_draw_vertices() {
+        let mut stream = Vec::new();
+        // 1. BeginFrame (cmd=1297237570, size=32, x=10, y=20, w=400, h=200)
+        stream.extend_from_slice(&1297237570u32.to_le_bytes());
+        stream.extend_from_slice(&32i32.to_le_bytes());
+        stream.extend_from_slice(&0u64.to_le_bytes());
+        stream.extend_from_slice(&10i32.to_le_bytes());
+        stream.extend_from_slice(&20i32.to_le_bytes());
+        stream.extend_from_slice(&400i32.to_le_bytes());
+        stream.extend_from_slice(&200i32.to_le_bytes());
+
+        // 2. DataHere (cmd=1044266509, dtype=f32=1953459302, purpose=1601793633, count=6)
+        let verts: [f32; 6] = [0.0, 50.0, 100.0, 25.0, 200.0, 50.0];
+        let rec_size = (28 + verts.len() * 4) as i32;
+        stream.extend_from_slice(&1044266509u32.to_le_bytes());
+        stream.extend_from_slice(&rec_size.to_le_bytes());
+        stream.extend_from_slice(&1953459302u32.to_le_bytes());
+        stream.extend_from_slice(&1601793633u32.to_le_bytes());
+        stream.extend_from_slice(&(verts.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&0u64.to_le_bytes());
+        for v in verts {
+            stream.extend_from_slice(&v.to_le_bytes());
+        }
+
+        // 3. DrawVertices (cmd=1313429092, size=48, mode=polygon fill 1886350457, scale 200x100)
+        stream.extend_from_slice(&1313429092u32.to_le_bytes());
+        stream.extend_from_slice(&48i32.to_le_bytes());
+        stream.extend_from_slice(&1886350457u32.to_le_bytes());
+        stream.extend_from_slice(&1.5f32.to_le_bytes());
+        stream.extend_from_slice(&0u64.to_le_bytes());
+        stream.extend_from_slice(&[50u8, 200u8, 255u8, 128u8]);
+        stream.extend_from_slice(&200i32.to_le_bytes());
+        stream.extend_from_slice(&100i32.to_le_bytes());
+        stream.extend_from_slice(&[0u8; 12]);
+
+        let track = TrackId {
+            track_type: 0,
+            index: 0,
+        };
+        let frame = parse_graphic_stream_bytes(&stream, false, track, 1).expect("parsed frame");
+        assert_eq!(frame.frame_x, 10);
+        assert_eq!(frame.frame_y, 20);
+        assert_eq!(frame.frame_w, 400);
+        assert_eq!(frame.frame_h, 200);
+        assert_eq!(frame.primitives.len(), 1);
+        let p = &frame.primitives[0];
+        assert!(p.is_fill);
+        assert_eq!(p.rgba, [50, 200, 255, 128]);
+        // Scale 200x100 -> 400x200 doubles every vertex coordinate
+        assert_eq!(p.points, vec![(0.0, 100.0), (200.0, 50.0), (400.0, 100.0)]);
     }
 }
 

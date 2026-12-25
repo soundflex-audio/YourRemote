@@ -582,6 +582,42 @@ pub enum PluginPresetAction {
     CopySetup,
 }
 
+/// One installable plugin entry available for a track/slot reported by LV1's `MixerChainerCore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailablePluginItem {
+    /// Index in LV1's `CPluginInfo*` catalog vector (stable within the running LV1 session).
+    pub index: u32,
+    /// Native plugin display name (e.g. `"EMO-Q4 Stereo"`, `"F6-RTA Stereo"`).
+    pub name: String,
+    /// Primary Waves plugin category (e.g. `"EQ"`, `"Dynamics"`, `"Reverb"`).
+    pub category: String,
+}
+
+/// One vector primitive extracted from a Waves `GraphicStream` frame (`DrawVertices`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginGraphPrimitive {
+    /// `true` for filled polygon (`'poly'`), `false` for polyline / line strip.
+    pub is_fill: bool,
+    /// Stroke width in native plugin pixels.
+    pub stroke_width: f32,
+    /// RGBA color bytes (`[r, g, b, a]`).
+    pub rgba: [u8; 4],
+    /// Vertices in native frame-local pixel coordinates `(x, y)` relative to `frame_x, frame_y`.
+    pub points: Vec<(f32, f32)>,
+}
+
+/// One real-time plugin `GraphicStream` frame (RTA spectrum, dynamic EQ curve, waveform, GR graph).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginGraphFrame {
+    pub track: TrackId,
+    pub slot: u8,
+    pub frame_x: i16,
+    pub frame_y: i16,
+    pub frame_w: u16,
+    pub frame_h: u16,
+    pub primitives: Vec<PluginGraphPrimitive>,
+}
+
 /// Per-client live `WmsdChanged` subscription filter.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WmsdSubscription {
@@ -714,6 +750,37 @@ pub trait MixerBackend: Send + Sync + 'static {
         Err("Native plugin preset/setup actions not supported by backend".into())
     }
 
+    /// List all compatible Waves plugins installable into `(track, slot)`.
+    fn wmsd_list_available_plugins(
+        &self,
+        _track: TrackId,
+        _slot: u8,
+    ) -> Result<Vec<AvailablePluginItem>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Load a plugin from LV1's native catalog into rack `(track, slot)`.
+    fn wmsd_load_plugin(
+        &self,
+        _track: TrackId,
+        _slot: u8,
+        _plugin_index: u32,
+        _plugin_name: &str,
+    ) -> Result<(), String> {
+        Err("Plugin rack loading not supported by backend".into())
+    }
+
+    /// Remove the currently loaded plugin from rack `(track, slot)`.
+    fn wmsd_remove_plugin(&self, _track: TrackId, _slot: u8) -> Result<(), String> {
+        Err("Plugin rack removal not supported by backend".into())
+    }
+
+    /// Poll one real-time `GraphicStream` vector frame (RTA / dynamic curves / waveforms)
+    /// for an actively viewed plugin slot. Returns `None` if unavailable or empty.
+    fn read_plugin_graph(&self, _track: TrackId, _slot: u8) -> Option<PluginGraphFrame> {
+        None
+    }
+
     /// Write one WMSD control value or text (guarded by [`is_wmsd_write_allowed`])
     /// and read back the resulting value + formatted display text.
     fn wmsd_set(
@@ -796,6 +863,34 @@ pub enum ClientReliableMsg {
     },
     /// Replace per-client live `WmsdChanged` subscription filters.
     WmsdSubscribe { subs: Vec<WmsdSubscription> },
+    /// Query all compatible Waves plugins installable into rack `(track, slot)`.
+    WmsdListAvailablePlugins {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+    },
+    /// Load a Waves plugin into rack `(track, slot)`.
+    WmsdLoadPlugin {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+        plugin_index: u32,
+        plugin_name: String,
+    },
+    /// Remove the loaded Waves plugin from rack `(track, slot)`.
+    WmsdRemovePlugin {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+    },
+    /// Subscribe (or unsubscribe when `track`/`slot` is `None`) to real-time `0x04`
+    /// `GraphicStream` frames for the currently open plugin panel.
+    SubscribePluginGraph {
+        #[serde(default)]
+        track: Option<TrackId>,
+        #[serde(default)]
+        slot: Option<u8>,
+    },
 }
 
 /// Incremental state mutation broadcast with a monotonic revision number.
@@ -906,6 +1001,19 @@ pub enum ServerReliableMsg {
     WmsdChanged {
         events: Vec<WmsdValueEntry>,
     },
+    WmsdAvailablePlugins {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+        plugins: Vec<AvailablePluginItem>,
+    },
+    WmsdRackOpResult {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+        ok: bool,
+        error: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -915,6 +1023,7 @@ pub enum ServerReliableMsg {
 pub const DGRAM_TAG_METERS: u8 = 0x01;
 pub const DGRAM_TAG_TILE_FRAME: u8 = 0x02;
 pub const DGRAM_TAG_METERS_V2: u8 = 0x03;
+pub const DGRAM_TAG_PLUGIN_GRAPH: u8 = 0x04;
 pub const METER_ENTRY_BYTES: usize = 8;
 pub const METER_V2_ENTRY_BYTES: usize = 22;
 
@@ -1117,6 +1226,145 @@ pub fn decode_meter_datagram_v2(buf: &[u8]) -> Option<(u32, Vec<MeterExtSample>)
         off += METER_V2_ENTRY_BYTES;
     }
     Some((seq, out))
+}
+
+/// Maximum payload budget for a single `0x04` real-time plugin graph QUIC datagram.
+pub const MAX_PLUGIN_GRAPH_DGRAM_BYTES: usize = 1120;
+
+/// Encode a `PluginGraphFrame` into a compact binary datagram (`DGRAM_TAG_PLUGIN_GRAPH = 0x04`).
+///
+/// Header (18 bytes):
+/// `[tag=0x04][seq:u32 LE][tt:u8][track:u16 LE][slot:u8][fx:i16 LE][fy:i16 LE][fw:u16 LE][fh:u16 LE][prim_count:u8]`
+/// Each primitive:
+/// `[flags:u8][r,g,b,a:4B][stroke_q4:u8][pt_count:u16 LE] + pt_count * [x_q16:u16 LE, y_q16:u16 LE]`
+/// Coordinates are normalized to `[0..65535]` relative to `frame_w × frame_h`.
+/// Automatically thins vertex lists if needed so the datagram stays within `MAX_PLUGIN_GRAPH_DGRAM_BYTES`.
+pub fn encode_plugin_graph_datagram(seq: u32, frame: &PluginGraphFrame) -> Vec<u8> {
+    let fw = frame.frame_w.max(1) as f32;
+    let fh = frame.frame_h.max(1) as f32;
+    let mut buf = Vec::with_capacity(512);
+    buf.push(DGRAM_TAG_PLUGIN_GRAPH);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.push(frame.track.track_type);
+    buf.extend_from_slice(&frame.track.index.to_le_bytes());
+    buf.push(frame.slot);
+    buf.extend_from_slice(&frame.frame_x.to_le_bytes());
+    buf.extend_from_slice(&frame.frame_y.to_le_bytes());
+    buf.extend_from_slice(&frame.frame_w.to_le_bytes());
+    buf.extend_from_slice(&frame.frame_h.to_le_bytes());
+    buf.push(0u8); // placeholder for prim_count
+
+    let mut written_prims: u8 = 0;
+    for prim in frame.primitives.iter().take(32) {
+        if prim.points.len() < 2 {
+            continue;
+        }
+        // Leave 8 bytes for primitive header + at least 8 bytes for 2 vertices.
+        let avail = MAX_PLUGIN_GRAPH_DGRAM_BYTES.saturating_sub(buf.len());
+        if avail < 16 {
+            break;
+        }
+        let max_pts = ((avail - 8) / 4).min(160);
+        let src_len = prim.points.len();
+        let stride = if src_len > max_pts {
+            (src_len + max_pts - 1) / max_pts
+        } else {
+            1
+        };
+        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(src_len.min(max_pts));
+        let mut idx = 0usize;
+        while idx < src_len && pts.len() < max_pts {
+            pts.push(prim.points[idx]);
+            idx += stride;
+        }
+        if let Some(&last) = prim.points.last() {
+            if pts.last() != Some(&last) && pts.len() < max_pts {
+                pts.push(last);
+            } else if !pts.is_empty() && pts.last() != Some(&last) {
+                let last_idx = pts.len() - 1;
+                pts[last_idx] = last;
+            }
+        }
+        if pts.len() < 2 {
+            continue;
+        }
+        let flags: u8 = if prim.is_fill { 1 } else { 0 };
+        let stroke_q4 = (prim.stroke_width * 4.0).round().clamp(1.0, 255.0) as u8;
+        buf.push(flags);
+        buf.extend_from_slice(&prim.rgba);
+        buf.push(stroke_q4);
+        buf.extend_from_slice(&(pts.len() as u16).to_le_bytes());
+        for (px, py) in pts {
+            let nx = ((px / fw).clamp(0.0, 1.0) * 65535.0).round() as u16;
+            let ny = ((py / fh).clamp(0.0, 1.0) * 65535.0).round() as u16;
+            buf.extend_from_slice(&nx.to_le_bytes());
+            buf.extend_from_slice(&ny.to_le_bytes());
+        }
+        written_prims = written_prims.saturating_add(1);
+    }
+    buf[17] = written_prims;
+    buf
+}
+
+/// Decode a `DGRAM_TAG_PLUGIN_GRAPH` (`0x04`) binary datagram back into `(seq, PluginGraphFrame)`.
+pub fn decode_plugin_graph_datagram(buf: &[u8]) -> Option<(u32, PluginGraphFrame)> {
+    if buf.len() < 18 || buf[0] != DGRAM_TAG_PLUGIN_GRAPH {
+        return None;
+    }
+    let seq = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let track = TrackId {
+        track_type: buf[5],
+        index: u16::from_le_bytes([buf[6], buf[7]]),
+    };
+    let slot = buf[8];
+    let frame_x = i16::from_le_bytes([buf[9], buf[10]]);
+    let frame_y = i16::from_le_bytes([buf[11], buf[12]]);
+    let frame_w = u16::from_le_bytes([buf[13], buf[14]]);
+    let frame_h = u16::from_le_bytes([buf[15], buf[16]]);
+    let prim_count = buf[17] as usize;
+    let fw = frame_w.max(1) as f32;
+    let fh = frame_h.max(1) as f32;
+
+    let mut off = 18usize;
+    let mut primitives = Vec::with_capacity(prim_count);
+    for _ in 0..prim_count {
+        if off + 8 > buf.len() {
+            break;
+        }
+        let flags = buf[off];
+        let rgba = [buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4]];
+        let stroke_width = buf[off + 5] as f32 / 4.0;
+        let pt_count = u16::from_le_bytes([buf[off + 6], buf[off + 7]]) as usize;
+        off += 8;
+        if off + pt_count * 4 > buf.len() {
+            break;
+        }
+        let mut points = Vec::with_capacity(pt_count);
+        for _ in 0..pt_count {
+            let nx = u16::from_le_bytes([buf[off], buf[off + 1]]) as f32 / 65535.0;
+            let ny = u16::from_le_bytes([buf[off + 2], buf[off + 3]]) as f32 / 65535.0;
+            points.push((nx * fw, ny * fh));
+            off += 4;
+        }
+        primitives.push(PluginGraphPrimitive {
+            is_fill: (flags & 1) != 0,
+            stroke_width,
+            rgba,
+            points,
+        });
+    }
+    Some((
+        seq,
+        PluginGraphFrame {
+            track,
+            slot,
+            frame_x,
+            frame_y,
+            frame_w,
+            frame_h,
+            primitives,
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2509,5 +2757,57 @@ mod tests {
         let filtered = filter_wmsd_events(&subs, &[updated.clone(), other]);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].addr, param0);
+    }
+
+    #[test]
+    fn plugin_graph_datagram_roundtrip_and_thinning() {
+        let track = TrackId {
+            track_type: 0,
+            index: 3,
+        };
+        let dense_pts: Vec<(f32, f32)> = (0..400)
+            .map(|i| (i as f32 * 1.5, 100.0 + (i as f32 * 0.1).sin() * 40.0))
+            .collect();
+        let frame = PluginGraphFrame {
+            track,
+            slot: 2,
+            frame_x: 24,
+            frame_y: 48,
+            frame_w: 600,
+            frame_h: 240,
+            primitives: vec![
+                PluginGraphPrimitive {
+                    is_fill: true,
+                    stroke_width: 1.5,
+                    rgba: [40, 190, 255, 96],
+                    points: dense_pts,
+                },
+                PluginGraphPrimitive {
+                    is_fill: false,
+                    stroke_width: 2.0,
+                    rgba: [255, 220, 60, 255],
+                    points: vec![(0.0, 120.0), (300.0, 60.0), (600.0, 120.0)],
+                },
+            ],
+        };
+        let encoded = encode_plugin_graph_datagram(77, &frame);
+        assert!(encoded.len() <= MAX_PLUGIN_GRAPH_DGRAM_BYTES);
+        assert_eq!(encoded[0], DGRAM_TAG_PLUGIN_GRAPH);
+
+        let (seq, decoded) = decode_plugin_graph_datagram(&encoded).expect("valid decode");
+        assert_eq!(seq, 77);
+        assert_eq!(decoded.track, track);
+        assert_eq!(decoded.slot, 2);
+        assert_eq!(decoded.frame_x, 24);
+        assert_eq!(decoded.frame_y, 48);
+        assert_eq!(decoded.frame_w, 600);
+        assert_eq!(decoded.frame_h, 240);
+        assert_eq!(decoded.primitives.len(), 2);
+        assert!(decoded.primitives[0].is_fill);
+        assert!(decoded.primitives[0].points.len() <= 160);
+        assert!(!decoded.primitives[1].is_fill);
+        assert_eq!(decoded.primitives[1].rgba, [255, 220, 60, 255]);
+        assert!((decoded.primitives[1].points[1].0 - 300.0).abs() < 0.1);
+        assert!((decoded.primitives[1].points[1].1 - 60.0).abs() < 0.1);
     }
 }
