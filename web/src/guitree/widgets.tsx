@@ -43,6 +43,14 @@ export interface GuiTreeBinding {
   isParamDisabled?(paramName: string): boolean;
   getParamSubSeq?(paramName: string): number;
   getMeter?(name: string): number;
+  /** High-frequency (33 Hz) direct meter subscription so VuWidget updates DOM refs with zero React re-renders. */
+  subscribeMeter?(name: string, listener: (norm: number, clip?: boolean) => void): () => void;
+  /** Optional dynamic `<ControlColor>` fill override (e.g. LV1 strip palette color on Name / Channel Number bg). */
+  getControlColor?(name: string): string | undefined;
+  /** Optional dynamic contrast text color override paired with `getControlColor`. */
+  getControlTextColor?(name: string): string | undefined;
+  /** Optional normalized default value (0..1) for double-click reset when ParamXML lacks a linear scale. */
+  getDefaultValue?(name: string): number | undefined;
   onAction?(name: string, payload?: unknown): void;
   getMenuItems?(name: string): string[];
 }
@@ -394,7 +402,10 @@ function NativeOverflowSpriteImg({
   const lh = naturalDims ? Math.round(naturalDims.h / spriteScale) : 0;
 
   const overflowStyle: React.CSSProperties =
-    naturalDims && (lw > rect.w + 2 || lh > rect.h + 2)
+    naturalDims &&
+    (lw > rect.w + 2 ||
+      lh > rect.h + 2 ||
+      (Math.abs(lw - rect.w) <= 2 && lh < rect.h - 4 && lh >= rect.h * 0.5))
       ? {
           inset: 'auto',
           left: 0,
@@ -722,13 +733,15 @@ export const ToggleWidget: GuiWidgetComponent = ({
     binding.onAction?.(bindKey);
   };
 
+  const dynamicBgColor = binding.getControlColor?.(bindKey);
+  const dynamicTextColor = binding.getControlTextColor?.(bindKey);
+
   return (
     <div
       style={{
         ...baseControlStyle(controller.rect, controller.zIndex, !displayOnly, disabled),
-        backgroundColor: controller.controlColor
-          ? cssColor(controller.controlColor)
-          : undefined,
+        backgroundColor:
+          dynamicBgColor ?? (controller.controlColor ? cssColor(controller.controlColor) : undefined),
       }}
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => {
@@ -772,6 +785,7 @@ export const ToggleWidget: GuiWidgetComponent = ({
           style={{
             ...inlineTextBox,
             ...fontStyleFromTextWin(tw, tw?.rect?.h ?? controller.rect.h),
+            ...(dynamicTextColor ? { color: dynamicTextColor } : {}),
           }}
         >
           {textContent}
@@ -1282,7 +1296,13 @@ export const SliderWidget: GuiWidgetComponent = ({
   const [hovered, setHovered] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [thumbDims, setThumbDims] = useState<{ w: number; h: number } | null>(null);
-  const dragRef = useRef<{ startPos: number; startVal: number; direct: boolean } | null>(null);
+  const dragRef = useRef<{
+    startPos: number;
+    startVal: number;
+    direct: boolean;
+    rotated90: boolean;
+    effScale: number;
+  } | null>(null);
 
   const val = clamp01(binding.getValue(bindKey));
   const area = controller.thumbMovementArea ?? controller.rect;
@@ -1369,10 +1389,29 @@ export const SliderWidget: GuiWidgetComponent = ({
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
     const direct = Boolean(controller.flags.SliderMouseTrackKnob);
+    const box = e.currentTarget.getBoundingClientRect();
+    const rotated90 = isHorizontal ? box.height > box.width * 1.4 : box.width > box.height * 1.4;
+    const screenSpan = isHorizontal
+      ? rotated90
+        ? box.height
+        : box.width
+      : rotated90
+        ? box.width
+        : box.height;
+    const logicalSpan = isHorizontal ? Math.max(1, controller.rect.w) : Math.max(1, controller.rect.h);
+    const effScale = screenSpan > 4 ? screenSpan / logicalSpan : Math.max(0.25, scale);
     dragRef.current = {
-      startPos: isHorizontal ? e.clientX : e.clientY,
+      startPos: isHorizontal
+        ? rotated90
+          ? e.clientY
+          : e.clientX
+        : rotated90
+          ? e.clientX
+          : e.clientY,
       startVal: val,
       direct,
+      rotated90,
+      effScale,
     };
     binding.beginGesture?.([bindKey]);
     if (direct) {
@@ -1386,11 +1425,14 @@ export const SliderWidget: GuiWidgetComponent = ({
       updateFromClientPos(e.currentTarget, e.clientX, e.clientY);
       return;
     }
+    const { startPos, startVal, rotated90, effScale } = dragRef.current;
     const delta = isHorizontal
-      ? (e.clientX - dragRef.current.startPos) / Math.max(0.25, scale)
-      : (dragRef.current.startPos - e.clientY) / Math.max(0.25, scale);
+      ? ((rotated90 ? e.clientY : e.clientX) - startPos) / Math.max(0.2, effScale)
+      : rotated90
+        ? (e.clientX - startPos) / Math.max(0.2, effScale)
+        : (startPos - e.clientY) / Math.max(0.2, effScale);
     const denom = Math.max(40, travel * (e.shiftKey ? 3 : 1));
-    binding.setValue(bindKey, clamp01(dragRef.current.startVal + delta / denom));
+    binding.setValue(bindKey, clamp01(startVal + delta / denom));
   };
 
   const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1409,7 +1451,8 @@ export const SliderWidget: GuiWidgetComponent = ({
   const onDoubleClick = (e: React.MouseEvent) => {
     if (disabled) return;
     e.stopPropagation();
-    binding.setValue(bindKey, getNormalizedParamDefault(param));
+    const defVal = binding.getDefaultValue?.(bindKey) ?? getNormalizedParamDefault(param);
+    binding.setValue(bindKey, defVal);
     binding.onAction?.(bindKey, { reset: true });
   };
 
@@ -1417,17 +1460,42 @@ export const SliderWidget: GuiWidgetComponent = ({
     ? `inset(0 ${((1 - val) * 100).toFixed(2)}% 0 0)`
     : `inset(${((1 - val) * 100).toFixed(2)}% 0 0 0)`;
 
+  const trimBottomShadowHit = !isHorizontal && !slitBgSrc && thumbH >= 48 && controller.rect.h > 200;
+
   return (
     <div
-      style={baseControlStyle(controller.rect, controller.zIndex, true, disabled)}
-      onPointerEnter={() => setHovered(true)}
-      onPointerLeave={() => setHovered(false)}
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
-      onPointerCancel={onPointerUp}
-      onDoubleClick={onDoubleClick}
+      style={{
+        ...baseControlStyle(controller.rect, controller.zIndex, !trimBottomShadowHit, disabled),
+      }}
+      onPointerEnter={trimBottomShadowHit ? undefined : () => setHovered(true)}
+      onPointerLeave={trimBottomShadowHit ? undefined : () => setHovered(false)}
+      onPointerDown={trimBottomShadowHit ? undefined : onPointerDown}
+      onPointerMove={trimBottomShadowHit ? undefined : onPointerMove}
+      onPointerUp={trimBottomShadowHit ? undefined : onPointerUp}
+      onPointerCancel={trimBottomShadowHit ? undefined : onPointerUp}
+      onDoubleClick={trimBottomShadowHit ? undefined : onDoubleClick}
     >
+      {trimBottomShadowHit && (
+        <div
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: '16px',
+            pointerEvents: disabled ? 'none' : 'auto',
+            cursor: disabled ? 'default' : 'ns-resize',
+            touchAction: 'none',
+          }}
+          onPointerEnter={() => setHovered(true)}
+          onPointerLeave={() => setHovered(false)}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+          onDoubleClick={onDoubleClick}
+        />
+      )}
       {slitBgSrc && <SpriteImg src={slitBgSrc} style={{ objectFit: 'contain' }} />}
       {slitFgSrc && (
         <SpriteImg src={slitFgSrc} style={{ objectFit: 'contain', clipPath: fgClip }} />
@@ -1920,6 +1988,8 @@ export const VuWidget: GuiWidgetComponent = ({
   resolveSprite,
   disabled,
 }) => {
+  const fillRef = useRef<HTMLDivElement | null>(null);
+  const fgImgRef = useRef<HTMLImageElement | null>(null);
   const level = clamp01(
     binding.getMeter ? binding.getMeter(bindKey) : binding.getValue(bindKey),
   );
@@ -1931,8 +2001,42 @@ export const VuWidget: GuiWidgetComponent = ({
     param?.meterOrientation?.toLowerCase() === 'topright' ||
     /attn|atten|gr|reduction|duck/i.test(controller.name) ||
     /attn|atten|gr|reduction/i.test(controller.primaryParam || '');
+  const isPolygon = controller.primitive === 'PolygonVU' || Boolean(controller.polygonVu);
 
-  if (controller.primitive === 'PolygonVU' || controller.polygonVu) {
+  const bgSrc = !isPolygon && controller.backgroundImages[0]
+    ? resolveSprite(controller.backgroundImages[0])
+    : undefined;
+  const fgSrc = !isPolygon && controller.foregroundImages[0]
+    ? resolveSprite(controller.foregroundImages[0])
+    : undefined;
+  const isAttenMask = isGainReduction && Boolean(bgSrc && fgSrc);
+
+  useEffect(() => {
+    if (!binding.subscribeMeter) return;
+    const applyLevel = (rawNorm: number) => {
+      const lv = clamp01(rawNorm);
+      const pct = `${(lv * 100).toFixed(2)}%`;
+      if (isPolygon) {
+        const el = fillRef.current;
+        if (!el) return;
+        if (isHorizontal) el.style.width = pct;
+        else el.style.height = pct;
+      } else {
+        const clip = isHorizontal
+          ? `inset(0 ${((1 - lv) * 100).toFixed(2)}% 0 0)`
+          : isAttenMask
+            ? `inset(${pct} 0 0 0)`
+            : isGainReduction
+              ? `inset(0 0 ${((1 - lv) * 100).toFixed(2)}% 0)`
+              : `inset(${((1 - lv) * 100).toFixed(2)}% 0 0 0)`;
+        if (fgImgRef.current) fgImgRef.current.style.clipPath = clip;
+        if (fillRef.current) fillRef.current.style.clipPath = clip;
+      }
+    };
+    return binding.subscribeMeter(bindKey, (norm) => applyLevel(norm));
+  }, [binding.subscribeMeter, bindKey, isPolygon, isHorizontal, isGainReduction, isAttenMask]);
+
+  if (isPolygon) {
     const pv = controller.polygonVu;
     const bg = cssColor(pv?.backgroundColor, '#161a20');
     const c1 = cssColor(pv?.meterColors[0], '#2ed573');
@@ -1979,23 +2083,14 @@ export const VuWidget: GuiWidgetComponent = ({
           overflow: 'hidden',
         }}
       >
-        <div style={fillStyle} />
+        <div ref={fillRef} style={fillStyle} />
       </div>
     );
   }
 
-  // Sprite-based VU
-  const bgSrc = controller.backgroundImages[0]
-    ? resolveSprite(controller.backgroundImages[0])
-    : undefined;
-  const fgSrc = controller.foregroundImages[0]
-    ? resolveSprite(controller.foregroundImages[0])
-    : undefined;
-
   // Sprite-based VU:
   // For Waves top-down AttenuationMeter with both BackGround (lit bar) & ForeGround (dark cover),
   // ForeGround masks the unattenuated bottom portion and recedes from the top as level increases.
-  const isAttenMask = isGainReduction && Boolean(bgSrc && fgSrc);
   const clipPath = isHorizontal
     ? `inset(0 ${((1 - level) * 100).toFixed(2)}% 0 0)`
     : isAttenMask
@@ -2012,9 +2107,25 @@ export const VuWidget: GuiWidgetComponent = ({
         <div style={{ position: 'absolute', inset: 0, background: '#161a20' }} />
       )}
       {fgSrc ? (
-        <SpriteImg src={fgSrc} style={{ clipPath }} />
+        <img
+          ref={fgImgRef}
+          src={fgSrc}
+          alt=""
+          draggable={false}
+          style={{
+            position: 'absolute',
+            inset: 0,
+            width: '100%',
+            height: '100%',
+            objectFit: 'fill',
+            pointerEvents: 'none',
+            userSelect: 'none',
+            clipPath,
+          }}
+        />
       ) : (
         <div
+          ref={fillRef}
           style={{
             position: 'absolute',
             inset: 0,
@@ -2929,14 +3040,31 @@ export const TextEntryWidget: GuiWidgetComponent = ({
     binding.onAction?.(bindKey, { text: draft });
   };
 
+  const displayOnly = isDisplayOnlyController(controller);
+  const dynamicBgColor = binding.getControlColor?.(bindKey);
+  const dynamicTextColor = binding.getControlTextColor?.(bindKey);
+  const editOnDoubleClick = Boolean(controller.flags.AlwaysUpdateTextEntry);
+
   return (
     <div
       style={{
-        ...baseControlStyle(controller.rect, controller.zIndex, true, disabled),
-        backgroundColor: controller.controlColor ? cssColor(controller.controlColor) : undefined,
+        ...baseControlStyle(controller.rect, controller.zIndex, !displayOnly, disabled),
+        backgroundColor:
+          dynamicBgColor ?? (controller.controlColor ? cssColor(controller.controlColor) : undefined),
       }}
       onClick={(e) => {
-        if (disabled || editing) return;
+        if (disabled || editing || displayOnly) return;
+        e.stopPropagation();
+        if (editOnDoubleClick) {
+          binding.onAction?.(bindKey, { click: true });
+          return;
+        }
+        setDraft(display);
+        setEditing(true);
+      }}
+      onDoubleClick={(e) => {
+        if (disabled || editing || displayOnly) return;
+        if (!controller.flags.ReciveTextEntery) return;
         e.stopPropagation();
         setDraft(display);
         setEditing(true);
@@ -2977,6 +3105,7 @@ export const TextEntryWidget: GuiWidgetComponent = ({
             inset: 0,
             padding: '0 2px',
             ...fontStyle,
+            ...(dynamicTextColor ? { color: dynamicTextColor } : {}),
           }}
         >
           {display}

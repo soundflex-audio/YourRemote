@@ -1,14 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import {
-  DynCurveCanvas,
-  EqCurveCanvas,
-  type DynMetersSpec,
-  type DynSpec,
-  type EqBandSpec,
-  type EqBandType,
-  type FilterSpec,
-} from '../../guitree/custom';
-import { lv1SpriteUrl, useZipAssetsVersion, type Lv1SkinManifest } from '../../lv1Skin';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type { DynSpec, EqBandSpec, EqBandType, FilterSpec } from '../../guitree/custom/dspMath';
+import type { Lv1SkinManifest } from '../../lv1Skin';
 import { trackKey, type MeterExtReading, type StripState, type TrackId } from '../../types';
 import {
   useWmsdBatch,
@@ -17,7 +9,12 @@ import {
   type WmsdClientStore,
 } from '../../wmsdClient';
 import { getDynEqWmsdItems } from './modes';
-import './overview.css';
+import { OvvXmlModule } from './OvvXmlModule';
+import {
+  createOverviewCustomWidgets,
+  type OverviewCustomWidgetDeps,
+} from './overviewCustomWidgets';
+import { createOverviewGuiTreeBinding } from './overviewGuiTreeBinding';
 
 export interface DynEqBayProps {
   strip: StripState;
@@ -62,7 +59,6 @@ function readRealWorld(
   }
   if (!Number.isFinite(entry.value)) return fallback;
   if (entry.mode === 3) return entry.value;
-  // Optimistic mode=0 write while text is empty: convert normalized state back to real-world preview.
   const hasRange = Boolean(props?.ok && props.max > props.min);
   const minS = hasRange ? props!.min : 0;
   const maxS = hasRange
@@ -158,23 +154,16 @@ export function readTrackDspState(
   const sec2On = readBool(get(1, 2, 1));
   const sec2Freq = getRw(1, 2, 2, 16, 21357, true, 80);
 
-  // Determine HPF / LPF honestly from live frequencies
   let lpf: FilterSpec | undefined;
   let hpf: FilterSpec | undefined;
   if (hasF2) {
     if (sec1On) {
-      if (sec1Freq >= 1000) {
-        lpf = { enabled: true, freq: sec1Freq, slope: 12 };
-      } else {
-        hpf = { enabled: true, freq: sec1Freq, slope: 12 };
-      }
+      if (sec1Freq >= 1000) lpf = { enabled: true, freq: sec1Freq, slope: 12 };
+      else hpf = { enabled: true, freq: sec1Freq, slope: 12 };
     }
     if (sec2On) {
-      if (!hpf && sec2Freq < 2000) {
-        hpf = { enabled: true, freq: sec2Freq, slope: 12 };
-      } else if (!lpf) {
-        lpf = { enabled: true, freq: sec2Freq, slope: 12 };
-      }
+      if (!hpf && sec2Freq < 2000) hpf = { enabled: true, freq: sec2Freq, slope: 12 };
+      else if (!lpf) lpf = { enabled: true, freq: sec2Freq, slope: 12 };
     }
   }
 
@@ -230,210 +219,83 @@ export function readTrackDspState(
       }))
     : [];
 
-  return {
-    hasF2,
-    f2Bypassed,
-    hpf,
-    lpf,
-    hasD5,
-    d5Bypassed,
-    dyn,
-    hasQ4,
-    q4Bypassed,
-    bands,
-  };
+  return { hasF2, f2Bypassed, hpf, lpf, hasD5, d5Bypassed, dyn, hasQ4, q4Bypassed, bands };
 }
 
 /**
- * Native LV1 OVVDynEq Bay (94x276):
- * Renders compact EqCurveCanvas + DynCurveCanvas with live v2 GR meters and F2 / D5 / Q4 bypass pills.
- * Clicking the curves jumps directly to the Channel page.
+ * Official LV1 Dyn/EQ Bay (`OVVDynEq`, 94x276) rendered directly through `WavesGUITreeRenderer`.
  */
 export const DynEqBay = React.memo(function DynEqBay({
   strip,
-  skin,
   wmsdStore = null,
   selected = false,
   onOpenChannel,
   onSelect,
   skipFetch = false,
 }: DynEqBayProps) {
-  useZipAssetsVersion();
-  const storeVersion = useWmsdStoreVersion(wmsdStore);
-  const items = useMemo(
+  const version = useWmsdStoreVersion(wmsdStore);
+  const [meterSnap, setMeterSnap] = useState<MeterExtReading | null>(null);
+
+  const queryItems = useMemo(
     () => (skipFetch ? [] : getDynEqWmsdItems(strip.id)),
     [skipFetch, strip.id.track_type, strip.id.index],
   );
-  const { values } = useWmsdBatch(wmsdStore, items, skipFetch ? undefined : 'ovv-dyneq');
+  useWmsdBatch(skipFetch ? null : wmsdStore, queryItems, `ovv-dyneq-${trackKey(strip.id)}`);
 
-  const [extMeter, setExtMeter] = useState<MeterExtReading | undefined>(() =>
-    wmsdStore?.getExtMeter(strip.id),
-  );
-
-  // Poll live v2 extended GR meters cleanly at ~16 Hz only while mounted
   useEffect(() => {
     if (!wmsdStore) {
-      setExtMeter(undefined);
+      setMeterSnap(null);
       return;
     }
-    const tick = () => {
-      const next = wmsdStore.getExtMeter(strip.id);
-      setExtMeter((prev) => {
-        if (!next && !prev) return prev;
-        if (
-          prev &&
-          next &&
-          prev.inL === next.inL &&
-          prev.inR === next.inR &&
-          prev.gateGr === next.gateGr &&
-          prev.compGr === next.compGr &&
-          prev.limGr === next.limGr &&
-          prev.combGr === next.combGr
-        ) {
-          return prev;
-        }
-        return next ? { ...next } : undefined;
-      });
+    const poll = () => {
+      const m = wmsdStore.getExtMeter(strip.id);
+      if (m) setMeterSnap({ ...m });
     };
-    tick();
-    const id = window.setInterval(tick, 60);
+    poll();
+    const id = window.setInterval(poll, 70);
     return () => window.clearInterval(id);
   }, [wmsdStore, strip.id.track_type, strip.id.index]);
 
   const dsp = useMemo(() => {
-    void values;
-    void storeVersion;
+    void version;
     return readTrackDspState(wmsdStore, strip.id);
-  }, [wmsdStore, strip.id, values, storeVersion]);
+  }, [wmsdStore, strip.id, version]);
 
-  const dynMeters = useMemo<DynMetersSpec | undefined>(() => {
-    if (!extMeter) return undefined;
-    const inPeak = strip.channels >= 2 ? Math.max(extMeter.inL, extMeter.inR) : extMeter.inL;
-    return {
-      inputDb: inPeak > -140 ? inPeak : undefined,
-      gateGrDb: extMeter.gateGr,
-      compGrDb: extMeter.compGr,
-      limGrDb: extMeter.limGr,
-      combGrDb: extMeter.combGr,
-    };
-  }, [extMeter, strip.channels]);
+  const customDepsRef = useRef<OverviewCustomWidgetDeps>({
+    strip,
+    rackSlots: [],
+    dsp,
+    meterSnap,
+    onOpenChannel,
+  });
+  customDepsRef.current = { strip, rackSlots: [], dsp, meterSnap, onOpenChannel };
+  const customWidgets = useMemo(() => createOverviewCustomWidgets(customDepsRef), []);
 
-  const useSprites = skin.available;
-  const bgUrl = useSprites ? lv1SpriteUrl('OVVDynEq', 546) : '';
-  const key = trackKey(strip.id);
-  const hasAnyDsp = dsp.hasF2 || dsp.hasD5 || dsp.hasQ4;
-
-  const toggleProcessorBypass = (
-    e: React.MouseEvent,
-    group: 1 | 2 | 3,
-    currentlyBypassed: boolean,
-  ) => {
-    e.stopPropagation();
-    onSelect?.(key);
-    if (!wmsdStore) return;
-    void wmsdStore
-      .setValue(
-        {
-          tt: strip.id.track_type,
-          track: strip.id.index,
-          group,
-          sec_type: 0,
-          sec_idx: -1,
-          cid: 1,
-        },
-        currentlyBypassed ? 0 : 1,
-      )
-      .catch(() => {
-        // Store handles rollback on failure
-      });
-  };
-
-  const openChannel = () => {
-    onSelect?.(key);
-    onOpenChannel?.(strip.id);
-  };
+  const binding = useMemo(() => {
+    void version;
+    return createOverviewGuiTreeBinding({
+      strip,
+      selected,
+      wmsdStore,
+      meterSnap,
+      onOp: () => {},
+      onSelect,
+      onOpenChannel,
+    });
+  }, [strip, selected, wmsdStore, meterSnap, version, onSelect, onOpenChannel]);
 
   return (
-    <div
-      className={`ovv-bay-canvas ovv-dyneq-canvas ${selected ? 'selected' : ''}`}
-      style={{
-        backgroundImage: bgUrl ? `url("${bgUrl}")` : undefined,
-      }}
-      onClick={(e) => {
-        e.stopPropagation();
-        openChannel();
-      }}
-    >
-      {/* F2 / D5 / Q4 Bypass Toggle Pills */}
-      <div className="ovv-dyneq-pills">
-        <button
-          type="button"
-          className={`ovv-dsp-pill ${!dsp.hasF2 ? 'absent' : dsp.f2Bypassed ? 'bypassed' : 'active'}`}
-          disabled={!dsp.hasF2 || !wmsdStore}
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => toggleProcessorBypass(e, 1, dsp.f2Bypassed)}
-        >
-          F2
-        </button>
-        <button
-          type="button"
-          className={`ovv-dsp-pill ${!dsp.hasD5 ? 'absent' : dsp.d5Bypassed ? 'bypassed' : 'active'}`}
-          disabled={!dsp.hasD5 || !wmsdStore}
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => toggleProcessorBypass(e, 2, dsp.d5Bypassed)}
-        >
-          D5
-        </button>
-        <button
-          type="button"
-          className={`ovv-dsp-pill ${!dsp.hasQ4 ? 'absent' : dsp.q4Bypassed ? 'bypassed' : 'active'}`}
-          disabled={!dsp.hasQ4 || !wmsdStore}
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => toggleProcessorBypass(e, 3, dsp.q4Bypassed)}
-        >
-          Q4
-        </button>
-      </div>
-
-      {/* Compact EQ + Filter Response Thumbnail */}
-      <div className="ovv-dyneq-plot">
-        {dsp.hasQ4 || dsp.hasF2 ? (
-          <EqCurveCanvas
-            bands={dsp.bands}
-            hpf={dsp.f2Bypassed ? undefined : dsp.hpf}
-            lpf={dsp.f2Bypassed ? undefined : dsp.lpf}
-            bypassed={dsp.hasQ4 ? dsp.q4Bypassed : dsp.f2Bypassed}
-            compact
-            onClick={openChannel}
-          />
-        ) : (
-          <div className="ovv-dyneq-empty">EQ Off</div>
-        )}
-      </div>
-
-      {/* Compact Dynamics Transfer + Live GR Meter Thumbnail */}
-      <div className="ovv-dyneq-plot">
-        {dsp.hasD5 ? (
-          <DynCurveCanvas
-            dyn={dsp.dyn}
-            meters={dynMeters}
-            compact
-            onClick={openChannel}
-          />
-        ) : (
-          <div className="ovv-dyneq-empty">{hasAnyDsp ? 'Dyn Off' : 'No DSP'}</div>
-        )}
-      </div>
-
-      <div className="ovv-dyneq-footer">
-        <span className="ovv-dyneq-gr-readout">
-          {dsp.hasD5 && extMeter && Math.abs(extMeter.combGr) >= 0.1
-            ? `GR -${Math.abs(extMeter.combGr).toFixed(1)}`
-            : hasAnyDsp
-              ? 'Edit'
-              : 'Idle'}
-        </span>
-      </div>
+    <div style={{ width: '100%', height: '100%', overflow: 'hidden' }}>
+      <OvvXmlModule
+        bundle="OVVDynEq"
+        subComp="ovDE"
+        binding={binding}
+        customWidgets={customWidgets}
+        scaleMode="native"
+        scale={1}
+      />
     </div>
   );
 });
+
+export default DynEqBay;

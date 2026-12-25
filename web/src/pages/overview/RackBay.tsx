@@ -1,14 +1,15 @@
-import React, { useMemo } from 'react';
-import { lv1SpriteUrl, useZipAssetsVersion, type Lv1SkinManifest } from '../../lv1Skin';
+import React, { useMemo, useRef } from 'react';
+import type { Lv1SkinManifest } from '../../lv1Skin';
 import { trackKey, type StripState, type TrackId } from '../../types';
-import {
-  useWmsdBatch,
-  useWmsdStoreVersion,
-  wmsdKey,
-  type WmsdClientStore,
-} from '../../wmsdClient';
+import { useWmsdBatch, useWmsdStoreVersion, type WmsdClientStore } from '../../wmsdClient';
+import { readTrackDspState } from './DynEqBay';
 import { getRackSlotWmsdItems } from './modes';
-import './overview.css';
+import { OvvXmlModule } from './OvvXmlModule';
+import {
+  createOverviewCustomWidgets,
+  type OverviewCustomWidgetDeps,
+} from './overviewCustomWidgets';
+import { createOverviewGuiTreeBinding } from './overviewGuiTreeBinding';
 
 export interface RackBayProps {
   strip: StripState;
@@ -73,136 +74,65 @@ export function readRackSlotsFromStore(
   return slots;
 }
 
-function pct(px: number, total: number): string {
-  return `${((px / total) * 100).toFixed(4)}%`;
-}
-
-const W = 94;
-const H = 276;
-
 /**
- * Native LV1 OVVRack Bay (94x276): 8 plugin insert slots bound to WMSD group=4.
- * Click a populated slot to open the plugin editor; click its tiny right edge toggle for bypass (cid=3).
+ * Official LV1 8-Slot Rack Bay (`OVVRack`, 94x276) rendered through `WavesGUITreeRenderer`.
  */
 export const RackBay = React.memo(function RackBay({
   strip,
-  skin,
   wmsdStore = null,
   selected = false,
   onOpenPlugin,
   onSelect,
   skipFetch = false,
 }: RackBayProps) {
-  useZipAssetsVersion();
-  const storeVersion = useWmsdStoreVersion(wmsdStore);
-  const items = useMemo(
+  const version = useWmsdStoreVersion(wmsdStore);
+  const queryItems = useMemo(
     () => (skipFetch ? [] : getRackSlotWmsdItems(strip.id)),
     [skipFetch, strip.id.track_type, strip.id.index],
   );
-  const { values } = useWmsdBatch(wmsdStore, items, skipFetch ? undefined : 'ovv-rack');
+  useWmsdBatch(skipFetch ? null : wmsdStore, queryItems, `ovv-rack-${trackKey(strip.id)}`);
 
-  const slots = useMemo<RackSlotSummary[]>(() => {
-    void values;
-    void storeVersion;
+  const rackSlots = useMemo(() => {
+    void version;
     return readRackSlotsFromStore(wmsdStore, strip.id);
-  }, [wmsdStore, strip.id, values, storeVersion]);
+  }, [wmsdStore, strip.id, version]);
 
-  const useSprites = skin.available;
-  const baseBgUrl = useSprites ? lv1SpriteUrl('OVVRack', 600) : '';
-  const key = trackKey(strip.id);
+  const emptyDsp = useMemo(() => readTrackDspState(null, strip.id), [strip.id]);
 
-  const handleToggleBypass = (e: React.MouseEvent, slot: number, currentBypassed: boolean) => {
-    e.stopPropagation();
-    onSelect?.(key);
-    if (!wmsdStore) return;
-    void wmsdStore
-      .setValue(
-        {
-          tt: strip.id.track_type,
-          track: strip.id.index,
-          group: 4,
-          sec_type: slot,
-          sec_idx: -1,
-          cid: 3,
-        },
-        currentBypassed ? 0 : 1,
-      )
-      .catch(() => {
-        // Store handles rollback on failure
-      });
-  };
+  const customDepsRef = useRef<OverviewCustomWidgetDeps>({
+    strip,
+    rackSlots,
+    dsp: emptyDsp,
+    meterSnap: null,
+    onOpenPlugin,
+  });
+  customDepsRef.current = { strip, rackSlots, dsp: emptyDsp, meterSnap: null, onOpenPlugin };
+  const customWidgets = useMemo(() => createOverviewCustomWidgets(customDepsRef), []);
+
+  const binding = useMemo(
+    () =>
+      createOverviewGuiTreeBinding({
+        strip,
+        selected,
+        wmsdStore,
+        onOp: () => {},
+        onSelect,
+      }),
+    [strip, selected, wmsdStore, onSelect],
+  );
 
   return (
-    <div
-      className={`ovv-bay-canvas ovv-rack-canvas ${selected ? 'selected' : ''}`}
-      style={{
-        backgroundImage: baseBgUrl ? `url("${baseBgUrl}")` : undefined,
-      }}
-      data-wmsd-track={wmsdKey({ tt: strip.id.track_type, track: strip.id.index, group: 4 })}
-    >
-      {slots.map((s) => {
-        const topPx = 3 + s.slot * 34;
-        const stateClass = !s.populated
-          ? 'empty'
-          : s.disabled
-            ? 'disabled'
-            : s.bypassed
-              ? 'bypassed'
-              : 'active';
-
-        const spriteRes = !s.populated
-          ? 452
-          : s.disabled
-            ? 4511
-            : s.bypassed
-              ? 451
-              : 450;
-
-        return (
-          <div
-            key={s.slot}
-            className={`lv1-abs ovv-rack-slot ${stateClass} ${useSprites ? 'has-sprite' : ''}`}
-            style={{
-              left: pct(2, W),
-              top: pct(topPx, H),
-              width: pct(90, W),
-              height: pct(32, H),
-              backgroundImage: useSprites
-                ? `url("${lv1SpriteUrl('OVVRack', spriteRes)}")`
-                : undefined,
-            }}
-          >
-            {s.populated ? (
-              <>
-                <button
-                  type="button"
-                  className="ovv-rack-open-btn"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelect?.(key);
-                    onOpenPlugin?.(strip.id, s.slot);
-                  }}
-                >
-                  <span className="ovv-rack-slot-name">{s.name || `Slot ${s.slot + 1}`}</span>
-                </button>
-                <button
-                  type="button"
-                  aria-label={`Bypass slot ${s.slot + 1}`}
-                  className={`ovv-rack-byp-btn ${s.bypassed ? 'on' : ''}`}
-                  disabled={s.disabled || !wmsdStore}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => handleToggleBypass(e, s.slot, s.bypassed)}
-                >
-                  {s.bypassed ? 'B' : 'I'}
-                </button>
-              </>
-            ) : (
-              <span className="ovv-rack-empty-num">{s.slot + 1}</span>
-            )}
-          </div>
-        );
-      })}
+    <div style={{ width: '100%', height: '100%', overflow: 'hidden' }}>
+      <OvvXmlModule
+        bundle="OVVRack"
+        subComp="ovRc"
+        binding={binding}
+        customWidgets={customWidgets}
+        scaleMode="native"
+        scale={1}
+      />
     </div>
   );
 });
+
+export default RackBay;

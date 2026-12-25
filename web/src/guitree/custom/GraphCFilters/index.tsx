@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { normalizedToRealWorld } from '../../parser';
 import type { GuiWidgetProps } from '../../widgets';
-import { evaluateEqResponseDb, type FilterSpec } from '../EqCurveCanvas';
+import { evaluateEqResponseDb, type FilterSpec } from '../dspMath';
 
 const DEFAULT_MIN_FREQ = 15.625;
 const DEFAULT_MAX_FREQ = 21357.44;

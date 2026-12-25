@@ -1,6 +1,8 @@
-import React, { useEffect, useRef } from 'react';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { meterDbToRatio } from '../faderCurve';
-import { lv1SpriteUrl, useZipAssetsVersion, type Lv1SkinManifest } from '../lv1Skin';
+import type { CustomWidgetRegistry, GuiTreeBinding, GuiWidgetComponent } from '../guitree';
+import type { Lv1SkinManifest } from '../lv1Skin';
 import {
   LV1_DEFAULT_MODE_PRESETS,
   OVERVIEW_BAY_OPTIONS,
@@ -9,6 +11,7 @@ import {
   type OverviewBayConfig,
   type OverviewBayMode,
 } from '../pages/overview/modes';
+import { OvvXmlModule } from '../pages/overview/OvvXmlModule';
 import '../pages/overview/overview.css';
 import {
   trackKey,
@@ -45,73 +48,83 @@ export interface LayerPanelProps {
   onToggleBigFader?: () => void;
 }
 
-const LayerMiniMeters = React.memo(function LayerMiniMeters({
-  layer,
+const MiniMeterBar = React.memo(function MiniMeterBar({
+  tKey,
+  slotKey,
   registerMiniMeter,
 }: {
-  layer: LayerDef;
+  tKey: string;
+  slotKey: string;
   registerMiniMeter: LayerPanelProps['registerMiniMeter'];
 }) {
-  const barRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const fillRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const keys = layer.strips.map((s) => trackKey(s.id));
-    for (const k of keys) {
-      registerMiniMeter(k, `layer-${layer.id}`, (m) => {
-        const el = barRefs.current.get(k);
-        if (!el) return;
-        const peak = Math.max(m.dbL, m.dbR);
-        const ratio = meterDbToRatio(peak);
-        el.style.clipPath = `inset(${((1 - ratio) * 100).toFixed(1)}% 0 0 0)`;
-      });
-    }
-    return () => {
-      for (const k of keys) {
-        registerMiniMeter(k, `layer-${layer.id}`, null);
-      }
+    const fn = (m: MeterReading) => {
+      const el = fillRef.current;
+      if (!el) return;
+      const ratio = meterDbToRatio(Math.max(m.dbL, m.dbR));
+      el.style.transform = `scaleY(${ratio.toFixed(4)})`;
+      el.style.backgroundColor =
+        m.clipL || m.clipR ? '#ff3b30' : ratio > 0.85 ? '#f5c518' : '#2ee06b';
     };
-  }, [layer, registerMiniMeter]);
+    registerMiniMeter(tKey, slotKey, fn);
+    return () => registerMiniMeter(tKey, slotKey, null);
+  }, [tKey, slotKey, registerMiniMeter]);
 
   return (
-    <div className="lv1-layer-mini-meters" aria-hidden="true">
-      {layer.slots.map((s, idx) => {
-        if (!s) {
-          return <div key={`empty-${idx}`} className="lv1-mini-meter-slot empty" />;
-        }
-        const k = trackKey(s.id);
-        return (
-          <div key={`${k}-${idx}`} className="lv1-mini-meter-slot">
-            <div
-              ref={(node) => {
-                if (node) barRefs.current.set(k, node);
-                else barRefs.current.delete(k);
-              }}
-              className="lv1-mini-meter-fill"
-              style={{ clipPath: 'inset(100% 0 0 0)' }}
-            />
-          </div>
-        );
-      })}
+    <div
+      style={{
+        flex: '1 1 0',
+        height: '100%',
+        background: '#11161c',
+        position: 'relative',
+        overflow: 'hidden',
+      }}
+    >
+      <div
+        ref={fillRef}
+        style={{
+          position: 'absolute',
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: '100%',
+          transformOrigin: 'bottom',
+          transform: 'scaleY(0)',
+          backgroundColor: '#2ee06b',
+          willChange: 'transform',
+        }}
+      />
     </div>
   );
 });
 
-function topBayDisplayLabel(mode: TopBayMode | OverviewBayMode): string {
-  if (mode === 'off') return 'Top Off';
-  return bayModeLabel(mode);
+interface ModesPanelDeps {
+  bankMode: BankMode;
+  layers: LayerDef[];
+  activeLayerId: string;
+  bayConfig?: OverviewBayConfig;
+  topBayMode: TopBayMode | OverviewBayMode;
+  onChangeBaySlot?: (slot: 'top' | 'mid' | 'low', mode: OverviewBayMode) => void;
+  onSelectLayer: (id: string) => void;
+  registerMiniMeter: LayerPanelProps['registerMiniMeter'];
 }
 
+/**
+ * Official LV1 Modes & Layers Panel rendered 1:1 from `OVVModesPanel.bundle` (`139x984`):
+ * - `Preset 1..8`: 8 factory Modes presets (`Home`, `Setup`, `SndChk`, `Edit`, `Fx`, `Monitor`, `Status`, `Dugan`)
+ * - `Top Bay` / `Mid Bay` / `Low Bay`: official sprite triggers opening LV1 V17 flat Radix dropdowns
+ * - `Big Fader`: official toggle (`110`/`111`)
+ * - `Factory` / `Custom` / `Spill`: official bank mode toggles (`200`/`201`/`203`/`204`)
+ * - `Select Mode 0..7` + `Meters 0..7`: official 8 layer tiles (`1130`/`1131`/`1151`/`1181`) with 33 Hz DOM-ref mini meters
+ */
 export const LayerPanel = React.memo(function LayerPanel({
   bankMode,
   layers,
-  skin,
   activeLayerId,
   topBayMode,
-  hasFxBuses,
-  hasMonBuses,
   flippedAux,
-  onSelectTopBayMode,
-  onToggleTopBay,
   onClearFlip,
   onChangeBankMode,
   onSelectLayer,
@@ -121,259 +134,354 @@ export const LayerPanel = React.memo(function LayerPanel({
   onChangeBaySlot,
   onToggleBigFader,
 }: LayerPanelProps) {
-  useZipAssetsVersion();
-  const useSprites = skin.available;
-  const topActive = topBayMode !== 'off';
-  const topBtnBg = useSprites
-    ? `url("${lv1SpriteUrl('OVVModesPanel', topActive ? 101 : 100)}")`
-    : undefined;
-  const factoryBg = useSprites
-    ? `url("${lv1SpriteUrl('OVVModesPanel', bankMode === 'factory' ? 201 : 200)}")`
-    : undefined;
-  const customBg = useSprites
-    ? `url("${lv1SpriteUrl('OVVModesPanel', bankMode === 'custom' ? 203 : 200)}")`
-    : undefined;
-  const spillBg = useSprites
-    ? `url("${lv1SpriteUrl('OVVModesPanel', bankMode === 'spill' ? 204 : 200)}")`
-    : undefined;
+  const depsRef = useRef<ModesPanelDeps>({
+    bankMode,
+    layers,
+    activeLayerId,
+    bayConfig,
+    topBayMode,
+    onChangeBaySlot,
+    onSelectLayer,
+    registerMiniMeter,
+  });
+  depsRef.current = {
+    bankMode,
+    layers,
+    activeLayerId,
+    bayConfig,
+    topBayMode,
+    onChangeBaySlot,
+    onSelectLayer,
+    registerMiniMeter,
+  };
 
-  const isMonMode = topBayMode === 'mon1' || topBayMode === 'mon2' || topBayMode === 'mon3';
-  const useThreeBayModesPanel = bayConfig !== undefined;
+  const customWidgets = useMemo<CustomWidgetRegistry>(() => {
+    const makeBayDropdownWidget = (slot: 'top' | 'mid' | 'low'): GuiWidgetComponent => {
+      const BayDropdownWidget: GuiWidgetComponent = ({ controller, resolveSprite, disabled }) => {
+        const deps = depsRef.current;
+        const curMode: OverviewBayMode = deps.bayConfig
+          ? deps.bayConfig[slot]
+          : slot === 'top'
+            ? (deps.topBayMode as OverviewBayMode)
+            : 'off';
+        const isBigFaderLocked = Boolean(deps.bayConfig?.bigFader && slot !== 'top');
+        const isDisabled = disabled || isBigFaderLocked || !deps.onChangeBaySlot;
+        const isActive = !isDisabled && curMode !== 'off';
+        const spriteId = isDisabled ? '103' : isActive ? '101' : '100';
+        const src = resolveSprite(spriteId);
+        const slotTitle = slot === 'top' ? 'TOP' : slot === 'mid' ? 'MID' : 'LOW';
 
-  const modePresetBtn = (
-    label: string,
-    active: boolean,
-    disabled: boolean,
-    onClick: () => void,
-  ) => (
-    <button
-      type="button"
-      disabled={disabled}
-      className={`lv1-preset-mode-btn ${active ? 'active' : ''} ${useSprites ? 'has-sprite' : ''}`}
-      style={{
-        backgroundImage: useSprites
-          ? `url("${lv1SpriteUrl('OVVModesPanel', active ? 201 : 200)}")`
-          : undefined,
-      }}
-      onClick={onClick}
-    >
-      {label}
-    </button>
-  );
+        return (
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild disabled={isDisabled}>
+              <button
+                type="button"
+                disabled={isDisabled}
+                style={{
+                  position: 'absolute',
+                  left: `${controller.rect.l}px`,
+                  top: `${controller.rect.t}px`,
+                  width: `${controller.rect.w}px`,
+                  height: `${controller.rect.h}px`,
+                  zIndex: controller.zIndex,
+                  padding: 0,
+                  margin: 0,
+                  border: 'none',
+                  background: 'transparent',
+                  cursor: isDisabled ? 'default' : 'pointer',
+                  opacity: isDisabled ? 0.45 : 1,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  userSelect: 'none',
+                }}
+              >
+                {src && (
+                  <img
+                    src={src}
+                    alt=""
+                    draggable={false}
+                    style={{
+                      position: 'absolute',
+                      inset: 0,
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'fill',
+                      pointerEvents: 'none',
+                    }}
+                  />
+                )}
+                <span
+                  style={{
+                    position: 'relative',
+                    zIndex: 1,
+                    fontFamily: "'Montserrat', sans-serif",
+                    fontSize: '9px',
+                    fontWeight: 700,
+                    color: isActive ? '#111111' : '#9aa6b4',
+                    lineHeight: 1.1,
+                    pointerEvents: 'none',
+                  }}
+                >
+                  {slotTitle}
+                </span>
+                <span
+                  style={{
+                    position: 'relative',
+                    zIndex: 1,
+                    fontFamily: "'Montserrat', sans-serif",
+                    fontSize: '10px',
+                    fontWeight: 700,
+                    color: isActive ? '#111111' : '#e7e7e7',
+                    lineHeight: 1.15,
+                    maxWidth: '60px',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    pointerEvents: 'none',
+                  }}
+                >
+                  {bayModeLabel(curMode)}
+                </span>
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                className="lv1-menu-content"
+                side="left"
+                align="start"
+                sideOffset={4}
+                collisionPadding={8}
+              >
+                {OVERVIEW_BAY_OPTIONS.map((opt) => (
+                  <DropdownMenu.Item
+                    key={opt.value}
+                    className={`lv1-menu-item ${opt.value === curMode ? 'is-selected' : ''}`}
+                    onSelect={() => deps.onChangeBaySlot?.(slot, opt.value)}
+                  >
+                    <span className="lv1-menu-label">{opt.label}</span>
+                  </DropdownMenu.Item>
+                ))}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        );
+      };
+      return BayDropdownWidget;
+    };
+
+    const SelectModeLayerWidget: GuiWidgetComponent = ({ controller, resolveSprite }) => {
+      const deps = depsRef.current;
+      const m = controller.name.match(/(\d+)$/);
+      const idx = m ? Number.parseInt(m[1], 10) : -1;
+      const layer = idx >= 0 ? deps.layers[idx] : undefined;
+      if (!layer) return null;
+
+      const isActive = layer.id === deps.activeLayerId;
+      const spriteId = isActive
+        ? deps.bankMode === 'custom'
+          ? '1151'
+          : deps.bankMode === 'spill'
+            ? '1181'
+            : '1131'
+        : '1130';
+      const src = resolveSprite(spriteId);
+
+      return (
+        <div
+          onClick={() => deps.onSelectLayer(layer.id)}
+          style={{
+            position: 'absolute',
+            left: `${controller.rect.l}px`,
+            top: `${controller.rect.t}px`,
+            width: `${controller.rect.w}px`,
+            height: `${controller.rect.h}px`,
+            zIndex: controller.zIndex,
+            cursor: 'pointer',
+            userSelect: 'none',
+          }}
+        >
+          {src && (
+            <img
+              src={src}
+              alt=""
+              draggable={false}
+              style={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: 'fill',
+                pointerEvents: 'none',
+              }}
+            />
+          )}
+          <div
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: '1px',
+              width: '128px',
+              height: '20px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontFamily: "'Montserrat', sans-serif",
+              fontSize: '12px',
+              fontWeight: 700,
+              color: isActive ? '#111111' : '#e9e9e9',
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              padding: '0 4px',
+              boxSizing: 'border-box',
+              pointerEvents: 'none',
+            }}
+          >
+            {layer.label}
+          </div>
+        </div>
+      );
+    };
+
+    const MiniMetersRowWidget: GuiWidgetComponent = ({ controller }) => {
+      const deps = depsRef.current;
+      const m = controller.name.match(/(\d+)$/);
+      const idx = m ? Number.parseInt(m[1], 10) : -1;
+      const layer = idx >= 0 ? deps.layers[idx] : undefined;
+      if (!layer) return null;
+
+      return (
+        <div
+          style={{
+            position: 'absolute',
+            left: `${controller.rect.l}px`,
+            top: `${controller.rect.t}px`,
+            width: `${controller.rect.w}px`,
+            height: `${controller.rect.h}px`,
+            zIndex: controller.zIndex,
+            display: 'flex',
+            alignItems: 'stretch',
+            gap: '2px',
+            padding: '2px 0',
+            boxSizing: 'border-box',
+            pointerEvents: 'none',
+          }}
+        >
+          {layer.slots.slice(0, 16).map((s, sIdx) =>
+            s ? (
+              <MiniMeterBar
+                key={`${layer.id}-${sIdx}-${trackKey(s.id)}`}
+                tKey={trackKey(s.id)}
+                slotKey={`ovv-mp-${layer.id}-${sIdx}`}
+                registerMiniMeter={deps.registerMiniMeter}
+              />
+            ) : (
+              <div
+                key={`${layer.id}-empty-${sIdx}`}
+                style={{ flex: '1 1 0', height: '100%', background: 'rgba(17,22,28,0.45)' }}
+              />
+            ),
+          )}
+        </div>
+      );
+    };
+
+    const reg: CustomWidgetRegistry = {
+      'Top Bay': makeBayDropdownWidget('top'),
+      'Mid Bay': makeBayDropdownWidget('mid'),
+      'Low Bay': makeBayDropdownWidget('low'),
+    };
+    for (let i = 0; i < 8; i++) {
+      reg[`Select Mode ${i}`] = SelectModeLayerWidget;
+      reg[`Meters ${i}`] = MiniMetersRowWidget;
+    }
+    return reg;
+  }, []);
+
+  const binding = useMemo<GuiTreeBinding>(() => {
+    return {
+      getValue: (key) => {
+        const mp = key.match(/^Preset (\d+)$/);
+        if (mp) {
+          const idx = Number.parseInt(mp[1], 10) - 1;
+          const preset = LV1_DEFAULT_MODE_PRESETS[idx];
+          return preset && bayConfig?.activePreset === preset.id ? 1 : 0;
+        }
+        switch (key) {
+          case 'Big Fader':
+            return bayConfig?.bigFader ? 1 : 0;
+          case 'Factory':
+            return bankMode === 'factory' ? 1 : 0;
+          case 'Custom':
+            return bankMode === 'custom' ? 1 : 0;
+          case 'Spill':
+            return bankMode === 'spill' ? 1 : 0;
+          default:
+            return 0;
+        }
+      },
+      getDisplay: (key) => {
+        const mp = key.match(/^Preset (\d+)$/);
+        if (mp) {
+          const idx = Number.parseInt(mp[1], 10) - 1;
+          return LV1_DEFAULT_MODE_PRESETS[idx]?.label ?? '';
+        }
+        return '';
+      },
+      setValue: (key) => {
+        const mp = key.match(/^Preset (\d+)$/);
+        if (mp) {
+          const idx = Number.parseInt(mp[1], 10) - 1;
+          const preset = LV1_DEFAULT_MODE_PRESETS[idx];
+          if (preset && onSelectModePreset) onSelectModePreset(preset.id);
+          return;
+        }
+        switch (key) {
+          case 'Big Fader':
+            onToggleBigFader?.();
+            return;
+          case 'Factory':
+            onChangeBankMode('factory');
+            return;
+          case 'Custom':
+            onChangeBankMode('custom');
+            return;
+          case 'Spill':
+            onChangeBankMode('spill');
+            return;
+          default:
+            break;
+        }
+      },
+      isVisible: (key) => {
+        // Hide 2-button Input/Mix pair so centered Factory + Custom + Spill never overlap
+        if (key === 'Input' || key === 'Mix') return false;
+        return true;
+      },
+    };
+  }, [bayConfig, bankMode, onSelectModePreset, onToggleBigFader, onChangeBankMode]);
 
   return (
-    <aside className="lv1-layer-panel">
-      {/* Web-Independent LV1 Modes & 3-Bay Selectors (never touches LV1 desktop UI) */}
-      {useThreeBayModesPanel && bayConfig ? (
-        <div className="lv1-modes-8-card">
-          <div className="lv1-modes-8-col">
-            <span className="lv1-bay-toggle-caption">Modes</span>
-            {LV1_DEFAULT_MODE_PRESETS.map((preset) => {
-              const active = bayConfig.activePreset === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`lv1-mode8-btn ${active ? 'active' : ''} ${
-                    useSprites ? 'has-sprite' : ''
-                  }`}
-                  style={{
-                    backgroundImage: useSprites
-                      ? `url("${lv1SpriteUrl('OVVModesPanel', active ? 201 : 200)}")`
-                      : undefined,
-                  }}
-                  onClick={() => onSelectModePreset?.(preset.id)}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="lv1-bay-selectors-col">
-            <span className="lv1-bay-toggle-caption">Bays</span>
-
-            <div className="lv1-bay-select-group">
-              <span className="lv1-bay-select-lbl">Top</span>
-              <select
-                aria-label="Top Bay Mode"
-                className="lv1-bay-select"
-                value={bayConfig.top}
-                onChange={(e) => onChangeBaySlot?.('top', e.target.value as OverviewBayMode)}
-              >
-                {OVERVIEW_BAY_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="lv1-bay-select-group">
-              <span className="lv1-bay-select-lbl">Middle</span>
-              <select
-                aria-label="Middle Bay Mode"
-                className="lv1-bay-select"
-                value={bayConfig.mid}
-                disabled={bayConfig.bigFader}
-                onChange={(e) => onChangeBaySlot?.('mid', e.target.value as OverviewBayMode)}
-              >
-                {OVERVIEW_BAY_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="lv1-bay-select-group">
-              <span className="lv1-bay-select-lbl">Bottom</span>
-              <select
-                aria-label="Bottom Bay Mode"
-                className="lv1-bay-select"
-                value={bayConfig.low}
-                disabled={bayConfig.bigFader}
-                onChange={(e) => onChangeBaySlot?.('low', e.target.value as OverviewBayMode)}
-              >
-                {OVERVIEW_BAY_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <button
-              type="button"
-              className={`lv1-bigfader-btn ${bayConfig.bigFader ? 'active' : ''} ${
-                useSprites ? 'has-sprite' : ''
-              }`}
-              style={{
-                backgroundImage: useSprites
-                  ? `url("${lv1SpriteUrl('OVVModesPanel', bayConfig.bigFader ? 201 : 200)}")`
-                  : undefined,
-              }}
-              onClick={() => onToggleBigFader?.()}
-            >
-              Big Fader
-            </button>
-
-            {flippedAux && (
-              <button type="button" className="lv1-sof-exit-chip" onClick={onClearFlip}>
-                SOF {flippedAux.name}
-              </button>
-            )}
-          </div>
-        </div>
-      ) : (
-        <div className="lv1-modes-bay-card">
-          <div className="lv1-modes-col">
-            <span className="lv1-bay-toggle-caption">Modes</span>
-            {modePresetBtn('Home', topBayMode === 'input' && !flippedAux, false, () => {
-              onClearFlip();
-              onSelectTopBayMode('input');
-            })}
-            {modePresetBtn('Fx', topBayMode === 'fx', !hasFxBuses, () => {
-              onSelectTopBayMode('fx');
-            })}
-            {modePresetBtn('Monitor', isMonMode, !hasMonBuses, () => {
-              onSelectTopBayMode('mon1');
-            })}
-            {modePresetBtn(
-              'Route',
-              topBayMode === 'route' || topBayMode === 'group-route',
-              false,
-              () => {
-                onSelectTopBayMode('route');
-              },
-            )}
-          </div>
-
-          <div className="lv1-bays-col">
-            <span className="lv1-bay-toggle-caption">Top</span>
-            <button
-              type="button"
-              className={`lv1-bay-toggle-btn ${topActive ? 'active' : ''} ${
-                useSprites ? 'has-sprite' : ''
-              }`}
-              style={{ backgroundImage: topBtnBg }}
-              onClick={onToggleTopBay}
-            >
-              {topBayDisplayLabel(topBayMode)}
-            </button>
-            {flippedAux && (
-              <button type="button" className="lv1-sof-exit-chip" onClick={onClearFlip}>
-                SOF {flippedAux.name}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Exact LV1 OVVModesPanel Factory / Custom / Spill switcher */}
-      <div className="lv1-mode-switch-block">
+    <aside className="lv1-layer-panel lv1-modes-xml-panel">
+      {flippedAux && (
         <button
           type="button"
-          className={`lv1-mode-btn mode-factory ${bankMode === 'factory' ? 'active' : ''} ${
-            useSprites ? 'has-sprite' : ''
-          }`}
-          style={{ backgroundImage: factoryBg }}
-          onClick={() => onChangeBankMode('factory')}
+          className="lv1-modes-sof-bar"
+          onClick={onClearFlip}
         >
-          Factory
+          SOF: {flippedAux.name}
         </button>
-        <div className="lv1-mode-switch-row">
-          <button
-            type="button"
-            className={`lv1-mode-btn mode-custom ${bankMode === 'custom' ? 'active' : ''} ${
-              useSprites ? 'has-sprite' : ''
-            }`}
-            style={{ backgroundImage: customBg }}
-            onClick={() => onChangeBankMode('custom')}
-          >
-            Custom
-          </button>
-          <button
-            type="button"
-            className={`lv1-mode-btn mode-spill ${bankMode === 'spill' ? 'active' : ''} ${
-              useSprites ? 'has-sprite' : ''
-            }`}
-            style={{ backgroundImage: spillBg }}
-            onClick={() => onChangeBankMode('spill')}
-          >
-            Spill
-          </button>
-        </div>
-      </div>
-
-      {/* Strictly 8 fixed non-scrolling LV1 layer cards (1131 cyan / 1151 purple / 1152 lime green) */}
-      <div className="lv1-layers-list">
-        {layers.length === 0 ? (
-          <div className="lv1-layers-empty">No layers available</div>
-        ) : (
-          layers.slice(0, 8).map((layer) => {
-            const isActive = layer.id === activeLayerId;
-            const activeSprite =
-              bankMode === 'custom' ? 1151 : bankMode === 'spill' ? 1152 : 1131;
-            const cardBg = useSprites
-              ? `url("${lv1SpriteUrl('OVVModesPanel', isActive ? activeSprite : 1130)}")`
-              : undefined;
-            return (
-              <button
-                key={layer.id}
-                type="button"
-                className={`lv1-layer-btn mode-${bankMode} ${isActive ? 'active' : ''} ${
-                  useSprites ? 'has-sprite' : ''
-                }`}
-                style={{ backgroundImage: cardBg }}
-                onClick={() => onSelectLayer(layer.id)}
-              >
-                <div className="lv1-layer-btn-title">{layer.label}</div>
-                <LayerMiniMeters layer={layer} registerMiniMeter={registerMiniMeter} />
-              </button>
-            );
-          })
-        )}
+      )}
+      <div style={{ flex: '1 1 0', minHeight: 0, width: '100%', overflow: 'hidden' }}>
+        <OvvXmlModule
+          bundle="OVVModesPanel"
+          subComp="ocMP"
+          binding={binding}
+          customWidgets={customWidgets}
+          scaleMode="fit"
+        />
       </div>
     </aside>
   );

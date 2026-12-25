@@ -8,7 +8,6 @@ import { getContrastText, getLv1PaletteColor } from './faderCurve';
 import {
   DEFAULT_SKIN_MANIFEST,
   fetchLv1Skin,
-  lv1SpriteUrl,
   useZipAssetsVersion,
   type Lv1SkinManifest,
 } from './lv1Skin';
@@ -16,6 +15,7 @@ import { AllPage } from './pages/all';
 import { ChannelPage } from './pages/channel';
 import {
   ChFocusBay,
+  OverviewLeftSidebar,
   bayNeedsExtMeters,
   defaultOverviewBayConfig,
   getActiveBayModes,
@@ -123,39 +123,6 @@ function formatClock(d: Date): string {
 
 function isAuxBayMode(mode: OverviewBayMode): boolean {
   return mode === 'fx' || mode === 'mon1' || mode === 'mon2' || mode === 'mon3';
-}
-
-function bayCaptionText(mode: OverviewBayMode): string {
-  switch (mode) {
-    case 'input':
-      return 'Input';
-    case 'rack':
-      return 'Rack';
-    case 'dyn-eq':
-      return 'Dyn / EQ';
-    case 'ch-focus':
-      return 'Ch Focus';
-    case 'small-fader':
-      return 'Fader';
-    case 'fx':
-      return 'FX Sends';
-    case 'mon1':
-      return 'Mon 1-8';
-    case 'mon2':
-      return 'Mon 9-16';
-    case 'mon3':
-      return 'Mon 17-24';
-    case 'group-route':
-      return 'Group Route';
-    case 'main-route':
-      return 'Main Route';
-    case 'dugan':
-      return 'Dugan';
-    case 'iem':
-      return 'eMo IEM';
-    case 'off':
-      return 'Off';
-  }
 }
 
 export function App() {
@@ -1304,193 +1271,7 @@ export function App() {
     layout.strip_panel_h,
   ]);
 
-  const renderLeftBayGuide = (bayMode: OverviewBayMode, heightPctStr: string, slotKey: string) => {
-    if (bayMode === 'input') {
-      return (
-        <div
-          key={slotKey}
-          className={`lv1-left-input-body ${skin.available ? 'has-sprite' : ''}`}
-          style={{
-            height: heightPctStr,
-            backgroundImage: skin.available
-              ? `url("${lv1SpriteUrl('OVVInfoCP', 10)}")`
-              : undefined,
-          }}
-        >
-          <span className="lv1-left-lbl" style={{ top: '3.6%' }}>
-            Input Select
-          </span>
-          <span className="lv1-left-lbl" style={{ top: '16.5%' }}>
-            Preamp/Local
-          </span>
-          <span className="lv1-left-lbl" style={{ top: '28.5%' }}>
-            Gain
-          </span>
-          <span className="lv1-left-lbl" style={{ top: '53.0%' }}>
-            48
-          </span>
-          <span className="lv1-left-lbl" style={{ top: '66.5%' }}>
-            Polarity
-          </span>
-          <span className="lv1-left-lbl" style={{ top: '81.5%' }}>
-            Trim
-          </span>
-        </div>
-      );
-    }
-
-    if (isAuxBayMode(bayMode)) {
-      const buses = busesForAuxMode(bayMode);
-      return (
-        <div key={slotKey} className="lv1-left-aux-cp" style={{ height: heightPctStr }}>
-          {Array.from({ length: 8 }, (_, idx) => {
-            const bus = buses[idx];
-            if (!bus) {
-              return (
-                <div
-                  key={`${slotKey}-cp-empty-${idx}`}
-                  className="lv1-aux-cp-btn empty"
-                  style={{
-                    top: `${((3 + idx * 34) / 276) * 100}%`,
-                    height: `${(32 / 276) * 100}%`,
-                  }}
-                />
-              );
-            }
-            const isFlipped = flippedAux?.aux_index === bus.aux_index;
-            return (
-              <button
-                key={`${slotKey}-${bus.aux_index}`}
-                type="button"
-                className={`lv1-aux-cp-btn ${isFlipped ? 'active' : ''} ${
-                  skin.available ? 'has-sprite' : ''
-                }`}
-                style={{
-                  top: `${((3 + idx * 34) / 276) * 100}%`,
-                  height: `${(32 / 276) * 100}%`,
-                  backgroundImage: skin.available
-                    ? `url("${lv1SpriteUrl('OVVAuxCP', isFlipped ? 433 : 435)}")`
-                    : undefined,
-                }}
-                onClick={() => toggleFlipAux(bus.aux_index)}
-              >
-                <span className="lv1-aux-cp-name">{bus.name}</span>
-              </button>
-            );
-          })}
-        </div>
-      );
-    }
-
-    if (bayMode === 'group-route') {
-      return (
-        <div
-          key={slotKey}
-          className={`lv1-left-input-body ${skin.available ? 'has-sprite' : ''}`}
-          style={{
-            height: heightPctStr,
-            backgroundImage: skin.available
-              ? `url("${lv1SpriteUrl('OVVInfoCP', 10)}")`
-              : undefined,
-          }}
-        >
-          <span className="lv1-left-lbl" style={{ top: '12.0%' }}>
-            Groups 1-16
-          </span>
-          <span className="lv1-left-lbl" style={{ top: '48.0%' }}>
-            Link DCA
-          </span>
-          <span className="lv1-left-lbl" style={{ top: '82.0%' }}>
-            Mute Grp
-          </span>
-        </div>
-      );
-    }
-
-    if (bayMode === 'main-route') {
-      return (
-        <div
-          key={slotKey}
-          className={`lv1-left-input-body ${skin.available ? 'has-sprite' : ''}`}
-          style={{
-            height: heightPctStr,
-            backgroundImage: skin.available
-              ? `url("${lv1SpriteUrl('OVVInfoCP', 10)}")`
-              : undefined,
-          }}
-        >
-          <span className="lv1-left-lbl" style={{ top: '14.0%' }}>
-            Main LR/C/M
-          </span>
-          <span className="lv1-left-lbl" style={{ top: '58.0%' }}>
-            Matrix 1-8
-          </span>
-        </div>
-      );
-    }
-
-    if (bayMode === 'rack') {
-      return (
-        <div
-          key={slotKey}
-          className={`lv1-left-input-body ${skin.available ? 'has-sprite' : ''}`}
-          style={{
-            height: heightPctStr,
-            backgroundImage: skin.available
-              ? `url("${lv1SpriteUrl('OVVInfoCP', 10)}")`
-              : undefined,
-          }}
-        >
-          {Array.from({ length: 8 }, (_, idx) => (
-            <span
-              key={idx}
-              className="lv1-left-lbl"
-              style={{ top: `${((10 + idx * 34) / 276) * 100}%` }}
-            >
-              Slot {idx + 1}
-            </span>
-          ))}
-        </div>
-      );
-    }
-
-    if (bayMode === 'dyn-eq') {
-      return (
-        <div
-          key={slotKey}
-          className={`lv1-left-input-body ${skin.available ? 'has-sprite' : ''}`}
-          style={{
-            height: heightPctStr,
-            backgroundImage: skin.available
-              ? `url("${lv1SpriteUrl('OVVInfoCP', 10)}")`
-              : undefined,
-          }}
-        >
-          <span className="lv1-left-lbl" style={{ top: '4.0%' }}>
-            F2 / D5 / Q4
-          </span>
-          <span className="lv1-left-lbl" style={{ top: '28.0%' }}>
-            EQ Curve
-          </span>
-          <span className="lv1-left-lbl" style={{ top: '68.0%' }}>
-            Dyn / GR
-          </span>
-        </div>
-      );
-    }
-
-    return (
-      <div
-        key={slotKey}
-        className="lv1-left-input-body lv1-left-bay-generic"
-        style={{ height: heightPctStr }}
-      >
-        <span className="lv1-left-lbl" style={{ top: '44%' }}>
-          {bayCaptionText(bayMode)}
-        </span>
-      </div>
-    );
-  };
+  // Official LV1 left sidebar (`OVVLinkCP` + `OVVAuxCP` / `OVVDuganCP` / `OVVInfoCP`) lives in OverviewLeftSidebar.tsx
 
   return (
     <div className={shellClasses} ref={setShellEl}>
@@ -1818,105 +1599,22 @@ export function App() {
                     }}
                   >
                     {showLeftLabels && (
-                      <aside className="lv1-left-labels" style={{ width: `${LEFT_LABELS_W}px` }}>
-                        {effectiveShowTopBay && (
-                          <>
-                            <div
-                              className="lv1-left-io-cap"
-                              style={{ height: `${inputIoPct.toFixed(4)}%` }}
-                            >
-                              {effectiveTopBayMode === 'mon1' ||
-                              effectiveTopBayMode === 'mon2' ||
-                              effectiveTopBayMode === 'mon3' ? (
-                                <div className="lv1-mon-page-tabs">
-                                  <button
-                                    type="button"
-                                    className={effectiveTopBayMode === 'mon1' ? 'active' : ''}
-                                    onClick={() => selectTopBayMode('mon1')}
-                                  >
-                                    1-8
-                                  </button>
-                                  {monBuses.length > 8 && (
-                                    <button
-                                      type="button"
-                                      className={effectiveTopBayMode === 'mon2' ? 'active' : ''}
-                                      onClick={() => selectTopBayMode('mon2')}
-                                    >
-                                      9-16
-                                    </button>
-                                  )}
-                                  {monBuses.length > 16 && (
-                                    <button
-                                      type="button"
-                                      className={effectiveTopBayMode === 'mon3' ? 'active' : ''}
-                                      onClick={() => selectTopBayMode('mon3')}
-                                    >
-                                      17-24
-                                    </button>
-                                  )}
-                                </div>
-                              ) : (
-                                bayCaptionText(effectiveTopBayMode)
-                              )}
-                            </div>
-
-                            {renderLeftBayGuide(
-                              effectiveTopBayMode,
-                              `${inputPct.toFixed(4)}%`,
-                              'left-top',
-                            )}
-                          </>
-                        )}
-
-                        {!bayConfig.bigFader ? (
-                          <>
-                            <div
-                              className="lv1-left-strip-spacer"
-                              style={{ height: `${stripPanelPct.toFixed(4)}%` }}
-                            >
-                              <span>{bayConfig.activePreset ? bayConfig.activePreset.toUpperCase() : '3-BAY'}</span>
-                            </div>
-                            {renderLeftBayGuide(
-                              bayConfig.mid,
-                              `${inputPct.toFixed(4)}%`,
-                              'left-mid',
-                            )}
-                            {renderLeftBayGuide(
-                              bayConfig.low,
-                              `${inputPct.toFixed(4)}%`,
-                              'left-low',
-                            )}
-                            <div
-                              className="lv1-left-footer-cap"
-                              style={{ height: `${compactFooterPct.toFixed(4)}%` }}
-                            >
-                              {flippedAux && (
-                                <button
-                                  type="button"
-                                  className="lv1-left-sof-mini"
-                                  onClick={clearFlipAux}
-                                >
-                                  Exit SOF
-                                </button>
-                              )}
-                            </div>
-                          </>
-                        ) : (
-                          <div className="lv1-left-fader-gutter">
-                            {flippedAux && (
-                              <button
-                                type="button"
-                                className="lv1-left-sof-banner"
-                                onClick={clearFlipAux}
-                              >
-                                <span className="lv1-sof-tag">Sends On Fader</span>
-                                <span className="lv1-sof-bus">{flippedAux.name}</span>
-                                <span className="lv1-sof-hint">Tap to Exit</span>
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </aside>
+                      <OverviewLeftSidebar
+                        widthPx={LEFT_LABELS_W}
+                        showTopBay={effectiveShowTopBay}
+                        bayConfig={bayConfig}
+                        effectiveTopBayMode={effectiveTopBayMode}
+                        inputIoPct={inputIoPct}
+                        inputPct={inputPct}
+                        stripPanelPct={stripPanelPct}
+                        compactFooterPct={compactFooterPct}
+                        fxBuses={fxBuses}
+                        monBuses={monBuses}
+                        flippedAux={flippedAux}
+                        onSelectTopBayMode={selectTopBayMode}
+                        onToggleFlipAux={toggleFlipAux}
+                        onClearFlipAux={clearFlipAux}
+                      />
                     )}
 
                     <section className="lv1-bank-viewport" style={{ width: `${bankW}px` }}>

@@ -323,3 +323,86 @@ export function transformEmoTrackTree(
     controllersByName,
   };
 }
+
+export type MobileChannelZoneId = 'input' | 'dyn' | 'eq' | 'aux' | 'output';
+
+export interface MobileChannelZoneDef {
+  id: MobileChannelZoneId;
+  label: string;
+  l: number;
+  w: number;
+}
+
+/**
+ * Natural 5-column vertical slices of official LV1 `EMO-Track` (1920x984),
+ * each matching mobile portrait aspect ratio (0.28..0.55) with 1:1 native sprites.
+ */
+export const MOBILE_CHANNEL_ZONES: ReadonlyArray<MobileChannelZoneDef> = [
+  { id: 'input', label: 'Input & Rack', l: 0, w: 396 },
+  { id: 'dyn', label: 'Dyn', l: 396, w: 374 },
+  { id: 'eq', label: 'EQ', l: 770, w: 540 },
+  { id: 'aux', label: 'Aux', l: 1310, w: 336 },
+  { id: 'output', label: 'Output', l: 1646, w: 274 },
+];
+
+function shiftRectX(rect: { l: number; t: number; w: number; h: number } | undefined, dx: number) {
+  if (!rect) return rect;
+  return { ...rect, l: rect.l - dx };
+}
+
+/**
+ * Slice a transformed `EMO-Track` `ParsedGuiTree` horizontally to a single mobile column zone
+ * by shifting base pictures, controller rects, text windows, and marker bounds by `-zone.l`.
+ */
+export function sliceEmoTrackZone(
+  tree: ParsedGuiTree,
+  zone: MobileChannelZoneDef,
+): ParsedGuiTree {
+  const x0 = zone.l;
+  const x1 = zone.l + zone.w;
+  const slicedCtrls: GuiController[] = [];
+
+  for (const ctrl of tree.controllers) {
+    const cx = ctrl.rect.l + ctrl.rect.w * 0.5;
+    const overlaps = ctrl.rect.l < x1 + 4 && ctrl.rect.l + ctrl.rect.w > x0 - 4;
+    if (!overlaps || cx < x0 - 24 || cx > x1 + 24) continue;
+
+    slicedCtrls.push({
+      ...ctrl,
+      rect: { ...ctrl.rect, l: ctrl.rect.l - x0 },
+      drawArea: shiftRectX(ctrl.drawArea, x0),
+      backgroundPictRect: shiftRectX(ctrl.backgroundPictRect, x0),
+      thumbMovementArea: shiftRectX(ctrl.thumbMovementArea, x0),
+      textWin: ctrl.textWin
+        ? { ...ctrl.textWin, rect: shiftRectX(ctrl.textWin.rect, x0) }
+        : undefined,
+      directTextWins: ctrl.directTextWins?.map((tw) => ({
+        ...tw,
+        rect: shiftRectX(tw.rect, x0),
+      })),
+      params: ctrl.params.map((p) =>
+        p.bitmapRect ? { ...p, bitmapRect: shiftRectX(p.bitmapRect, x0) } : p,
+      ),
+    });
+  }
+
+  const controllersByName = new Map<string, GuiController>();
+  for (const c of slicedCtrls) {
+    if (c.name) controllersByName.set(c.name, c);
+  }
+
+  const slicedPicts = tree.picts.map((p) => ({
+    ...p,
+    rect: p.rect
+      ? { ...p.rect, l: p.rect.l - x0 }
+      : { l: -x0, t: 0, w: tree.viewRect.w, h: tree.viewRect.h },
+  }));
+
+  return {
+    ...tree,
+    viewRect: { l: 0, t: 0, w: zone.w, h: tree.viewRect.h },
+    picts: slicedPicts,
+    controllers: slicedCtrls,
+    controllersByName,
+  };
+}

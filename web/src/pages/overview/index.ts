@@ -33,3 +33,4 @@ export {
 export { SmallFaderBay, type SmallFaderBayProps } from './SmallFaderBay';
 export { ChFocusBay, type ChFocusBayProps } from './ChFocusBay';
 export { DuganIemBay, type DuganIemBayProps } from './DuganIemBay';
+export { OverviewLeftSidebar, type OverviewLeftSidebarProps } from './OverviewLeftSidebar';

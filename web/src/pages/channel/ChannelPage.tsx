@@ -7,15 +7,6 @@ import React, {
   useState,
 } from 'react';
 import {
-  dbToNorm,
-  formatLv1Db,
-  formatTrimGainDb,
-  getContrastText,
-  getLv1PaletteColor,
-  meterDbToRatio,
-  normToDb,
-} from '../../faderCurve';
-import {
   WavesGUITreeRenderer,
   ensureBundleSprites,
   getCachedBundleXml,
@@ -25,19 +16,13 @@ import {
   type ParsedGuiTree,
   type ParsedParamTable,
 } from '../../guitree';
-import {
-  bundleSpriteUrl,
-  TRANSPARENT_PIXEL,
-  useZipAssetsVersion,
-} from '../../lv1Skin';
+import { useZipAssetsVersion } from '../../lv1Skin';
 import {
   resolvePluginRenderer,
   selectComponentForViewMode,
   type PluginViewMode,
 } from '../../plugins';
 import {
-  routeKey,
-  stripShortNumber,
   trackKey,
   type AuxBusInfo,
   type MeterExtReading,
@@ -66,9 +51,12 @@ import {
 import {
   EMO_TRACK_VIEW_H,
   EMO_TRACK_VIEW_W,
+  MOBILE_CHANNEL_ZONES,
   PLUGIN_VIEWER_RECT,
+  sliceEmoTrackZone,
   trackToEmoTrackSubComp,
   transformEmoTrackTree,
+  type MobileChannelZoneId,
 } from './channelSubComp';
 import { WaveSystemToolbar, type WaveSystemPresetItem } from './WaveSystemToolbar';
 import type { PluginPresetState } from '../../types';
@@ -95,35 +83,12 @@ export interface ChannelPageProps {
   onPluginSlotChange?: (slot: number | null) => void;
 }
 
-type MobileSection = 'input' | 'dsp' | 'sends' | 'output';
 
-const TAP_POINTS: ReadonlyArray<{ val: number; label: string; cls: string }> = [
-  { val: 0, label: 'INP', cls: 'is-inp' },
-  { val: 1, label: 'PRE', cls: 'is-pre' },
-  { val: 2, label: 'PST', cls: 'is-pst' },
-  { val: 3, label: 'PSP', cls: 'is-psp' },
-];
 
 const emoTrackBaseTreeCache = new Map<string, ParsedGuiTree>();
 const emoTrackParamCache = new Map<string, ParsedParamTable>();
 
-function roleColor(role: number): string {
-  switch (role) {
-    case 4:
-      return '#60a5fa';
-    case 1:
-      return '#fbbf24';
-    case 2:
-      return '#38c9ff';
-    default:
-      return '#94a3b8';
-  }
-}
 
-function clamp(v: number, lo: number, hi: number): number {
-  if (!Number.isFinite(v)) return lo;
-  return v < lo ? lo : v > hi ? hi : v;
-}
 
 function stripCanSendTo(strip: StripState, bus: AuxBusInfo): boolean {
   if (strip.id.track_type !== 0 && strip.id.track_type !== 1 && strip.id.track_type !== 2) {
@@ -167,7 +132,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
   const wmsdVersion = useWmsdStoreVersion(wmsdStore);
   const isMobile = useIsMobileViewport();
 
-  const [mobileSection, setMobileSection] = useState<MobileSection>('dsp');
+  const [mobileZone, setMobileZone] = useState<MobileChannelZoneId>('input');
   const [selectedPluginSlot, setSelectedPluginSlot] = useState<number | null>(() =>
     requestedPlugin && selectedTrack && trackKey(requestedPlugin.track) === trackKey(selectedTrack)
       ? requestedPlugin.slot
@@ -177,10 +142,6 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
   const [auxPage, setAuxPage] = useState<number>(0);
   const [outputListOpen, setOutputListOpen] = useState<boolean>(false);
   const [inputListOpen, setInputListOpen] = useState<boolean>(false);
-  const [editingFader, setEditingFader] = useState(false);
-  const [faderDraft, setFaderDraft] = useState('');
-  const [editingSendIdx, setEditingSendIdx] = useState<number | null>(null);
-  const [sendDraft, setSendDraft] = useState('');
   const [localMixBussFlips, setLocalMixBussFlips] = useState<Record<string, boolean>>({});
   const [meterSnap, setMeterSnap] = useState<MeterExtReading | null>(null);
 
@@ -199,7 +160,6 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
   // Measure desktop XML stage synchronously before paint for zero-flash 1920x984 fitScale alignment
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
-  const faderDragRef = useRef<{ startY: number; startNorm: number } | null>(null);
 
   useEffect(() => {
     void ensureBundleSprites('emo-track', 'EMO-Track');
@@ -231,10 +191,10 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
   }, [strips, selectedTrack]);
 
   const strip = currentIdx >= 0 ? strips[currentIdx] : null;
-  const hasDesktopStage = Boolean(strip) && !isMobile && !rawDocs.failed;
+  const hasXmlStage = Boolean(strip) && !rawDocs.failed;
 
   useLayoutEffect(() => {
-    if (!hasDesktopStage) return;
+    if (!hasXmlStage) return;
     const el = stageRef.current;
     if (!el) return;
     const measureNow = () => {
@@ -261,7 +221,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [hasDesktopStage]);
+  }, [hasXmlStage]);
   const currentKey = strip ? trackKey(strip.id) : '';
   const subComp = strip ? trackToEmoTrackSubComp(strip.id) : 'MCCH';
   const isStereo = (strip?.channels ?? 1) >= 2;
@@ -287,7 +247,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
       lastHandledReqSeqRef.current = requestedPlugin.seq;
       pendingReqSlotRef.current = requestedPlugin.slot;
       setSelectedPluginSlot(requestedPlugin.slot);
-      setMobileSection('dsp');
+      setMobileZone('input');
       setOutputListOpen(false);
       setInputListOpen(false);
       if (trackChanged) setAuxPage(0);
@@ -396,12 +356,6 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     },
     [strip, wmsdMap],
   );
-
-  const latencyText = readWmsd(10, -1, 4)?.text || '0.0 ms';
-  const stereoLinked = Boolean((readWmsd(0, -1, 6)?.value ?? 0) >= 0.5);
-  const delayOn = Boolean((readWmsd(0, -1, 9)?.value ?? 0) >= 0.5);
-  const delayMsEntry = readWmsd(0, -1, 10);
-  const delayMs = delayMsEntry?.ok ? clamp(delayMsEntry.value, 0, 100) : 0;
 
   // Build 8 rack slot summaries
   const rackSlots = useMemo<RackSlotSummary[]>(() => {
@@ -822,6 +776,17 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     handleToggleMixBuss,
   ]);
 
+  const activeMobileZone = useMemo(
+    () => MOBILE_CHANNEL_ZONES.find((z) => z.id === mobileZone) ?? MOBILE_CHANNEL_ZONES[0],
+    [mobileZone],
+  );
+
+  const renderedTree = useMemo(() => {
+    if (!transformedTree) return null;
+    if (!isMobile) return transformedTree;
+    return sliceEmoTrackZone(transformedTree, activeMobileZone);
+  }, [transformedTree, isMobile, activeMobileZone]);
+
   if (!strip) {
     return (
       <div className="yr-ch-page" style={{ alignItems: 'center', justifyContent: 'center' }}>
@@ -830,95 +795,114 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     );
   }
 
-  const stripColor = getLv1PaletteColor(strip.color_index);
-  const stripContrast = getContrastText(stripColor);
-
-  const mixBussSpriteSrc = bundleSpriteUrl(
-    'emo-track',
-    'EMO-Track',
-    mixBussActive ? 1401 : 1400,
-  );
-  const hasNativeMixBussSprite = mixBussSpriteSrc !== TRANSPARENT_PIXEL;
-
-  const sendMap = new Map((strip.sends ?? []).map((s) => [s.aux_index, s]));
-  const faderNorm = dbToNorm(strip.fader_db);
-  const zeroLineBottomPct = dbToNorm(0) * 100;
-
   const InlinePluginComp =
     inlineResolved ? selectComponentForViewMode(inlineResolved, inlineViewMode) : null;
 
-  // Desktop EMO-Track XML view fit calculation (never upscales past 1:1 native 1920x984)
-  const useDesktopXml = !isMobile && !rawDocs.failed;
+  const targetW = isMobile ? activeMobileZone.w : EMO_TRACK_VIEW_W;
+  const targetH = EMO_TRACK_VIEW_H;
   const fitScale =
     stageSize.w > 0 && stageSize.h > 0
-      ? Math.min(1, stageSize.w / EMO_TRACK_VIEW_W, stageSize.h / EMO_TRACK_VIEW_H)
+      ? Math.min(isMobile ? 2 : 1, stageSize.w / targetW, stageSize.h / targetH)
       : 1;
-  const fittedW = Math.max(1, Math.round(EMO_TRACK_VIEW_W * fitScale));
-  const fittedH = Math.max(1, Math.round(EMO_TRACK_VIEW_H * fitScale));
+  const fittedW = Math.max(1, Math.round(targetW * fitScale));
+  const fittedH = Math.max(1, Math.round(targetH * fitScale));
+
+  const renderInlinePluginHost = (style?: React.CSSProperties) => (
+    <div className="yr-ch-plugin-viewer" style={style}>
+      <WaveSystemToolbar
+        pluginName={
+          inlineParamRes.data?.pluginName ||
+          activeRackSlot?.name ||
+          `Slot ${(selectedPluginSlot ?? 0) + 1}`
+        }
+        bypassed={activeRackSlot?.bypassed ?? false}
+        disabled={activeRackSlot?.disabled ?? false}
+        hasNativeSkin={Boolean(inlineResolved?.hasNativeSkin)}
+        viewMode={inlineViewMode}
+        presetName={parsedCurrentPreset.name}
+        presetDirty={parsedCurrentPreset.dirty}
+        presetItems={toolbarPresetItems}
+        onSelectPreset={toolbarPresetItems ? handleSelectPreset : undefined}
+        onStepPreset={toolbarPresetItems ? handleStepPreset : undefined}
+        activeSetup={activeSetupAB}
+        onSwitchSetup={activeSetupAB ? handleSwitchSetup : undefined}
+        onCopySetup={activeSetupAB ? handleCopySetup : undefined}
+        onToggleBypass={() => {
+          if (activeRackSlot) {
+            handleToggleRackBypass(activeRackSlot.slot, activeRackSlot.bypassed);
+          }
+        }}
+        onToggleDisable={() => {
+          if (activeRackSlot) {
+            handleToggleRackDisable(activeRackSlot.slot, activeRackSlot.disabled);
+          }
+        }}
+        onChangeViewMode={setInlineViewMode}
+      />
+      <div className="yr-ch-plugin-viewer-body">
+        {InlinePluginComp && inlineResolved && selectedPluginSlot !== null ? (
+          <InlinePluginComp
+            store={wmsdStore}
+            track={strip.id}
+            slot={selectedPluginSlot}
+            pluginName={inlineParamRes.data?.pluginName || activeRackSlot?.name || ''}
+            subcomp={inlineParamRes.data?.subcomp || activeRackSlot?.subcomp || ''}
+            bypassed={activeRackSlot?.bypassed ?? false}
+            disabled={activeRackSlot?.disabled ?? false}
+            paramsOverride={inlineParamRes.data?.params}
+            onSwitchViewMode={setInlineViewMode}
+          />
+        ) : (
+          <div className="yr-ch-xml-loading" style={{ margin: 'auto' }}>
+            Loading plugin...
+          </div>
+        )}
+      </div>
+    </div>
+  );
 
   return (
     <div className="yr-ch-page">
-      {/* Mobile / Fallback Top Bar (Desktop uses global topbar channel selector & EMO-Track native header) */}
-      {!useDesktopXml && (
-        <div className="yr-ch-topbar">
-          <div className="yr-ch-nav">
+      {/* Mobile portrait: LV1 flat 5-zone tab bar over sliced official EMO-Track XML */}
+      {isMobile && (
+        <div className="yr-ch-mobile-tabs">
+          {pluginViewOpen && (
             <button
               type="button"
-              className="yr-ch-nav-btn"
-              disabled={currentIdx <= 0}
-              onClick={() => {
-                if (currentIdx > 0) onSelectTrack(strips[currentIdx - 1].id);
-              }}
+              className="yr-ch-mobile-tab is-back"
+              onClick={() => setSelectedPluginSlot(null)}
             >
-              &lt; Prev
+              Main
             </button>
-
-            <select
-              className="yr-ch-picker"
-              value={currentKey}
-              style={{
-                backgroundColor: stripColor,
-                color: stripContrast,
-                borderColor: stripColor,
-              }}
-              onChange={(e) => {
-                const found = strips.find((s) => trackKey(s.id) === e.target.value);
-                if (found) onSelectTrack(found.id);
-              }}
-            >
-              {strips.map((s) => (
-                <option
-                  key={trackKey(s.id)}
-                  value={trackKey(s.id)}
-                  style={{ backgroundColor: '#121720', color: '#e6edf5' }}
-                >
-                  {stripShortNumber(s.id)} - {s.name}
-                </option>
-              ))}
-            </select>
-
+          )}
+          {MOBILE_CHANNEL_ZONES.map((z) => (
             <button
+              key={z.id}
               type="button"
-              className="yr-ch-nav-btn"
-              disabled={currentIdx >= strips.length - 1}
+              className={`yr-ch-mobile-tab${!pluginViewOpen && mobileZone === z.id ? ' is-active' : ''}`}
               onClick={() => {
-                if (currentIdx < strips.length - 1) onSelectTrack(strips[currentIdx + 1].id);
+                setSelectedPluginSlot(null);
+                setMobileZone(z.id);
               }}
             >
-              Next &gt;
+              {z.label}
             </button>
-          </div>
-
-          <div className="yr-ch-meta">
-            <span className="yr-ch-pill is-accent">Latency: {latencyText}</span>
-          </div>
+          ))}
         </div>
       )}
 
-      {/* DESKTOP: Official Waves EMO-Track XML Renderer + Embedded PluginViewerRectOffset */}
-      {useDesktopXml ? (
+      {/* Official Waves EMO-Track XML Renderer (Full 1920x984 desktop / 5-zone sliced mobile) */}
+      {rawDocs.failed ? (
+        <div className="yr-ch-xml-stage">
+          <div className="yr-ch-xml-loading">EMO-Track XML assets unavailable</div>
+        </div>
+      ) : isMobile && pluginViewOpen && selectedPluginSlot !== null ? (
+        <div className="yr-ch-mobile-plugin-stage">
+          {renderInlinePluginHost({ position: 'relative', inset: 0, width: '100%', height: '100%' })}
+        </div>
+      ) : (
         <div ref={stageRef} className="yr-ch-xml-stage">
-          {transformedTree && channelBinding ? (
+          {renderedTree && channelBinding ? (
             <div
               className="yr-ch-xml-canvas-box"
               style={{
@@ -933,1148 +917,27 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
                 subComp={subComp}
                 scaleMode="native"
                 scale={fitScale}
-                parsedTree={transformedTree}
+                parsedTree={renderedTree}
                 parsedParams={baseParsed.params ?? undefined}
                 binding={channelBinding}
                 customWidgets={customWidgets}
               />
 
-              {/* Embedded Rack Plugin Host aligned to <PluginViewerRectOffset l=403 t=43 w=1244 h=926> */}
-              {pluginViewOpen && selectedPluginSlot !== null && (
-                <div
-                  className="yr-ch-plugin-viewer"
-                  style={{
-                    left: `${Math.round(PLUGIN_VIEWER_RECT.l * fitScale)}px`,
-                    top: `${Math.round(PLUGIN_VIEWER_RECT.t * fitScale)}px`,
-                    width: `${Math.round(PLUGIN_VIEWER_RECT.w * fitScale)}px`,
-                    height: `${Math.round(PLUGIN_VIEWER_RECT.h * fitScale)}px`,
-                  }}
-                >
-                  <WaveSystemToolbar
-                    pluginName={
-                      inlineParamRes.data?.pluginName ||
-                      activeRackSlot?.name ||
-                      `Slot ${selectedPluginSlot + 1}`
-                    }
-                    bypassed={activeRackSlot?.bypassed ?? false}
-                    disabled={activeRackSlot?.disabled ?? false}
-                    hasNativeSkin={Boolean(inlineResolved?.hasNativeSkin)}
-                    viewMode={inlineViewMode}
-                    presetName={parsedCurrentPreset.name}
-                    presetDirty={parsedCurrentPreset.dirty}
-                    presetItems={toolbarPresetItems}
-                    onSelectPreset={toolbarPresetItems ? handleSelectPreset : undefined}
-                    onStepPreset={toolbarPresetItems ? handleStepPreset : undefined}
-                    activeSetup={activeSetupAB}
-                    onSwitchSetup={activeSetupAB ? handleSwitchSetup : undefined}
-                    onCopySetup={activeSetupAB ? handleCopySetup : undefined}
-                    onToggleBypass={() => {
-                      if (activeRackSlot) {
-                        handleToggleRackBypass(activeRackSlot.slot, activeRackSlot.bypassed);
-                      }
-                    }}
-                    onToggleDisable={() => {
-                      if (activeRackSlot) {
-                        handleToggleRackDisable(activeRackSlot.slot, activeRackSlot.disabled);
-                      }
-                    }}
-                    onChangeViewMode={setInlineViewMode}
-                  />
-                  <div className="yr-ch-plugin-viewer-body">
-                    {InlinePluginComp && inlineResolved ? (
-                      <InlinePluginComp
-                        store={wmsdStore}
-                        track={strip.id}
-                        slot={selectedPluginSlot}
-                        pluginName={inlineParamRes.data?.pluginName || activeRackSlot?.name || ''}
-                        subcomp={inlineParamRes.data?.subcomp || activeRackSlot?.subcomp || ''}
-                        bypassed={activeRackSlot?.bypassed ?? false}
-                        disabled={activeRackSlot?.disabled ?? false}
-                        paramsOverride={inlineParamRes.data?.params}
-                        onSwitchViewMode={setInlineViewMode}
-                      />
-                    ) : (
-                      <div className="yr-ch-xml-loading" style={{ margin: 'auto' }}>
-                        Loading plugin...
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
+              {/* Desktop Embedded Rack Plugin Host aligned to <PluginViewerRectOffset l=403 t=43 w=1244 h=926> */}
+              {!isMobile &&
+                pluginViewOpen &&
+                selectedPluginSlot !== null &&
+                renderInlinePluginHost({
+                  left: `${Math.round(PLUGIN_VIEWER_RECT.l * fitScale)}px`,
+                  top: `${Math.round(PLUGIN_VIEWER_RECT.t * fitScale)}px`,
+                  width: `${Math.round(PLUGIN_VIEWER_RECT.w * fitScale)}px`,
+                  height: `${Math.round(PLUGIN_VIEWER_RECT.h * fitScale)}px`,
+                })}
             </div>
           ) : (
             <div className="yr-ch-xml-loading">Loading EMO-Track interface...</div>
           )}
         </div>
-      ) : (
-        /* MOBILE PORTRAIT / FALLBACK COMPACT VIEW (4-Tab Layout, no hardcoded GEQ) */
-        <>
-          <div className="yr-ch-mobile-tabs">
-            {(
-              [
-                ['input', 'Input'],
-                ['dsp', 'Rack & DSP'],
-                ['sends', 'Sends'],
-                ['output', 'Route & Out'],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                className={`yr-ch-mobile-tab${mobileSection === id ? ' is-active' : ''}`}
-                onClick={() => setMobileSection(id)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <div className="yr-ch-grid">
-            {/* COLUMN 1: INPUT */}
-            <section
-              className={`yr-ch-col${mobileSection === 'input' ? ' is-mobile-active' : ''}`}
-            >
-              <div className="yr-ch-col-title">
-                <span>Input</span>
-                <span>{stripShortNumber(strip.id)}</span>
-              </div>
-
-              <div className="yr-ch-card">
-                <div className="yr-ch-card-head">
-                  <span>Source & Link</span>
-                </div>
-                <div className="yr-ch-row">
-                  {strip.input?.bank !== undefined && (
-                    <div style={{ display: 'flex', gap: '4px' }}>
-                      <button
-                        type="button"
-                        className={`yr-ch-btn${strip.input.bank === 0 ? ' is-on' : ''}`}
-                        onClick={() => onOp({ op: 'set_input_bank', track: strip.id, bank: 0 })}
-                      >
-                        Input A
-                      </button>
-                      <button
-                        type="button"
-                        className={`yr-ch-btn${strip.input.bank === 1 ? ' is-on' : ''}`}
-                        onClick={() => onOp({ op: 'set_input_bank', track: strip.id, bank: 1 })}
-                      >
-                        Input B
-                      </button>
-                    </div>
-                  )}
-                  {isStereo && (
-                    <button
-                      type="button"
-                      className={`yr-ch-btn${stereoLinked ? ' is-on' : ''}`}
-                      onClick={() => {
-                        if (!wmsdStore) return;
-                        void wmsdStore
-                          .setValue(
-                            { tt: strip.id.track_type, track: strip.id.index, group: 0, cid: 6 },
-                            stereoLinked ? 0 : 1,
-                            0,
-                          )
-                          .catch(() => {});
-                      }}
-                    >
-                      Link
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {strip.input && (
-                <div className="yr-ch-card">
-                  <div className="yr-ch-card-head">
-                    <span>Preamp & Polarity</span>
-                  </div>
-
-                  {strip.input.preamp_gain_l !== undefined && (
-                    <div className="yr-ch-slider-row">
-                      <div className="yr-ch-row">
-                        <span style={{ fontSize: '11px', color: '#9bb0c6' }}>Preamp L</span>
-                        <span className="yr-ch-val-tag">
-                          {formatTrimGainDb(strip.input.preamp_gain_l)} dB
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        className="yr-ch-range"
-                        min={0}
-                        max={60}
-                        step={0.5}
-                        value={strip.input.preamp_gain_l}
-                        onChange={(e) =>
-                          onOp({
-                            op: 'set_preamp_gain',
-                            track: strip.id,
-                            leg: 0,
-                            db: Number(e.target.value),
-                          })
-                        }
-                      />
-                    </div>
-                  )}
-
-                  {isStereo && strip.input.preamp_gain_r !== undefined && (
-                    <div className="yr-ch-slider-row">
-                      <div className="yr-ch-row">
-                        <span style={{ fontSize: '11px', color: '#9bb0c6' }}>Preamp R</span>
-                        <span className="yr-ch-val-tag">
-                          {formatTrimGainDb(strip.input.preamp_gain_r)} dB
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        className="yr-ch-range"
-                        min={0}
-                        max={60}
-                        step={0.5}
-                        value={strip.input.preamp_gain_r}
-                        onChange={(e) =>
-                          onOp({
-                            op: 'set_preamp_gain',
-                            track: strip.id,
-                            leg: 1,
-                            db: Number(e.target.value),
-                          })
-                        }
-                      />
-                    </div>
-                  )}
-
-                  <div className="yr-ch-row" style={{ flexWrap: 'wrap' }}>
-                    {strip.input.phantom_l !== undefined && (
-                      <button
-                        type="button"
-                        className={`yr-ch-btn${strip.input.phantom_l ? ' is-red' : ''}`}
-                        onClick={() =>
-                          onOp({
-                            op: 'set_phantom',
-                            track: strip.id,
-                            leg: 0,
-                            enabled: !strip.input?.phantom_l,
-                          })
-                        }
-                      >
-                        48V {isStereo ? 'L' : ''}
-                      </button>
-                    )}
-                    {isStereo && strip.input.phantom_r !== undefined && (
-                      <button
-                        type="button"
-                        className={`yr-ch-btn${strip.input.phantom_r ? ' is-red' : ''}`}
-                        onClick={() =>
-                          onOp({
-                            op: 'set_phantom',
-                            track: strip.id,
-                            leg: 1,
-                            enabled: !strip.input?.phantom_r,
-                          })
-                        }
-                      >
-                        48V R
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className={`yr-ch-btn${strip.input.polarity_l ? ' is-amber' : ''}`}
-                      onClick={() =>
-                        onOp({
-                          op: 'set_polarity',
-                          track: strip.id,
-                          leg: 0,
-                          inverted: !strip.input?.polarity_l,
-                        })
-                      }
-                    >
-                      Ø {isStereo ? 'L' : ''}
-                    </button>
-                    {isStereo && (
-                      <button
-                        type="button"
-                        className={`yr-ch-btn${strip.input.polarity_r ? ' is-amber' : ''}`}
-                        onClick={() =>
-                          onOp({
-                            op: 'set_polarity',
-                            track: strip.id,
-                            leg: 1,
-                            inverted: !strip.input?.polarity_r,
-                          })
-                        }
-                      >
-                        Ø R
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {isMixBussCapable && (
-                <div className="yr-ch-card">
-                  <div className="yr-ch-card-head">
-                    <span>Mix Buss (Local View)</span>
-                    <span style={{ color: mixBussActive ? '#fbbf24' : '#38c9ff' }}>
-                      {mixBussActive ? 'Fader' : 'Trim'}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="yr-ch-mixbuss-btn"
-                    onClick={handleToggleMixBuss}
-                  >
-                    {hasNativeMixBussSprite ? (
-                      <img src={mixBussSpriteSrc} alt="" draggable={false} />
-                    ) : (
-                      <span
-                        className={`yr-ch-mixbuss-fallback ${mixBussActive ? 'is-fader' : 'is-trim'}`}
-                      >
-                        {mixBussActive ? 'MIX BUSS: FADER' : 'MIX BUSS: TRIM'}
-                      </span>
-                    )}
-                  </button>
-                </div>
-              )}
-
-              {mixBussActive ? (
-                <div className="yr-ch-card">
-                  <div className="yr-ch-card-head">
-                    <span>Input Fader</span>
-                    <span className="yr-ch-val-tag" style={{ color: '#fbbf24' }}>
-                      {formatLv1Db(strip.input_fader_db ?? strip.input?.trim_l ?? 0)} dB
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    className="yr-ch-range"
-                    min={0}
-                    max={1000}
-                    step={1}
-                    value={Math.round(
-                      dbToNorm(strip.input_fader_db ?? strip.input?.trim_l ?? 0) * 1000,
-                    )}
-                    onChange={(e) =>
-                      onOp({
-                        op: 'set_input_fader',
-                        track: strip.id,
-                        db: normToDb(Number(e.target.value) / 1000),
-                      })
-                    }
-                  />
-                </div>
-              ) : (
-                strip.input && (
-                  <div className="yr-ch-card">
-                    <div className="yr-ch-card-head">
-                      <span>Digital Trim</span>
-                    </div>
-                    <div className="yr-ch-slider-row">
-                      <div className="yr-ch-row">
-                        <span style={{ fontSize: '11px', color: '#9bb0c6' }}>
-                          {isStereo ? 'Trim L' : 'Trim'}
-                        </span>
-                        <span className="yr-ch-val-tag">
-                          {formatTrimGainDb(strip.input.trim_l ?? 0)} dB
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        className="yr-ch-range"
-                        min={-24}
-                        max={24}
-                        step={0.1}
-                        value={clamp(strip.input.trim_l ?? 0, -24, 24)}
-                        onChange={(e) =>
-                          onOp({
-                            op: 'set_trim',
-                            track: strip.id,
-                            leg: 0,
-                            db: Number(e.target.value),
-                          })
-                        }
-                      />
-                    </div>
-                    {isStereo && (
-                      <div className="yr-ch-slider-row">
-                        <div className="yr-ch-row">
-                          <span style={{ fontSize: '11px', color: '#9bb0c6' }}>Trim R</span>
-                          <span className="yr-ch-val-tag">
-                            {formatTrimGainDb(strip.input.trim_r ?? 0)} dB
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          className="yr-ch-range"
-                          min={-24}
-                          max={24}
-                          step={0.1}
-                          value={clamp(strip.input.trim_r ?? 0, -24, 24)}
-                          onChange={(e) =>
-                            onOp({
-                              op: 'set_trim',
-                              track: strip.id,
-                              leg: 1,
-                              db: Number(e.target.value),
-                            })
-                          }
-                        />
-                      </div>
-                    )}
-                  </div>
-                )
-              )}
-
-              <div className="yr-ch-card">
-                <div className="yr-ch-card-head">
-                  <span>Input Delay</span>
-                  <button
-                    type="button"
-                    className={`yr-ch-mini-btn${delayOn ? ' is-warn' : ''}`}
-                    onClick={() => {
-                      if (!wmsdStore) return;
-                      void wmsdStore
-                        .setValue(
-                          { tt: strip.id.track_type, track: strip.id.index, group: 0, cid: 9 },
-                          delayOn ? 0 : 1,
-                          0,
-                        )
-                        .catch(() => {});
-                    }}
-                  >
-                    {delayOn ? 'ON' : 'OFF'}
-                  </button>
-                </div>
-                <div className="yr-ch-slider-row">
-                  <div className="yr-ch-row">
-                    <span style={{ fontSize: '11px', color: '#9bb0c6' }}>Time</span>
-                    <span className="yr-ch-val-tag">
-                      {delayMsEntry?.text || `${delayMs.toFixed(1)} ms`}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    className="yr-ch-range"
-                    min={0}
-                    max={100}
-                    step={0.1}
-                    value={delayMs}
-                    onChange={(e) => {
-                      if (!wmsdStore) return;
-                      void wmsdStore
-                        .setValue(
-                          { tt: strip.id.track_type, track: strip.id.index, group: 0, cid: 10 },
-                          Number(e.target.value),
-                          3,
-                        )
-                        .catch(() => {});
-                    }}
-                  />
-                </div>
-              </div>
-
-              {strip.id.track_type === 6 && (strip.matrix_inputs?.length ?? 0) > 0 && (
-                <div className="yr-ch-card">
-                  <div className="yr-ch-card-head">
-                    <span>Matrix 12 Inputs</span>
-                  </div>
-                  {(strip.matrix_inputs ?? []).map((mx) => (
-                    <div key={mx.slot} className="yr-ch-slider-row">
-                      <div className="yr-ch-row">
-                        <button
-                          type="button"
-                          className={`yr-ch-mini-btn${!mx.bypass ? ' is-warn' : ''}`}
-                          onClick={() =>
-                            onOp({
-                              op: 'set_matrix_input_bypass',
-                              track: strip.id,
-                              slot: mx.slot,
-                              bypass: !mx.bypass,
-                            })
-                          }
-                        >
-                          In {mx.slot + 1}
-                        </button>
-                        <span className="yr-ch-val-tag">{formatLv1Db(mx.gain_db)} dB</span>
-                      </div>
-                      <input
-                        type="range"
-                        className="yr-ch-range"
-                        min={0}
-                        max={1000}
-                        step={1}
-                        value={Math.round(dbToNorm(mx.gain_db) * 1000)}
-                        onChange={(e) =>
-                          onOp({
-                            op: 'set_matrix_input_gain',
-                            track: strip.id,
-                            slot: mx.slot,
-                            db: normToDb(Number(e.target.value) / 1000),
-                          })
-                        }
-                      />
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-
-            {/* COLUMN 2: RACK 8 SLOTS & INLINE DSP STAGE (no hardcoded 31-Band GEQ) */}
-            <section
-              className={`yr-ch-col${mobileSection === 'dsp' ? ' is-mobile-active' : ''}`}
-            >
-              <div className="yr-ch-col-title">
-                <span>Plugin Rack & DSP Stage</span>
-                {pluginViewOpen && (
-                  <button
-                    type="button"
-                    className="yr-ch-mini-btn"
-                    onClick={() => setSelectedPluginSlot(null)}
-                  >
-                    Main
-                  </button>
-                )}
-              </div>
-
-              <div className="yr-ch-rack-strip">
-                {rackSlots.map((rs) => {
-                  const selected = selectedPluginSlot === rs.slot;
-                  const accent = roleColor(rs.role);
-                  return (
-                    <div
-                      key={rs.slot}
-                      className={`yr-ch-rack-slot${!rs.populated ? ' is-empty' : ''}${selected ? ' is-selected' : ''}${rs.bypassed ? ' is-bypassed' : ''}${rs.disabled ? ' is-disabled' : ''}`}
-                      style={
-                        rs.populated && !selected
-                          ? { borderLeftColor: accent, borderLeftWidth: '3px' }
-                          : undefined
-                      }
-                      onClick={() => {
-                        if (rs.populated) handleSelectRackSlot(rs.slot);
-                      }}
-                    >
-                      <div className="yr-ch-row">
-                        <span style={{ fontSize: '9px', color: '#7d8fa4', fontWeight: 700 }}>
-                          S{rs.slot + 1}
-                        </span>
-                        {rs.subcomp && (
-                          <span style={{ fontSize: '9px', color: accent, fontWeight: 700 }}>
-                            {rs.subcomp}
-                          </span>
-                        )}
-                      </div>
-                      <div className="yr-ch-rack-name">
-                        {rs.populated ? rs.name : 'Empty'}
-                      </div>
-                      {rs.populated && (
-                        <div className="yr-ch-rack-actions">
-                          <button
-                            type="button"
-                            className={`yr-ch-mini-btn${rs.bypassed ? ' is-warn' : ''}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleToggleRackBypass(rs.slot, rs.bypassed);
-                            }}
-                          >
-                            Byp
-                          </button>
-                          <button
-                            type="button"
-                            className={`yr-ch-mini-btn${rs.disabled ? ' is-danger' : ''}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleToggleRackDisable(rs.slot, rs.disabled);
-                            }}
-                          >
-                            Dis
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div
-                className={`yr-ch-dsp-stage${
-                  pluginViewOpen && inlineViewMode === 'native' && inlineResolved?.hasNativeSkin
-                    ? ' is-native'
-                    : ''
-                }`}
-              >
-                {pluginViewOpen && activeRackSlot && InlinePluginComp && inlineResolved ? (
-                  <>
-                    <div className="yr-ch-row" style={{ flexWrap: 'wrap' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <strong style={{ fontSize: '13px' }}>{activeRackSlot.name}</strong>
-                        {activeRackSlot.subcomp && (
-                          <span className="yr-ch-pill">{activeRackSlot.subcomp}</span>
-                        )}
-                      </div>
-                      <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                        {inlineResolved.hasNativeSkin && (
-                          <button
-                            type="button"
-                            className={`yr-ch-mini-btn${inlineViewMode === 'native' ? ' is-warn' : ''}`}
-                            onClick={() => setInlineViewMode('native')}
-                          >
-                            Native Skin
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className={`yr-ch-mini-btn${inlineViewMode === 'pagetable' ? ' is-warn' : ''}`}
-                          onClick={() => setInlineViewMode('pagetable')}
-                        >
-                          PageTable
-                        </button>
-                      </div>
-                    </div>
-
-                    <InlinePluginComp
-                      store={wmsdStore}
-                      track={strip.id}
-                      slot={activeRackSlot.slot}
-                      pluginName={inlineParamRes.data?.pluginName || activeRackSlot.name}
-                      subcomp={inlineParamRes.data?.subcomp || activeRackSlot.subcomp}
-                      bypassed={activeRackSlot.bypassed}
-                      disabled={activeRackSlot.disabled}
-                      paramsOverride={inlineParamRes.data?.params}
-                      onSwitchViewMode={setInlineViewMode}
-                    />
-                  </>
-                ) : (
-                  <div
-                    style={{
-                      flex: 1,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      color: '#7d8fa4',
-                      fontSize: '12px',
-                    }}
-                  >
-                    Select a populated Rack slot above to open its Waves interface.
-                  </div>
-                )}
-              </div>
-            </section>
-
-            {/* COLUMN 3: AUX SENDS */}
-            <section
-              className={`yr-ch-col${mobileSection === 'sends' ? ' is-mobile-active' : ''}`}
-            >
-              <div className="yr-ch-col-title">
-                <span>Aux Sends</span>
-                <span>{eligibleAuxBuses.length}</span>
-              </div>
-
-              {eligibleAuxBuses.length === 0 ? (
-                <div
-                  style={{
-                    color: '#7d8fa4',
-                    fontSize: '12px',
-                    padding: '16px 8px',
-                    textAlign: 'center',
-                  }}
-                >
-                  No aux sends for this track.
-                </div>
-              ) : (
-                <div className="yr-ch-send-list">
-                  {eligibleAuxBuses.map((bus) => {
-                    const st = sendMap.get(bus.aux_index);
-                    const isOn = Boolean(st?.on);
-                    const levelDb = st?.level_db ?? -144;
-                    const pan = st?.pan ?? 0;
-                    const liveTap = readWmsd(5, bus.aux_index, 8);
-                    const tapVal = liveTap?.ok ? Math.round(liveTap.value) : (st?.src ?? 2);
-                    const busColor = getLv1PaletteColor(bus.color_index);
-
-                    return (
-                      <div
-                        key={bus.aux_index}
-                        className={`yr-ch-send-item${isOn ? ' is-on' : ''}`}
-                      >
-                        <div className="yr-ch-row">
-                          <button
-                            type="button"
-                            className={`yr-ch-btn${isOn ? ' is-on' : ''}`}
-                            style={{
-                              height: '22px',
-                              fontSize: '10px',
-                              borderLeft: `3px solid ${busColor}`,
-                            }}
-                            onClick={() =>
-                              onOp({
-                                op: 'set_send_on',
-                                track: strip.id,
-                                aux_index: bus.aux_index,
-                                on: !isOn,
-                              })
-                            }
-                          >
-                            {bus.name || `Aux ${bus.aux_index + 1}`}
-                          </button>
-
-                          {editingSendIdx === bus.aux_index ? (
-                            <input
-                              autoFocus
-                              className="yr-ch-num-input"
-                              value={sendDraft}
-                              onChange={(e) => setSendDraft(e.target.value)}
-                              onBlur={() => {
-                                setEditingSendIdx(null);
-                                const n = Number.parseFloat(sendDraft);
-                                if (Number.isFinite(n)) {
-                                  onOp({
-                                    op: 'set_send_level',
-                                    track: strip.id,
-                                    aux_index: bus.aux_index,
-                                    db: clamp(n, -144, 10),
-                                  });
-                                }
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                                if (e.key === 'Escape') setEditingSendIdx(null);
-                              }}
-                            />
-                          ) : (
-                            <span
-                              className="yr-ch-val-tag"
-                              onDoubleClick={() => {
-                                setSendDraft(levelDb <= -143 ? '-144' : levelDb.toFixed(1));
-                                setEditingSendIdx(bus.aux_index);
-                              }}
-                            >
-                              {formatLv1Db(levelDb)} dB
-                            </span>
-                          )}
-                        </div>
-
-                        <input
-                          type="range"
-                          className="yr-ch-range"
-                          min={0}
-                          max={1000}
-                          step={1}
-                          value={Math.round(dbToNorm(levelDb) * 1000)}
-                          onChange={(e) =>
-                            onOp({
-                              op: 'set_send_level',
-                              track: strip.id,
-                              aux_index: bus.aux_index,
-                              db: normToDb(Number(e.target.value) / 1000),
-                            })
-                          }
-                        />
-
-                        {bus.channels >= 2 && (
-                          <div className="yr-ch-row">
-                            <span style={{ fontSize: '9px', color: '#7f93a8' }}>Pan</span>
-                            <input
-                              type="range"
-                              className="yr-ch-range"
-                              style={{ maxWidth: '130px' }}
-                              min={-100}
-                              max={100}
-                              step={1}
-                              value={Math.round(pan * 100)}
-                              onChange={(e) =>
-                                onOp({
-                                  op: 'set_send_pan',
-                                  track: strip.id,
-                                  aux_index: bus.aux_index,
-                                  pan: Number(e.target.value) / 100,
-                                })
-                              }
-                            />
-                            <span
-                              style={{
-                                fontSize: '9px',
-                                color: '#9eb2c8',
-                                minWidth: '28px',
-                                textAlign: 'right',
-                              }}
-                            >
-                              {Math.abs(pan) < 0.02
-                                ? 'C'
-                                : pan < 0
-                                  ? `L${Math.round(-pan * 100)}`
-                                  : `R${Math.round(pan * 100)}`}
-                            </span>
-                          </div>
-                        )}
-
-                        <div className="yr-ch-tap-row">
-                          {TAP_POINTS.map((tp) => (
-                            <button
-                              key={tp.val}
-                              type="button"
-                              className={`yr-ch-tap-btn${tapVal === tp.val ? ` ${tp.cls}` : ''}`}
-                              onClick={() => {
-                                if (!wmsdStore) return;
-                                void wmsdStore
-                                  .setValue(
-                                    {
-                                      tt: strip.id.track_type,
-                                      track: strip.id.index,
-                                      group: 5,
-                                      sec_type: bus.aux_index,
-                                      sec_idx: -1,
-                                      cid: 8,
-                                    },
-                                    tp.val,
-                                    0,
-                                  )
-                                  .catch(() => {});
-                              }}
-                            >
-                              {tp.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-
-            {/* COLUMN 4: ROUTE & OUTPUT */}
-            <section
-              className={`yr-ch-col${mobileSection === 'output' ? ' is-mobile-active' : ''}`}
-            >
-              <div className="yr-ch-col-title">
-                <span>Route & Output</span>
-                <span>{formatLv1Db(strip.fader_db)} dB</span>
-              </div>
-
-              {routeTargets.mains.length > 0 && (
-                <div className="yr-ch-card">
-                  <div className="yr-ch-card-head">
-                    <span>Main Buses</span>
-                  </div>
-                  <div className="yr-ch-route-grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
-                    {routeTargets.mains.map((dst) => {
-                      const assigned = activeRouteKeys.has(routeKey(strip.id, dst.id));
-                      return (
-                        <button
-                          key={trackKey(dst.id)}
-                          type="button"
-                          className={`yr-ch-route-btn${assigned ? ' is-on' : ''}`}
-                          onClick={() =>
-                            onOp({
-                              op: 'set_internal_route',
-                              src: strip.id,
-                              dst: dst.id,
-                              assigned: !assigned,
-                            })
-                          }
-                        >
-                          {stripShortNumber(dst.id)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {routeTargets.groups.length > 0 && (
-                <div className="yr-ch-card">
-                  <div className="yr-ch-card-head">
-                    <span>Groups</span>
-                  </div>
-                  <div className="yr-ch-route-grid">
-                    {routeTargets.groups.map((dst) => {
-                      const assigned = activeRouteKeys.has(routeKey(strip.id, dst.id));
-                      return (
-                        <button
-                          key={trackKey(dst.id)}
-                          type="button"
-                          className={`yr-ch-route-btn${assigned ? ' is-on' : ''}`}
-                          onClick={() =>
-                            onOp({
-                              op: 'set_internal_route',
-                              src: strip.id,
-                              dst: dst.id,
-                              assigned: !assigned,
-                            })
-                          }
-                        >
-                          {stripShortNumber(dst.id)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {routeTargets.matrices.length > 0 && (
-                <div className="yr-ch-card">
-                  <div className="yr-ch-card-head">
-                    <span>Matrix</span>
-                  </div>
-                  <div className="yr-ch-route-grid">
-                    {routeTargets.matrices.map((dst) => {
-                      const assigned = activeRouteKeys.has(routeKey(strip.id, dst.id));
-                      return (
-                        <button
-                          key={trackKey(dst.id)}
-                          type="button"
-                          className={`yr-ch-route-btn${assigned ? ' is-on' : ''}`}
-                          onClick={() =>
-                            onOp({
-                              op: 'set_internal_route',
-                              src: strip.id,
-                              dst: dst.id,
-                              assigned: !assigned,
-                            })
-                          }
-                        >
-                          {stripShortNumber(dst.id)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {routeTargets.dcas.length > 0 && (
-                <div className="yr-ch-card">
-                  <div className="yr-ch-card-head">
-                    <span>Link DCA</span>
-                  </div>
-                  <div className="yr-ch-route-grid">
-                    {routeTargets.dcas.map((dst) => {
-                      const assigned = activeRouteKeys.has(routeKey(strip.id, dst.id));
-                      return (
-                        <button
-                          key={trackKey(dst.id)}
-                          type="button"
-                          className={`yr-ch-route-btn${assigned ? ' is-on' : ''}`}
-                          onClick={() =>
-                            onOp({
-                              op: 'set_internal_route',
-                              src: strip.id,
-                              dst: dst.id,
-                              assigned: !assigned,
-                            })
-                          }
-                        >
-                          {stripShortNumber(dst.id)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div className="yr-ch-card">
-                <div className="yr-ch-card-head">
-                  <span>Mute Groups</span>
-                </div>
-                <div className="yr-ch-route-grid">
-                  {Array.from({ length: 8 }, (_, idx) => {
-                    const dst: TrackId = { track_type: 13, index: idx };
-                    const assigned = activeRouteKeys.has(routeKey(strip.id, dst));
-                    const groupMuted = Boolean(muteGroups[idx]);
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        className={`yr-ch-route-btn${assigned ? (groupMuted ? ' is-red' : ' is-on') : ''}`}
-                        style={!assigned && groupMuted ? { borderColor: '#ef4444' } : undefined}
-                        onClick={() =>
-                          onOp({
-                            op: 'set_internal_route',
-                            src: strip.id,
-                            dst,
-                            assigned: !assigned,
-                          })
-                        }
-                      >
-                        MG{idx + 1}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="yr-ch-card">
-                <div className="yr-ch-card-head">
-                  <span>Pan & Stereo Image</span>
-                </div>
-                <div className="yr-ch-slider-row">
-                  <div className="yr-ch-row">
-                    <span style={{ fontSize: '10px', color: '#9bb0c6' }}>Pan</span>
-                    <span className="yr-ch-val-tag">
-                      {Math.abs(strip.pan) < 0.02
-                        ? 'C'
-                        : strip.pan < 0
-                          ? `L${Math.round(-strip.pan * 100)}`
-                          : `R${Math.round(strip.pan * 100)}`}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    className="yr-ch-range"
-                    min={-100}
-                    max={100}
-                    step={1}
-                    value={Math.round(strip.pan * 100)}
-                    onDoubleClick={() => onOp({ op: 'set_pan', track: strip.id, pan: 0 })}
-                    onChange={(e) =>
-                      onOp({ op: 'set_pan', track: strip.id, pan: Number(e.target.value) / 100 })
-                    }
-                  />
-                </div>
-              </div>
-
-              <div className="yr-ch-output-stage">
-                <div
-                  style={{ display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'center' }}
-                >
-                  <div style={{ display: 'flex', gap: '4px' }}>
-                    <button
-                      type="button"
-                      className={`yr-ch-btn${strip.mute ? ' is-red' : ''}`}
-                      onClick={() => onOp({ op: 'set_mute', track: strip.id, muted: !strip.mute })}
-                    >
-                      MUTE
-                    </button>
-                    <button
-                      type="button"
-                      className={`yr-ch-btn${strip.solo ? ' is-amber' : ''}`}
-                      onClick={() => onOp({ op: 'set_solo', track: strip.id, solo: !strip.solo })}
-                    >
-                      SOLO
-                    </button>
-                  </div>
-
-                  {editingFader ? (
-                    <input
-                      autoFocus
-                      className="yr-ch-num-input"
-                      value={faderDraft}
-                      onChange={(e) => setFaderDraft(e.target.value)}
-                      onBlur={() => {
-                        setEditingFader(false);
-                        const n = Number.parseFloat(faderDraft);
-                        if (Number.isFinite(n)) {
-                          onOp({ op: 'set_fader', track: strip.id, db: clamp(n, -144, 10) });
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                        if (e.key === 'Escape') setEditingFader(false);
-                      }}
-                    />
-                  ) : (
-                    <span
-                      className="yr-ch-val-tag"
-                      onDoubleClick={() => {
-                        setFaderDraft(strip.fader_db <= -143 ? '-144' : strip.fader_db.toFixed(1));
-                        setEditingFader(true);
-                      }}
-                    >
-                      {formatLv1Db(strip.fader_db)} dB
-                    </span>
-                  )}
-
-                  <div
-                    className="yr-ch-fader-track"
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      e.currentTarget.setPointerCapture(e.pointerId);
-                      faderDragRef.current = { startY: e.clientY, startNorm: faderNorm };
-                    }}
-                    onPointerMove={(e) => {
-                      if (!faderDragRef.current) return;
-                      const dy = faderDragRef.current.startY - e.clientY;
-                      const nextNorm = clamp(faderDragRef.current.startNorm + dy / 196, 0, 1);
-                      onOp({ op: 'set_fader', track: strip.id, db: normToDb(nextNorm) });
-                    }}
-                    onPointerUp={(e) => {
-                      if (faderDragRef.current) {
-                        faderDragRef.current = null;
-                        try {
-                          e.currentTarget.releasePointerCapture(e.pointerId);
-                        } catch {
-                          // Ignore
-                        }
-                      }
-                    }}
-                    onPointerCancel={() => {
-                      faderDragRef.current = null;
-                    }}
-                    onDoubleClick={() => onOp({ op: 'set_fader', track: strip.id, db: 0 })}
-                  >
-                    <div className="yr-ch-fader-slot" />
-                    <div
-                      className="yr-ch-fader-zero"
-                      style={{ bottom: `${zeroLineBottomPct}%` }}
-                    />
-                    <div
-                      className="yr-ch-fader-cap"
-                      style={{ top: `${(1 - faderNorm) * 100}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="yr-ch-meters-group">
-                  <div className="yr-ch-meter-col">
-                    <div className="yr-ch-meter-bars">
-                      <div className="yr-ch-meter-bar">
-                        <div
-                          className="yr-ch-meter-fill"
-                          style={{
-                            height: `${(meterDbToRatio(meterSnap?.inL ?? -144) * 100).toFixed(1)}%`,
-                          }}
-                        />
-                      </div>
-                      {isStereo && (
-                        <div className="yr-ch-meter-bar">
-                          <div
-                            className="yr-ch-meter-fill"
-                            style={{
-                              height: `${(meterDbToRatio(meterSnap?.inR ?? -144) * 100).toFixed(1)}%`,
-                            }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                    <span className="yr-ch-meter-label">IN</span>
-                  </div>
-
-                  <div className="yr-ch-meter-col">
-                    <div className="yr-ch-meter-bars">
-                      <div className="yr-ch-meter-bar">
-                        <div
-                          className="yr-ch-meter-fill"
-                          style={{
-                            height: `${(meterDbToRatio(meterSnap?.dbL ?? -144) * 100).toFixed(1)}%`,
-                          }}
-                        />
-                      </div>
-                      {isStereo && (
-                        <div className="yr-ch-meter-bar">
-                          <div
-                            className="yr-ch-meter-fill"
-                            style={{
-                              height: `${(meterDbToRatio(meterSnap?.dbR ?? -144) * 100).toFixed(1)}%`,
-                            }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                    <span className="yr-ch-meter-label">OUT</span>
-                  </div>
-                </div>
-              </div>
-            </section>
-          </div>
-        </>
       )}
     </div>
   );
