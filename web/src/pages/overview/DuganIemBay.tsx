@@ -27,19 +27,14 @@ export interface DuganIemBayProps {
   skipFetch?: boolean;
 }
 
-const EMPTY_BINDING = {
-  getValue: () => 0,
-  getDisplay: () => '',
-  setValue: () => {},
-};
-
 /**
  * Official LV1 Dugan AutoMix (`OVVDugan`, 94x276) and Nx/IEM (`OVVNx`, 94x276) Bay
  * rendered directly through `WavesGUITreeRenderer`.
  *
  * Strictly verifies via rack slot inspection whether Dugan AutoMix or eMo IEM / Nx is
- * actually loaded on this channel; when absent, renders official `OVVEmpty` (`ovEB`) so
- * unequipped channels never display false active Dugan/IEM indicators.
+ * actually loaded on this channel; when absent, keeps the native disabled base panel
+ * (`AutoMix BG` `579.webp` / `Nx BG` `517.webp`) visible while disabling all interactive
+ * controls (which declare `<HideWhenDisabled />` in official XML), matching LV1 1:1.
  */
 export const DuganIemBay = React.memo(function DuganIemBay({
   mode,
@@ -94,7 +89,19 @@ export const DuganIemBay = React.memo(function DuganIemBay({
       onOp: () => {},
       onSelect,
     });
-    if (!loadedSlot) return base;
+    if (!loadedSlot) {
+      return {
+        ...base,
+        isDisabled: (key: string) => {
+          if (key === 'AutoMix BG' || key === 'Nx BG') return false;
+          return true;
+        },
+        isVisible: (key: string) => {
+          if (key === 'AutoMix BG' || key === 'Nx BG') return true;
+          return false;
+        },
+      };
+    }
     return {
       ...base,
       getValue: (key: string) => {
@@ -103,20 +110,6 @@ export const DuganIemBay = React.memo(function DuganIemBay({
       },
     };
   }, [strip, selected, wmsdStore, meterSnap, version, onSelect, loadedSlot]);
-
-  if (!loadedSlot) {
-    return (
-      <div style={{ width: '100%', height: '100%', overflow: 'hidden' }}>
-        <OvvXmlModule
-          bundle="OVVEmpty"
-          subComp="ovEB"
-          binding={EMPTY_BINDING}
-          scaleMode="native"
-          scale={1}
-        />
-      </div>
-    );
-  }
 
   return (
     <div style={{ width: '100%', height: '100%', overflow: 'hidden' }}>

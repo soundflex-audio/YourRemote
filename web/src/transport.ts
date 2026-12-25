@@ -492,7 +492,11 @@ export class YourRemoteTransport {
         };
       }).WebTransport;
 
-      const wt = new WtCtor(`https://${location.host}${meta.wt_path}`, {
+      const wtHost =
+        meta.port && Number(location.port) !== meta.port
+          ? `${location.hostname}:${meta.port}`
+          : location.host;
+      const wt = new WtCtor(`https://${wtHost}${meta.wt_path}`, {
         serverCertificateHashes: [
           {
             algorithm: 'sha-256',

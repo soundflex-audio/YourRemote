@@ -450,7 +450,7 @@ export function createOverviewGuiTreeBinding(ctx: OverviewBindingContext): GuiTr
       case 'Name':
         return strip.name;
       case 'InSrc L':
-        return activeBank === 1 ? 'Bank B' : 'Bank A';
+        return strip.input ? (activeBank === 1 ? 'IN B' : 'IN A') : '';
       case 'InSrc R':
         return '';
       case 'Meter L':
@@ -750,6 +750,10 @@ export function createOverviewGuiTreeBinding(ctx: OverviewBindingContext): GuiTr
         return false;
       }
     }
+
+    // Hide InSrc R when no separate R physical source label is available (prevents ParamXML "On"/"Off" fallback)
+    if (key === 'InSrc R') return false;
+    if (key === 'InSrc L' && !strip.input) return false;
 
     // Hide OVVStripPanel secondary indicator sprites unless active (prevents stacked icon clutter)
     if (
