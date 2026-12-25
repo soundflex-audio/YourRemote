@@ -1,0 +1,8 @@
+[package]
+name = "yourremote-sim"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+yourremote-core = { path = "../core" }
+yourremote-server = { path = "../server" }

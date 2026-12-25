@@ -1,0 +1,249 @@
+/* Scoped styles for YourRemote Plugin Host, Dedicated DSP Panels, and PageTable */
+
+.yr-plg-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: #e6edf5;
+  font-family: 'Montserrat', system-ui, -apple-system, sans-serif;
+  user-select: none;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 0;
+  flex-shrink: 0;
+}
+
+.yr-plg-root.is-guitree {
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  gap: 0;
+}
+
+.yr-plg-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 28px 16px;
+  color: #8b98aa;
+  font-size: 12px;
+  background: #10151c;
+  border: 1px dashed #26303f;
+  border-radius: 6px;
+  text-align: center;
+}
+
+/* PageTable / Mode Bar */
+.yr-plg-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.yr-plg-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.yr-plg-tab {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 4px;
+  border: 1px solid #2b3545;
+  background: #141a22;
+  color: #9fb0c5;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.yr-plg-tab:hover {
+  background: #1c2430;
+  color: #e6edf5;
+}
+
+.yr-plg-tab.is-active {
+  background: #173549;
+  border-color: #38c9ff;
+  color: #38c9ff;
+}
+
+/* Parameter Control Grid */
+.yr-plg-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 8px;
+}
+
+.yr-plg-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 6px;
+  background: #121821;
+  border: 1px solid #232c3a;
+  border-radius: 6px;
+  min-height: 92px;
+  box-sizing: border-box;
+}
+
+.yr-plg-cell-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: #9cb0c6;
+  text-align: center;
+  line-height: 1.2;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.yr-plg-cell-val {
+  font-size: 11px;
+  font-weight: 700;
+  color: #38c9ff;
+  background: #0b0f14;
+  border: 1px solid #222b38;
+  border-radius: 3px;
+  padding: 2px 6px;
+  min-width: 58px;
+  text-align: center;
+  cursor: ns-resize;
+}
+
+.yr-plg-val-input {
+  width: 66px;
+  height: 20px;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: inherit;
+  color: #ffffff;
+  background: #0d1622;
+  border: 1px solid #38c9ff;
+  border-radius: 3px;
+  text-align: center;
+  outline: none;
+  padding: 0 3px;
+  box-sizing: border-box;
+}
+
+/* Rotary Knob SVG Control */
+.yr-knob-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.yr-knob-wrap.is-disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Toggle & Segmented Controls */
+.yr-plg-toggle {
+  min-width: 64px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 4px;
+  border: 1px solid #2d3848;
+  background: #19202a;
+  color: #9cb0c6;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.yr-plg-toggle.is-on {
+  background: #143d52;
+  border-color: #38c9ff;
+  color: #7ee3ff;
+}
+
+.yr-plg-toggle.is-warn {
+  background: #4b2d0a;
+  border-color: #f59e0b;
+  color: #fde68a;
+}
+
+.yr-plg-toggle.is-danger {
+  background: #4c171c;
+  border-color: #ef4444;
+  color: #fecaca;
+}
+
+.yr-plg-seg {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 3px;
+  width: 100%;
+}
+
+.yr-plg-seg-btn {
+  padding: 3px 6px;
+  border-radius: 3px;
+  border: 1px solid #2b3545;
+  background: #171e28;
+  color: #95a7bd;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.yr-plg-seg-btn.is-active {
+  background: #173b52;
+  border-color: #38c9ff;
+  color: #ffffff;
+}
+
+/* Auto GUITree Native Skin Viewport (fit-scaled, zero scrollbars) */
+.yr-guitree-stage {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 6px;
+  background: #0a0d12;
+  border: 1px solid #222c3a;
+  border-radius: 6px;
+  box-sizing: border-box;
+}
+
+.yr-plg-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  background: #1b2432;
+  color: #a7b8cc;
+  border: 1px solid #2d3b4e;
+}
+
+.yr-plg-badge.is-cyan {
+  background: #103245;
+  border-color: #38c9ff;
+  color: #7ee3ff;
+}

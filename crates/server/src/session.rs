@@ -1,0 +1,637 @@
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::broadcast;
+
+use yourremote_core::{
+    filter_wmsd_events, is_wmsd_write_allowed, ClientReliableMsg, MeterExtSample, MeterSample,
+    MixerBackend, MixerStore, ProbeState, ServerReliableMsg, TrackId, WmsdSubscription,
+    MAX_WMSD_BATCH,
+};
+
+use crate::cert::EphemeralTlsCert;
+use crate::lv1_assets::Lv1AssetStore;
+
+/// Per-connection client subscription state for meters and live WMSD change events.
+#[derive(Debug, Default, Clone)]
+pub struct ClientSessionState {
+    pub subscribed_tracks: Vec<TrackId>,
+    pub use_ext_meters: bool,
+    pub wmsd_subs: Vec<WmsdSubscription>,
+}
+
+/// Filter an outgoing broadcast message for a specific client's live WMSD subscriptions.
+/// Returns `None` if a `WmsdChanged` batch has zero events matching this client.
+pub fn filter_broadcast_for_client(
+    msg: ServerReliableMsg,
+    wmsd_subs: &[WmsdSubscription],
+) -> Option<ServerReliableMsg> {
+    match msg {
+        ServerReliableMsg::WmsdChanged { events } => {
+            let filtered = filter_wmsd_events(wmsd_subs, &events);
+            if filtered.is_empty() {
+                None
+            } else {
+                Some(ServerReliableMsg::WmsdChanged { events: filtered })
+            }
+        }
+        other => Some(other),
+    }
+}
+
+/// Shared server state accessed by both WebTransport and WebSocket sessions.
+pub struct AppState {
+    pub port: u16,
+    pub cert: EphemeralTlsCert,
+    pub probe: Arc<ProbeState>,
+    pub store: Arc<MixerStore>,
+    pub backend: Arc<dyn MixerBackend>,
+    pub lv1_assets: Arc<Lv1AssetStore>,
+    pub ui_override_dir: Option<PathBuf>,
+    pub delta_tx: broadcast::Sender<ServerReliableMsg>,
+    pub next_client_id: AtomicU64,
+    pub client_meters: Mutex<HashMap<u64, Vec<TrackId>>>,
+}
+
+impl AppState {
+    pub fn next_client_id(&self) -> u64 {
+        self.next_client_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn make_hello(&self, transport: &str) -> ServerReliableMsg {
+        self.arm_wmsd_change_sink();
+        ServerReliableMsg::Hello {
+            protocol_version: 1,
+            transport: transport.to_string(),
+            rev: self.store.rev(),
+            probe: self.probe.snapshot(),
+        }
+    }
+
+    fn arm_wmsd_change_sink(&self) {
+        let tx = self.delta_tx.clone();
+        self.backend.set_wmsd_change_sink(Arc::new(move |events| {
+            if !events.is_empty() {
+                let _ = tx.send(ServerReliableMsg::WmsdChanged { events });
+            }
+        }));
+    }
+
+    pub fn make_snapshot(&self) -> ServerReliableMsg {
+        let snap = self.store.full_snapshot();
+        ServerReliableMsg::Snapshot {
+            rev: snap.rev,
+            strips: snap.strips,
+            mute_groups: snap.mute_groups,
+            global: snap.global,
+            scenes: snap.scenes,
+            custom_layouts: snap.custom_layouts,
+            spill_groups: snap.spill_groups,
+            aux_buses: snap.aux_buses,
+            routes: snap.routes,
+        }
+    }
+
+    pub fn update_client_meters(&self, client_id: u64, tracks: Vec<TrackId>) {
+        let union = {
+            let Ok(mut map) = self.client_meters.lock() else {
+                return;
+            };
+            if tracks.is_empty() {
+                map.remove(&client_id);
+            } else {
+                map.insert(client_id, tracks);
+            }
+            let mut set = BTreeSet::new();
+            for list in map.values() {
+                for &id in list {
+                    set.insert(id);
+                }
+            }
+            set.into_iter().collect::<Vec<_>>()
+        };
+        self.backend.set_meter_subscriptions(&union);
+    }
+
+    pub fn update_client_wmsd_subs(&self, client_id: u64, subs: Vec<WmsdSubscription>) {
+        let union = self.store.update_client_wmsd_subs(client_id, subs);
+        self.backend.set_wmsd_subscriptions(&union);
+    }
+
+    pub fn remove_client_meters(&self, client_id: u64) {
+        self.update_client_meters(client_id, Vec::new());
+        let union = self.store.remove_client_wmsd_subs(client_id);
+        self.backend.set_wmsd_subscriptions(&union);
+    }
+
+    pub async fn handle_client_msg(
+        &self,
+        client_id: u64,
+        msg: ClientReliableMsg,
+        session: &mut ClientSessionState,
+    ) -> Vec<ServerReliableMsg> {
+        match msg {
+            ClientReliableMsg::Sync { last_rev: _ } => {
+                self.backend.request_resync();
+                vec![self.make_snapshot()]
+            }
+            ClientReliableMsg::SubscribeMeters { tracks } => {
+                session.subscribed_tracks = tracks.clone();
+                session.use_ext_meters = false;
+                self.update_client_meters(client_id, tracks);
+                Vec::new()
+            }
+            ClientReliableMsg::SubscribeExtMeters { tracks } => {
+                session.subscribed_tracks = tracks.clone();
+                session.use_ext_meters = true;
+                self.update_client_meters(client_id, tracks);
+                Vec::new()
+            }
+            ClientReliableMsg::Ping { ts_ms } => {
+                vec![ServerReliableMsg::Pong {
+                    ts_ms,
+                    server_rev: self.store.rev(),
+                }]
+            }
+            ClientReliableMsg::Command { cmd_id, op } => {
+                let backend = Arc::clone(&self.backend);
+                let op_clone = op.clone();
+                let result = tokio::task::spawn_blocking(move || backend.apply_op(&op_clone))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("backend task failed: {e}")));
+                match result {
+                    Ok(patches) => {
+                        let rev = self.store.rev();
+                        for patch in patches {
+                            let _ = self.delta_tx.send(ServerReliableMsg::Delta { rev, patch });
+                        }
+                        vec![ServerReliableMsg::Ack {
+                            cmd_id,
+                            ok: true,
+                            rev,
+                            error: None,
+                        }]
+                    }
+                    Err(err) => vec![ServerReliableMsg::Ack {
+                        cmd_id,
+                        ok: false,
+                        rev: self.store.rev(),
+                        error: Some(err),
+                    }],
+                }
+            }
+            ClientReliableMsg::WmsdBatchGet { req_id, mut items } => {
+                items.truncate(MAX_WMSD_BATCH);
+                let backend = Arc::clone(&self.backend);
+                let entries = tokio::task::spawn_blocking(move || backend.wmsd_batch_get(&items))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default();
+                vec![ServerReliableMsg::WmsdBatchResult { req_id, entries }]
+            }
+            ClientReliableMsg::WmsdBatchGetProps { req_id, mut addrs } => {
+                addrs.truncate(MAX_WMSD_BATCH);
+                let backend = Arc::clone(&self.backend);
+                let entries =
+                    tokio::task::spawn_blocking(move || backend.wmsd_batch_get_props(&addrs))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or_default();
+                vec![ServerReliableMsg::WmsdPropsResult { req_id, entries }]
+            }
+            ClientReliableMsg::WmsdEnumPluginParams {
+                req_id,
+                track,
+                slot,
+            } => {
+                let backend = Arc::clone(&self.backend);
+                let snap = tokio::task::spawn_blocking(move || {
+                    backend.wmsd_enum_plugin_params(track, slot)
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+                vec![ServerReliableMsg::WmsdPluginParams {
+                    req_id,
+                    track,
+                    slot,
+                    plugin_name: snap.plugin_name,
+                    subcomp: snap.subcomp,
+                    params: snap.params,
+                    disabled_params: snap.disabled_params,
+                    param_sub_seq: snap.param_sub_seq,
+                }]
+            }
+            ClientReliableMsg::WmsdGetPluginDisabledParams {
+                req_id,
+                track,
+                slot,
+            } => {
+                let backend = Arc::clone(&self.backend);
+                let (supported, disabled_params, param_sub_seq) =
+                    tokio::task::spawn_blocking(move || {
+                        backend.wmsd_get_plugin_disabled_params(track, slot)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or((false, Vec::new(), std::collections::BTreeMap::new()));
+                vec![ServerReliableMsg::WmsdPluginDisabledParams {
+                    req_id,
+                    track,
+                    slot,
+                    supported,
+                    disabled_params,
+                    param_sub_seq,
+                }]
+            }
+            ClientReliableMsg::WmsdGetPluginPresets {
+                req_id,
+                track,
+                slot,
+            } => {
+                let backend = Arc::clone(&self.backend);
+                let state = tokio::task::spawn_blocking(move || {
+                    backend.wmsd_get_plugin_presets(track, slot)
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+                vec![ServerReliableMsg::WmsdPluginPresets {
+                    req_id,
+                    track,
+                    slot,
+                    state,
+                }]
+            }
+            ClientReliableMsg::WmsdPluginPresetAction {
+                req_id,
+                track,
+                slot,
+                action,
+            } => {
+                let backend = Arc::clone(&self.backend);
+                let res = tokio::task::spawn_blocking(move || {
+                    backend.wmsd_plugin_preset_action(track, slot, action)
+                })
+                .await
+                .map_err(|e| format!("preset action task failed: {e}"))
+                .and_then(|r| r);
+                match res {
+                    Ok(state) => vec![ServerReliableMsg::WmsdPluginPresetActionResult {
+                        req_id,
+                        track,
+                        slot,
+                        ok: true,
+                        error: None,
+                        state: Some(state),
+                    }],
+                    Err(err) => vec![ServerReliableMsg::WmsdPluginPresetActionResult {
+                        req_id,
+                        track,
+                        slot,
+                        ok: false,
+                        error: Some(err),
+                        state: None,
+                    }],
+                }
+            }
+            ClientReliableMsg::WmsdSet {
+                req_id,
+                addr,
+                mode,
+                value,
+                text,
+            } => {
+                if !is_wmsd_write_allowed(&addr) {
+                    return vec![ServerReliableMsg::WmsdSetResult {
+                        req_id,
+                        ok: false,
+                        error: Some(format!(
+                            "WMSD write rejected by server guard (group={}, cid={})",
+                            addr.group, addr.cid
+                        )),
+                        entry: None,
+                    }];
+                }
+                if let Some(v) = value {
+                    if !v.is_finite() {
+                        return vec![ServerReliableMsg::WmsdSetResult {
+                            req_id,
+                            ok: false,
+                            error: Some("WMSD write rejected: non-finite value".into()),
+                            entry: None,
+                        }];
+                    }
+                }
+                if value.is_none() && text.is_none() {
+                    return vec![ServerReliableMsg::WmsdSetResult {
+                        req_id,
+                        ok: false,
+                        error: Some("WMSD write requires either value or text".into()),
+                        entry: None,
+                    }];
+                }
+                let backend = Arc::clone(&self.backend);
+                let res = tokio::task::spawn_blocking(move || {
+                    backend.wmsd_set(&addr, mode, value, text.as_deref())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("backend task failed: {e}")));
+                match res {
+                    Ok(entry) => {
+                        let _ = self.delta_tx.send(ServerReliableMsg::WmsdChanged {
+                            events: vec![entry.clone()],
+                        });
+                        vec![ServerReliableMsg::WmsdSetResult {
+                            req_id,
+                            ok: true,
+                            error: None,
+                            entry: Some(entry),
+                        }]
+                    }
+                    Err(err) => vec![ServerReliableMsg::WmsdSetResult {
+                        req_id,
+                        ok: false,
+                        error: Some(err),
+                        entry: None,
+                    }],
+                }
+            }
+            ClientReliableMsg::WmsdSubscribe { mut subs } => {
+                subs.truncate(64);
+                session.wmsd_subs = subs.clone();
+                self.update_client_wmsd_subs(client_id, subs);
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn read_meters_for(&self, subscribed_tracks: &[TrackId]) -> Vec<MeterSample> {
+        if subscribed_tracks.is_empty() {
+            return Vec::new();
+        }
+        self.store.read_meters(Some(subscribed_tracks))
+    }
+
+    pub fn read_ext_meters_for(&self, subscribed_tracks: &[TrackId]) -> Vec<MeterExtSample> {
+        if subscribed_tracks.is_empty() {
+            return Vec::new();
+        }
+        self.store.read_ext_meters(Some(subscribed_tracks))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yourremote_core::{
+        StoreOnlyBackend, StripState, WmsdAddr, WmsdPropsEntry, WmsdQueryItem,
+    };
+
+    fn make_test_state() -> (Arc<AppState>, Arc<MixerStore>) {
+        let cert = EphemeralTlsCert::generate().expect("cert");
+        let probe = Arc::new(ProbeState::new("test.log"));
+        let store = Arc::new(MixerStore::new());
+        let ch0 = TrackId {
+            track_type: 0,
+            index: 0,
+        };
+        store.seed_strips(vec![StripState::basic(ch0, "Vox", -4.0, false, false, 0.0)]);
+        let param0 = WmsdAddr {
+            tt: 0,
+            track: 0,
+            group: 4,
+            sec_type: 2,
+            sec_idx: 0,
+            cid: 11,
+        };
+        store.set_wmsd_value(
+            WmsdAddr {
+                sec_idx: -1,
+                cid: 6,
+                ..param0
+            },
+            0,
+            1.0,
+            "EMO-Q4",
+        );
+        store.set_wmsd_value(
+            WmsdAddr {
+                sec_idx: -1,
+                cid: 1,
+                ..param0
+            },
+            0,
+            1.0,
+            "MQ4S",
+        );
+        store.set_wmsd_value(param0, 0, 220.0, "92");
+        store.set_wmsd_props(WmsdPropsEntry {
+            addr: param0,
+            ok: true,
+            name: "Band1 Frq-L".into(),
+            min: 16.0,
+            max: 21357.0,
+            step: 1.0,
+            flags: 0,
+            num_steps: 0,
+        });
+
+        let backend: Arc<dyn MixerBackend> = Arc::new(StoreOnlyBackend::new(Arc::clone(&store)));
+        let (delta_tx, _) = broadcast::channel(64);
+        let state = Arc::new(AppState {
+            port: 0,
+            cert,
+            probe,
+            store: Arc::clone(&store),
+            backend,
+            lv1_assets: Arc::new(Lv1AssetStore::discover()),
+            ui_override_dir: None,
+            delta_tx,
+            next_client_id: AtomicU64::new(1),
+            client_meters: Mutex::new(HashMap::new()),
+        });
+        (state, store)
+    }
+
+    #[tokio::test]
+    async fn session_handles_wmsd_rpcs_guard_and_per_client_filtering() {
+        let (state, _store) = make_test_state();
+        let mut sess = ClientSessionState::default();
+        let mut rx = state.delta_tx.subscribe();
+        let ch0 = TrackId {
+            track_type: 0,
+            index: 0,
+        };
+        let param0 = WmsdAddr {
+            tt: 0,
+            track: 0,
+            group: 4,
+            sec_type: 2,
+            sec_idx: 0,
+            cid: 11,
+        };
+
+        // 1. WmsdBatchGet + WmsdBatchGetProps + WmsdEnumPluginParams
+        let replies = state
+            .handle_client_msg(
+                1,
+                ClientReliableMsg::WmsdBatchGet {
+                    req_id: 10,
+                    items: vec![WmsdQueryItem {
+                        addr: param0,
+                        mode: 0,
+                    }],
+                },
+                &mut sess,
+            )
+            .await;
+        match &replies[0] {
+            ServerReliableMsg::WmsdBatchResult { req_id, entries } => {
+                assert_eq!(*req_id, 10);
+                assert_eq!(entries.len(), 1);
+                assert!(entries[0].ok);
+                assert_eq!(entries[0].text, "92");
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let props_replies = state
+            .handle_client_msg(
+                1,
+                ClientReliableMsg::WmsdBatchGetProps {
+                    req_id: 11,
+                    addrs: vec![param0],
+                },
+                &mut sess,
+            )
+            .await;
+        match &props_replies[0] {
+            ServerReliableMsg::WmsdPropsResult { req_id, entries } => {
+                assert_eq!(*req_id, 11);
+                assert_eq!(entries[0].name, "Band1 Frq-L");
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let enum_replies = state
+            .handle_client_msg(
+                1,
+                ClientReliableMsg::WmsdEnumPluginParams {
+                    req_id: 12,
+                    track: ch0,
+                    slot: 2,
+                },
+                &mut sess,
+            )
+            .await;
+        match &enum_replies[0] {
+            ServerReliableMsg::WmsdPluginParams {
+                req_id,
+                plugin_name,
+                subcomp,
+                params,
+                ..
+            } => {
+                assert_eq!(*req_id, 12);
+                assert_eq!(plugin_name, "EMO-Q4");
+                assert_eq!(subcomp, "MQ4S");
+                assert_eq!(params.len(), 1);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        // 2. Write guard rejects group=0 cid=21 (Mix Buss) and UI group=6
+        for (req_id, bad_addr) in [
+            (
+                20,
+                WmsdAddr {
+                    tt: 2,
+                    track: 0,
+                    group: 0,
+                    sec_type: -1,
+                    sec_idx: -1,
+                    cid: 21,
+                },
+            ),
+            (
+                21,
+                WmsdAddr {
+                    tt: 0,
+                    track: 0,
+                    group: 6,
+                    sec_type: -1,
+                    sec_idx: -1,
+                    cid: 0,
+                },
+            ),
+        ] {
+            let res = state
+                .handle_client_msg(
+                    1,
+                    ClientReliableMsg::WmsdSet {
+                        req_id,
+                        addr: bad_addr,
+                        mode: 0,
+                        value: Some(1.0),
+                        text: None,
+                    },
+                    &mut sess,
+                )
+                .await;
+            match &res[0] {
+                ServerReliableMsg::WmsdSetResult { ok, error, .. } => {
+                    assert!(!ok);
+                    assert!(error.is_some());
+                }
+                other => panic!("unexpected reply: {other:?}"),
+            }
+        }
+
+        // 3. Valid WmsdSet succeeds, broadcasts WmsdChanged, and per-client filter enforces subscriptions
+        let set_replies = state
+            .handle_client_msg(
+                1,
+                ClientReliableMsg::WmsdSet {
+                    req_id: 30,
+                    addr: param0,
+                    mode: 0,
+                    value: Some(450.0),
+                    text: None,
+                },
+                &mut sess,
+            )
+            .await;
+        match &set_replies[0] {
+            ServerReliableMsg::WmsdSetResult { ok, entry, .. } => {
+                assert!(*ok);
+                assert_eq!(entry.as_ref().unwrap().value, 450.0);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        let bcast = rx.recv().await.expect("broadcast WmsdChanged");
+        // Unsubscribed client receives None
+        assert!(filter_broadcast_for_client(bcast.clone(), &sess.wmsd_subs).is_none());
+        // Subscribe to ch0 group 4
+        let _ = state
+            .handle_client_msg(
+                1,
+                ClientReliableMsg::WmsdSubscribe {
+                    subs: vec![WmsdSubscription {
+                        tracks: vec![ch0],
+                        groups: vec![4],
+                    }],
+                },
+                &mut sess,
+            )
+            .await;
+        assert!(filter_broadcast_for_client(bcast, &sess.wmsd_subs).is_some());
+    }
+}

@@ -1,0 +1,2513 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
+
+/// One track-type entry from eMotion LV1's WMSD topology table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackGroupInfo {
+    pub track_type: usize,
+    pub count: i32,
+    pub tag: String,
+}
+
+/// Unique track address inside the mixer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TrackId {
+    pub track_type: u8,
+    pub index: u16,
+}
+
+/// Number of Mute Groups supported by eMotion LV1 (track type 13, indices 0..8).
+pub const MUTE_GROUP_COUNT: usize = 8;
+
+/// One LV1 Custom Layer definition (name + fixed-position strip mapping, usually 16 slots).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomLayerDef {
+    pub name: String,
+    #[serde(default)]
+    pub slots: Vec<Option<TrackId>>,
+}
+
+/// Real LV1 Custom Layers per Mixer viewport (Mixer 1 and Mixer 2 are independent in LV1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomLayoutsState {
+    #[serde(default)]
+    pub mixer1: Vec<CustomLayerDef>,
+    #[serde(default)]
+    pub mixer2: Vec<CustomLayerDef>,
+}
+
+/// Membership of a Link DCA (`track_type = 12`) or Group (`track_type = 1`) for Spill view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpillGroup {
+    pub owner: TrackId,
+    #[serde(default)]
+    pub members: Vec<TrackId>,
+}
+
+/// One Aux destination bus (FX `tt=2` or Monitor `tt=25`) in LV1's combined aux index space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuxBusInfo {
+    /// Combined aux index used as `sec_type` in `WSMixerControl` `group=5`.
+    pub aux_index: u16,
+    pub track: TrackId,
+    pub name: String,
+    #[serde(default = "default_channels")]
+    pub channels: u8,
+    #[serde(default)]
+    pub color_index: u8,
+}
+
+/// Per-strip send state to a specific Aux bus (`WSMixerControl` `group=5, sec_type=aux_index`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SendState {
+    pub aux_index: u16,
+    pub on: bool,
+    pub level_db: f32,
+    /// Normalized stereo send pan in `-1.0 ..= 1.0` (maps linearly to `-45.0 ..= +45.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan: Option<f32>,
+    /// Aux send tap point (`group=5, cid=8`): `0`=INP (green), `1`=PRE (purple), `2`=PST (orange), `3`=PSP (cyan).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src: Option<u8>,
+}
+
+/// One input slot (`0..12`) of a Matrix track (`tt=6`) over pure WMSD `group=13`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatrixInputState {
+    pub slot: u8,
+    /// Muted / bypassed (`group=13, sec_type=slot, cid=1`).
+    pub bypass: bool,
+    /// Input gain in dB (`group=13, sec_type=slot, cid=2`, `-144.0..=10.0`).
+    pub gain_db: f32,
+}
+
+/// One active internal routing assignment (`src` routed to `dst`) via WMSD `api[2]/api[3]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct InternalRoute {
+    pub src: TrackId,
+    pub dst: TrackId,
+    /// Destination slot `0..11` when `dst.track_type == 6` (Matrix 12-input mixer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_slot: Option<u8>,
+    /// Matrix source tap point (`1`=INP, `2`=PRE, `3`=POST, `4`=PSP) decoded from `InternalAsgn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap_point: Option<u8>,
+}
+
+/// One scene entry from LV1's session scene list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneInfo {
+    pub index: u16,
+    pub name: String,
+}
+
+/// Session scene list and active scene index.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenesState {
+    #[serde(default)]
+    pub list: Vec<SceneInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<u16>,
+}
+
+/// Global console controls synchronized over pure WMSD v6.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalControlsState {
+    /// Talkback active (`tt=8, track=0, group=14, cid=0`).
+    #[serde(default)]
+    pub talk: bool,
+    /// Active 0-based Talkback preset (`tt=8, track=0, group=14, cid=1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk_preset: Option<u8>,
+    /// Global Mute All Outputs (`tt=16, track=1, group=7, cid=11`).
+    #[serde(default)]
+    pub mute_all: bool,
+}
+
+/// Default LV1 32-color palette index per track type when color read is unavailable.
+pub fn default_strip_color(track_type: u8) -> u8 {
+    match track_type {
+        0 => 13,        // #0fa2ab LV1 input cyan (0-based group 18 index)
+        1 => 3,         // #1a8e66 group emerald
+        2 => 2,         // #61ac61 FX green
+        3 | 4 | 5 => 8, // #1b6cff LV1 master blue
+        6 => 8,         // #1b6cff matrix blue
+        7 => 10,        // #239dcb cue cyan-blue
+        8 => 24,        // #a0a0a0 talkback neutral/slate
+        12 => 24,       // #fa7b14 Link/DCA orange
+        25 => 6,        // #d9a964 monitor amber
+        _ => 13,
+    }
+}
+
+fn default_channels() -> u8 {
+    2
+}
+
+/// Real input-stage state read from LV1 group 0 (only populated for strips that expose it).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InputSectionState {
+    /// Active input bank: `0` = A, `1` = B (`None` on buses without A/B input switching).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank: Option<u8>,
+    /// Hardware preamp gain in dB on the active bank (`None` when no preamp is patched).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamp_gain_l: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamp_gain_r: Option<f32>,
+    /// Hardware +48V phantom power on the active bank (`None` when no preamp is patched).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phantom_l: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phantom_r: Option<bool>,
+    /// Polarity invert per leg (`None` when not exposed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polarity_l: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polarity_r: Option<bool>,
+    /// Digital trim in dB per leg (`None` when not exposed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_l: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_r: Option<f32>,
+}
+
+impl InputSectionState {
+    pub fn is_empty(&self) -> bool {
+        self.bank.is_none()
+            && self.preamp_gain_l.is_none()
+            && self.preamp_gain_r.is_none()
+            && self.phantom_l.is_none()
+            && self.phantom_r.is_none()
+            && self.polarity_l.is_none()
+            && self.polarity_r.is_none()
+            && self.trim_l.is_none()
+            && self.trim_r.is_none()
+    }
+}
+
+/// Canonical strip state synchronized reliably with browsers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StripState {
+    pub id: TrackId,
+    pub name: String,
+    pub fader_db: f32,
+    pub mute: bool,
+    pub solo: bool,
+    /// Normalized pan/balance in `-1.0 ..= 1.0` (maps linearly to LV1's `-45.0 ..= +45.0`).
+    pub pan: f32,
+    /// Stereo pan width in `-1.4 ..= 1.4` (read from group 7 cid 5 on stereo tracks; `1.0` = normal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan_width: Option<f32>,
+    /// Stereo pan rotation in degrees `-45.0 ..= +45.0` (read from group 7 cid 2 on stereo tracks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan_rotate: Option<f32>,
+    /// LV1 Mix Buss / Input Fader mode (`group=0, cid=21`), populated on buses that expose it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix_buss_mode: Option<bool>,
+    /// Mix Buss Input Fader level in dB (`group=0, sec_type=-1, cid=8`, `-144.0..=10.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fader_db: Option<f32>,
+    /// Index into LV1's 32-color palette (`0..32`), read from group 18 cid -1.
+    #[serde(default)]
+    pub color_index: u8,
+    /// Channel width reported by LV1 (`1` = mono, `2` = stereo).
+    #[serde(default = "default_channels")]
+    pub channels: u8,
+    /// Input-stage controls (`A/B`, preamp gain, 48V, polarity, trim) when present on this strip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputSectionState>,
+    /// Per-strip FX / Monitor sends (`WSMixerControl` `group=5`), sorted by `aux_index`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends: Vec<SendState>,
+    /// Matrix 12-source input controls (`WSMixerControl` `group=13`, only populated on `tt=6`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matrix_inputs: Vec<MatrixInputState>,
+}
+
+impl StripState {
+    pub fn basic(
+        id: TrackId,
+        name: impl Into<String>,
+        fader_db: f32,
+        mute: bool,
+        solo: bool,
+        pan: f32,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            fader_db,
+            mute,
+            solo,
+            pan,
+            pan_width: None,
+            pan_rotate: None,
+            mix_buss_mode: None,
+            input_fader_db: None,
+            color_index: default_strip_color(id.track_type),
+            channels: 2,
+            input: None,
+            sends: Vec::new(),
+            matrix_inputs: Vec::new(),
+        }
+    }
+}
+
+/// Runtime probe telemetry exposed on `/api/status` and reliable `Hello` frames.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeSnapshot {
+    pub controller_active: bool,
+    pub host_api_slots: usize,
+    pub topology: Vec<TrackGroupInfo>,
+    pub param_changed_calls: u64,
+    pub meter_batch_calls: u64,
+    pub meter_heartbeat_calls: u64,
+    pub display_update_calls: u64,
+    pub assignments_changed_calls: u64,
+    pub config_window_calls: u64,
+    pub last_param_id: String,
+    pub log_path: String,
+}
+
+/// Thread-safe shared probe state updated from LV1 callbacks and read by the transport layer.
+pub struct ProbeState {
+    controller_active: AtomicBool,
+    host_api_slots: AtomicU64,
+    param_changed_calls: AtomicU64,
+    meter_batch_calls: AtomicU64,
+    meter_heartbeat_calls: AtomicU64,
+    display_update_calls: AtomicU64,
+    assignments_changed_calls: AtomicU64,
+    config_window_calls: AtomicU64,
+    last_param_id: AtomicU64,
+    topology: RwLock<Vec<TrackGroupInfo>>,
+    log_path: RwLock<String>,
+}
+
+impl ProbeState {
+    pub fn new(log_path: impl Into<String>) -> Self {
+        Self {
+            controller_active: AtomicBool::new(false),
+            host_api_slots: AtomicU64::new(0),
+            param_changed_calls: AtomicU64::new(0),
+            meter_batch_calls: AtomicU64::new(0),
+            meter_heartbeat_calls: AtomicU64::new(0),
+            display_update_calls: AtomicU64::new(0),
+            assignments_changed_calls: AtomicU64::new(0),
+            config_window_calls: AtomicU64::new(0),
+            last_param_id: AtomicU64::new(0),
+            topology: RwLock::new(Vec::new()),
+            log_path: RwLock::new(log_path.into()),
+        }
+    }
+
+    pub fn set_controller_active(&self, active: bool) {
+        self.controller_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn set_host_api_slots(&self, count: usize) {
+        self.host_api_slots.store(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn set_topology(&self, groups: Vec<TrackGroupInfo>) {
+        if let Ok(mut guard) = self.topology.write() {
+            *guard = groups;
+        }
+    }
+
+    pub fn record_param_changed(&self, param_id: Option<u32>) -> u64 {
+        let total = self.param_changed_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(id) = param_id {
+            self.last_param_id.store(id as u64, Ordering::Relaxed);
+            if id == 0x1b7a {
+                self.meter_batch_calls.fetch_add(1, Ordering::Relaxed);
+            } else if id == 0x1b93 {
+                self.meter_heartbeat_calls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        total
+    }
+
+    pub fn record_display_update(&self) -> u64 {
+        self.display_update_calls.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn record_assignments_changed(&self) -> u64 {
+        self.assignments_changed_calls
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
+
+    pub fn record_config_window(&self) -> u64 {
+        self.config_window_calls.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn snapshot(&self) -> ProbeSnapshot {
+        let topology = self
+            .topology
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let log_path = self
+            .log_path
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+        ProbeSnapshot {
+            controller_active: self.controller_active.load(Ordering::Relaxed),
+            host_api_slots: self.host_api_slots.load(Ordering::Relaxed) as usize,
+            topology,
+            param_changed_calls: self.param_changed_calls.load(Ordering::Relaxed),
+            meter_batch_calls: self.meter_batch_calls.load(Ordering::Relaxed),
+            meter_heartbeat_calls: self.meter_heartbeat_calls.load(Ordering::Relaxed),
+            display_update_calls: self.display_update_calls.load(Ordering::Relaxed),
+            assignments_changed_calls: self.assignments_changed_calls.load(Ordering::Relaxed),
+            config_window_calls: self.config_window_calls.load(Ordering::Relaxed),
+            last_param_id: format!("0x{:x}", self.last_param_id.load(Ordering::Relaxed)),
+            log_path,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reliable Control Protocol (WebTransport Bidirectional Stream / WebSocket Text)
+// ---------------------------------------------------------------------------
+
+/// Idempotent mixer operations sent over the reliable control stream.
+/// Switches always use explicit target values (never Toggle) so retries are safe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MixerOp {
+    SetFader { track: TrackId, db: f32 },
+    SetMute { track: TrackId, muted: bool },
+    SetSolo { track: TrackId, solo: bool },
+    SetPan { track: TrackId, pan: f32 },
+    SetPanWidth { track: TrackId, width: f32 },
+    SetPanRotate { track: TrackId, rotate: f32 },
+    SetStripName { track: TrackId, name: String },
+    SetInputFader { track: TrackId, db: f32 },
+    SetInputBank { track: TrackId, bank: u8 },
+    SetPreampGain { track: TrackId, leg: u8, db: f32 },
+    SetPhantom { track: TrackId, leg: u8, enabled: bool },
+    SetPolarity { track: TrackId, leg: u8, inverted: bool },
+    SetTrim { track: TrackId, leg: u8, db: f32 },
+    SetMuteGroup { group: u8, muted: bool },
+    ClearAllSolos,
+    SetTalk { active: bool },
+    SetTalkPreset { preset: u8 },
+    SetMuteAll { muted: bool },
+    RecallScene { index: u16 },
+    StoreScene,
+    SetSendOn { track: TrackId, aux_index: u16, on: bool },
+    SetSendLevel { track: TrackId, aux_index: u16, db: f32 },
+    SetSendPan { track: TrackId, aux_index: u16, pan: f32 },
+    SetInternalRoute { src: TrackId, dst: TrackId, assigned: bool },
+    SetMatrixInputBypass { track: TrackId, slot: u8, bypass: bool },
+    SetMatrixInputGain { track: TrackId, slot: u8, db: f32 },
+}
+
+impl MixerOp {
+    pub fn track(&self) -> Option<TrackId> {
+        match *self {
+            MixerOp::SetFader { track, .. }
+            | MixerOp::SetMute { track, .. }
+            | MixerOp::SetSolo { track, .. }
+            | MixerOp::SetPan { track, .. }
+            | MixerOp::SetPanWidth { track, .. }
+            | MixerOp::SetPanRotate { track, .. }
+            | MixerOp::SetStripName { track, .. }
+            | MixerOp::SetInputFader { track, .. }
+            | MixerOp::SetInputBank { track, .. }
+            | MixerOp::SetPreampGain { track, .. }
+            | MixerOp::SetPhantom { track, .. }
+            | MixerOp::SetPolarity { track, .. }
+            | MixerOp::SetTrim { track, .. }
+            | MixerOp::SetSendOn { track, .. }
+            | MixerOp::SetSendLevel { track, .. }
+            | MixerOp::SetSendPan { track, .. }
+            | MixerOp::SetMatrixInputBypass { track, .. }
+            | MixerOp::SetMatrixInputGain { track, .. } => Some(track),
+            MixerOp::SetMuteGroup { .. }
+            | MixerOp::ClearAllSolos
+            | MixerOp::SetTalk { .. }
+            | MixerOp::SetTalkPreset { .. }
+            | MixerOp::SetMuteAll { .. }
+            | MixerOp::RecallScene { .. }
+            | MixerOp::StoreScene
+            | MixerOp::SetInternalRoute { .. } => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Partial WMSD v6 Generic Control Protocol & Server-Side Write Guard
+// ---------------------------------------------------------------------------
+
+/// Maximum number of items accepted in a single `WmsdBatchGet` or `WmsdBatchGetProps` request.
+pub const MAX_WMSD_BATCH: usize = 256;
+
+fn default_neg_one() -> i32 {
+    -1
+}
+
+/// Generic pure-WMSD v6 `WSMixerControl` address tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WmsdAddr {
+    pub tt: u8,
+    pub track: u16,
+    pub group: i32,
+    #[serde(default = "default_neg_one")]
+    pub sec_type: i32,
+    #[serde(default = "default_neg_one")]
+    pub sec_idx: i32,
+    #[serde(default = "default_neg_one")]
+    pub cid: i32,
+}
+
+/// One control read query inside `ClientReliableMsg::WmsdBatchGet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WmsdQueryItem {
+    #[serde(flatten)]
+    pub addr: WmsdAddr,
+    #[serde(default)]
+    pub mode: i32,
+}
+
+/// One control value + formatted display string returned by `WmsdBatchResult`, `WmsdSetResult`,
+/// or live `WmsdChanged` push events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WmsdValueEntry {
+    #[serde(flatten)]
+    pub addr: WmsdAddr,
+    pub mode: i32,
+    pub ok: bool,
+    pub value: f64,
+    #[serde(default)]
+    pub text: String,
+}
+
+/// One control property record (`CTL_PROPS_SIZE = 0x2fd`) returned by `WmsdPropsResult`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WmsdPropsEntry {
+    #[serde(flatten)]
+    pub addr: WmsdAddr,
+    pub ok: bool,
+    #[serde(default)]
+    pub name: String,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    pub flags: u32,
+    pub num_steps: i32,
+}
+
+/// One discrete option (step value + LV1-translated display label) for a discrete plugin parameter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginParamOption {
+    pub value: f64,
+    pub label: String,
+}
+
+/// One enumerated plugin parameter (`group=4, sec_type=slot, sec_idx=param_idx, cid=11`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginParamEntry {
+    pub param_idx: u16,
+    pub name: String,
+    pub value: f64,
+    pub display: String,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    pub flags: u32,
+    pub num_steps: i32,
+    /// Authoritative discrete options queried read-only from LV1 (`TranslateController`),
+    /// excluding `"Unused"` / empty / trailing clamped duplicates. Empty for continuous params.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<PluginParamOption>,
+}
+
+/// Result of enumerating all active parameters in a plugin rack slot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WmsdPluginParamsSnapshot {
+    pub plugin_name: String,
+    pub subcomp: String,
+    pub params: Vec<PluginParamEntry>,
+    pub disabled_params: Vec<String>,
+    pub param_sub_seq: BTreeMap<String, i16>,
+}
+
+/// One native plugin preset entry reported by LV1 (`Factory` or `User` section).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPresetItem {
+    /// Section accepted by LV1 (`"Factory"` or `"User"`).
+    pub section: String,
+    /// 0-based index within `section`.
+    pub index: u32,
+    /// Native preset name.
+    pub name: String,
+}
+
+/// Native plugin preset & Setup A/B state for one rack slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPresetState {
+    /// Whether native preset/setup queries are supported for this slot's plugin instance.
+    pub supported: bool,
+    /// Active setup (`"A"` or `"B"`), empty when unavailable.
+    #[serde(default)]
+    pub active_setup: String,
+    /// Current preset name reported by LV1 (empty when unavailable).
+    #[serde(default)]
+    pub current_preset: String,
+    /// Native factory + user presets enumerated from LV1.
+    #[serde(default)]
+    pub presets: Vec<PluginPresetItem>,
+}
+
+/// Native plugin preset / Setup A-B action executed on LV1's callback thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PluginPresetAction {
+    LoadPreset {
+        section: String,
+        index: u32,
+        name: String,
+    },
+    SetSetup {
+        setup: String,
+    },
+    CopySetup,
+}
+
+/// Per-client live `WmsdChanged` subscription filter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WmsdSubscription {
+    /// Track filter; empty means all tracks.
+    #[serde(default)]
+    pub tracks: Vec<TrackId>,
+    /// WMSD groups to receive live updates for.
+    #[serde(default)]
+    pub groups: Vec<i32>,
+}
+
+impl WmsdSubscription {
+    pub fn matches(&self, addr: &WmsdAddr) -> bool {
+        if self.groups.is_empty() || !self.groups.contains(&addr.group) {
+            return false;
+        }
+        self.tracks.is_empty()
+            || self
+                .tracks
+                .iter()
+                .any(|t| t.track_type == addr.tt && t.index == addr.track)
+    }
+}
+
+/// Filter a batch of live `WmsdValueEntry` events against a client's active subscriptions.
+pub fn filter_wmsd_events(
+    subs: &[WmsdSubscription],
+    events: &[WmsdValueEntry],
+) -> Vec<WmsdValueEntry> {
+    if subs.is_empty() || events.is_empty() {
+        return Vec::new();
+    }
+    events
+        .iter()
+        .filter(|e| subs.iter().any(|s| s.matches(&e.addr)))
+        .cloned()
+        .collect()
+}
+
+/// HARD SERVER-SIDE WRITE GUARD for generic `WmsdSet` requests.
+///
+/// Enforces strict web-client independence from LV1 desktop views/layouts:
+/// - ALWAYS rejects `group == 0 && cid == 21` (Mix Buss Trim/Fader — web-local only).
+/// - ALWAYS rejects layout/window groups: `group == 6` (Mixer), `group == 9` (Display),
+///   `group == 19` (FloatWnd), plus read-only/unknown groups (10 latency, 18 color, etc.).
+/// - Inside `group == 4` (Plugins), ONLY allows real audio DSP controls (`cid=3` Bypass,
+///   `cid=4` Disable, `cid=11` plugin parameter with `sec_idx >= 0`) on slots `0..8`,
+///   rejecting UI selection (`cid=9`) and plugin window open/close (`cid=10`).
+pub fn is_wmsd_write_allowed(addr: &WmsdAddr) -> bool {
+    match addr.group {
+        // Group 0: Input (NEVER allow cid=21 Mix Buss Trim/Fader UI toggle)
+        0 => addr.cid != 21,
+        // Built-in DSP & mixing groups
+        1 | 2 | 3 | 7 | 8 | 11 | 12 | 14 | 15 | 21 => true,
+        // Group 4: Plugins / Rack (audio controls only, no window/selection writes)
+        4 => {
+            (0..8).contains(&addr.sec_type)
+                && match addr.cid {
+                    3 | 4 => addr.sec_idx == -1,
+                    11 => addr.sec_idx >= 0,
+                    _ => false,
+                }
+        }
+        // Group 5: Aux Sends
+        5 => addr.sec_type >= 0,
+        // Group 13: Matrix 12-input mixer
+        13 => addr.sec_type == -1 || (0..12).contains(&addr.sec_type),
+        // Explicitly reject layout/window groups (6, 9, 19) and all unknown/read-only groups
+        _ => false,
+    }
+}
+
+/// Abstract backend implemented by the eMotion LV1 DLL or the local simulator.
+pub trait MixerBackend: Send + Sync + 'static {
+    /// Apply an idempotent mixer operation and return resulting state patches to broadcast.
+    fn apply_op(&self, op: &MixerOp) -> Result<Vec<StatePatch>, String>;
+
+    /// Update the union of tracks currently subscribed to real-time meters across all clients.
+    fn set_meter_subscriptions(&self, tracks: &[TrackId]);
+
+    /// Trigger a full re-read from the underlying desk when requested by a client.
+    fn request_resync(&self) {}
+
+    /// Batch-read up to `MAX_WMSD_BATCH` generic WMSD control values/texts.
+    fn wmsd_batch_get(&self, _items: &[WmsdQueryItem]) -> Result<Vec<WmsdValueEntry>, String> {
+        Err("WMSD batch get not supported by backend".into())
+    }
+
+    /// Batch-read up to `MAX_WMSD_BATCH` generic WMSD control property records (`0x2fd`).
+    fn wmsd_batch_get_props(&self, _addrs: &[WmsdAddr]) -> Result<Vec<WmsdPropsEntry>, String> {
+        Err("WMSD batch get props not supported by backend".into())
+    }
+
+    /// Enumerate all active automated parameters (`sec_idx = 0..256`, stop after 4 misses)
+    /// for one plugin rack slot (`group=4, sec_type=slot, cid=11`), plus slot name & subcomp.
+    fn wmsd_enum_plugin_params(
+        &self,
+        _track: TrackId,
+        _slot: u8,
+    ) -> Result<WmsdPluginParamsSnapshot, String> {
+        Err("WMSD plugin param enumeration not supported by backend".into())
+    }
+
+    /// Query native LV1 plugin presets (Factory + User), current preset name, and Setup A/B state.
+    fn wmsd_get_plugin_presets(
+        &self,
+        _track: TrackId,
+        _slot: u8,
+    ) -> Result<PluginPresetState, String> {
+        Ok(PluginPresetState::default())
+    }
+
+    /// Query currently disabled `ParamXML` parameter names and active `CRotationKnob`
+    /// `SubSequence` indices (`sCONTROL_PARAM::GetGraph`) from a live Waves plugin's `cALGORITHM`.
+    fn wmsd_get_plugin_disabled_params(
+        &self,
+        _track: TrackId,
+        _slot: u8,
+    ) -> Result<(bool, Vec<String>, BTreeMap<String, i16>), String> {
+        Ok((false, Vec::new(), BTreeMap::new()))
+    }
+
+    /// Execute a native LV1 plugin preset load, Setup A/B switch, or CopySetup action.
+    fn wmsd_plugin_preset_action(
+        &self,
+        _track: TrackId,
+        _slot: u8,
+        _action: PluginPresetAction,
+    ) -> Result<PluginPresetState, String> {
+        Err("Native plugin preset/setup actions not supported by backend".into())
+    }
+
+    /// Write one WMSD control value or text (guarded by [`is_wmsd_write_allowed`])
+    /// and read back the resulting value + formatted display text.
+    fn wmsd_set(
+        &self,
+        _addr: &WmsdAddr,
+        _mode: i32,
+        _value: Option<f64>,
+        _text: Option<&str>,
+    ) -> Result<WmsdValueEntry, String> {
+        Err("WMSD set not supported by backend".into())
+    }
+
+    /// Update the union of WMSD live subscriptions across all connected clients.
+    fn set_wmsd_subscriptions(&self, _subs: &[WmsdSubscription]) {}
+
+    /// Attach a callback invoked when the desk emits live WMSD control updates.
+    fn set_wmsd_change_sink(&self, _sink: Arc<dyn Fn(Vec<WmsdValueEntry>) + Send + Sync>) {}
+}
+
+/// Client -> Server reliable JSON message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientReliableMsg {
+    /// Request initial sync or catch-up from `last_rev`.
+    Sync { last_rev: Option<u64> },
+    /// Execute an idempotent mixer control command.
+    Command { cmd_id: u64, op: MixerOp },
+    /// Subscribe to unreliable v1 meter frames (Output L/R) for a set of visible tracks.
+    SubscribeMeters { tracks: Vec<TrackId> },
+    /// Subscribe to unreliable v2 extended meter frames (Output L/R + Input L/R + GR) for visible tracks.
+    SubscribeExtMeters { tracks: Vec<TrackId> },
+    /// Application-level RTT probe.
+    Ping { ts_ms: u64 },
+    /// Generic WMSD batch value/text read (capped at `MAX_WMSD_BATCH = 256`).
+    WmsdBatchGet {
+        req_id: u32,
+        items: Vec<WmsdQueryItem>,
+    },
+    /// Generic WMSD batch `0x2fd` property read (capped at `MAX_WMSD_BATCH = 256`).
+    WmsdBatchGetProps {
+        req_id: u32,
+        addrs: Vec<WmsdAddr>,
+    },
+    /// Enumerate all automated parameters for one plugin rack slot.
+    WmsdEnumPluginParams {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+    },
+    /// Query native plugin presets (Factory/User), current preset name, and active Setup A/B.
+    WmsdGetPluginPresets {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+    },
+    /// Query currently disabled `ParamXML` parameter names for one plugin rack slot.
+    WmsdGetPluginDisabledParams {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+    },
+    /// Execute a native plugin preset load, Setup A/B switch, or CopySetup command.
+    WmsdPluginPresetAction {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+        #[serde(flatten)]
+        action: PluginPresetAction,
+    },
+    /// Generic WMSD write (strictly filtered by [`is_wmsd_write_allowed`]).
+    WmsdSet {
+        req_id: u32,
+        addr: WmsdAddr,
+        #[serde(default)]
+        mode: i32,
+        #[serde(default)]
+        value: Option<f64>,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    /// Replace per-client live `WmsdChanged` subscription filters.
+    WmsdSubscribe { subs: Vec<WmsdSubscription> },
+}
+
+/// Incremental state mutation broadcast with a monotonic revision number.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StatePatch {
+    StripUpdated { strip: StripState },
+    MuteGroupUpdated { group: u8, muted: bool },
+    GlobalUpdated { global: GlobalControlsState },
+    ScenesUpdated { scenes: ScenesState },
+    CustomLayoutsUpdated { custom_layouts: CustomLayoutsState },
+    SpillGroupsUpdated { spill_groups: Vec<SpillGroup> },
+    AuxBusesUpdated { aux_buses: Vec<AuxBusInfo> },
+    RoutesUpdated { routes: Vec<InternalRoute> },
+}
+
+/// Server -> Client reliable JSON message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerReliableMsg {
+    Hello {
+        protocol_version: u32,
+        transport: String,
+        rev: u64,
+        probe: ProbeSnapshot,
+    },
+    Snapshot {
+        rev: u64,
+        strips: Vec<StripState>,
+        #[serde(default)]
+        mute_groups: [bool; MUTE_GROUP_COUNT],
+        #[serde(default)]
+        global: GlobalControlsState,
+        #[serde(default)]
+        scenes: ScenesState,
+        #[serde(default)]
+        custom_layouts: CustomLayoutsState,
+        #[serde(default)]
+        spill_groups: Vec<SpillGroup>,
+        #[serde(default)]
+        aux_buses: Vec<AuxBusInfo>,
+        #[serde(default)]
+        routes: Vec<InternalRoute>,
+    },
+    Delta {
+        rev: u64,
+        patch: StatePatch,
+    },
+    Ack {
+        cmd_id: u64,
+        ok: bool,
+        rev: u64,
+        error: Option<String>,
+    },
+    Pong {
+        ts_ms: u64,
+        server_rev: u64,
+    },
+    WmsdBatchResult {
+        req_id: u32,
+        entries: Vec<WmsdValueEntry>,
+    },
+    WmsdPropsResult {
+        req_id: u32,
+        entries: Vec<WmsdPropsEntry>,
+    },
+    WmsdPluginParams {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+        plugin_name: String,
+        subcomp: String,
+        params: Vec<PluginParamEntry>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        disabled_params: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        param_sub_seq: BTreeMap<String, i16>,
+    },
+    WmsdPluginDisabledParams {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+        supported: bool,
+        disabled_params: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        param_sub_seq: BTreeMap<String, i16>,
+    },
+    WmsdPluginPresets {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+        state: PluginPresetState,
+    },
+    WmsdPluginPresetActionResult {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+        ok: bool,
+        error: Option<String>,
+        state: Option<PluginPresetState>,
+    },
+    WmsdSetResult {
+        req_id: u32,
+        ok: bool,
+        error: Option<String>,
+        entry: Option<WmsdValueEntry>,
+    },
+    WmsdChanged {
+        events: Vec<WmsdValueEntry>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Unreliable Real-Time Datagram Protocol (WebTransport Datagram / WS Binary)
+// ---------------------------------------------------------------------------
+
+pub const DGRAM_TAG_METERS: u8 = 0x01;
+pub const DGRAM_TAG_TILE_FRAME: u8 = 0x02;
+pub const DGRAM_TAG_METERS_V2: u8 = 0x03;
+pub const METER_ENTRY_BYTES: usize = 8;
+pub const METER_V2_ENTRY_BYTES: usize = 22;
+
+/// One stereo/mono meter sample carried inside a v1 (`0x01`) unreliable meter datagram.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeterSample {
+    pub track: TrackId,
+    /// Peak level in dBFS (e.g. -144.0 .. +12.0).
+    pub db_l: f32,
+    pub db_r: f32,
+    pub clip_l: bool,
+    pub clip_r: bool,
+}
+
+/// Extended per-track meter sample carried inside a v2 (`0x03`) unreliable meter datagram,
+/// populated from LV1's `0x1b7a` shared meter table (`METER_EXT_MASK`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeterExtSample {
+    pub track: TrackId,
+    /// Output peak L/R in dBFS (slots 16 & 17).
+    pub db_l: f32,
+    pub db_r: f32,
+    pub clip_l: bool,
+    pub clip_r: bool,
+    /// Input peak L/R in dBFS (slots 0 & 1).
+    pub in_l: f32,
+    pub in_r: f32,
+    pub in_clip_l: bool,
+    pub in_clip_r: bool,
+    /// Gain reduction in dB (`0.0` = no reduction, negative = attenuation):
+    /// slot 33 Gate GR, 35 Comp GR, 36 Limiter GR, 37 Combined GR, 39 AutoMix (Dugan) GR.
+    pub gate_gr: f32,
+    pub comp_gr: f32,
+    pub lim_gr: f32,
+    pub comb_gr: f32,
+    pub automix_gr: f32,
+}
+
+impl MeterExtSample {
+    pub fn to_basic(self) -> MeterSample {
+        MeterSample {
+            track: self.track,
+            db_l: self.db_l,
+            db_r: self.db_r,
+            clip_l: self.clip_l,
+            clip_r: self.clip_r,
+        }
+    }
+
+    pub fn from_basic(s: MeterSample) -> Self {
+        Self {
+            track: s.track,
+            db_l: s.db_l,
+            db_r: s.db_r,
+            clip_l: s.clip_l,
+            clip_r: s.clip_r,
+            in_l: -144.0,
+            in_r: -144.0,
+            in_clip_l: false,
+            in_clip_r: false,
+            gate_gr: 0.0,
+            comp_gr: 0.0,
+            lim_gr: 0.0,
+            comb_gr: 0.0,
+            automix_gr: 0.0,
+        }
+    }
+}
+
+/// Encode a self-contained v1 unreliable meter datagram:
+/// `[tag=0x01: u8][seq: u32 LE][count: u16 LE]` followed by `count` entries of 8 bytes:
+/// `[track_type: u8][track_idx: u16 LE][db_l_x10: i16 LE][db_r_x10: i16 LE][flags: u8]`.
+pub fn encode_meter_datagram(seq: u32, samples: &[MeterSample]) -> Vec<u8> {
+    let count = samples.len().min(u16::MAX as usize);
+    let mut buf = Vec::with_capacity(7 + count * METER_ENTRY_BYTES);
+    buf.push(DGRAM_TAG_METERS);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&(count as u16).to_le_bytes());
+    for s in &samples[..count] {
+        buf.push(s.track.track_type);
+        buf.extend_from_slice(&s.track.index.to_le_bytes());
+        let l = (s.db_l.clamp(-144.0, 24.0) * 10.0).round() as i16;
+        let r = (s.db_r.clamp(-144.0, 24.0) * 10.0).round() as i16;
+        buf.extend_from_slice(&l.to_le_bytes());
+        buf.extend_from_slice(&r.to_le_bytes());
+        let flags = (u8::from(s.clip_l)) | (u8::from(s.clip_r) << 1);
+        buf.push(flags);
+    }
+    buf
+}
+
+/// Decode a v1 meter datagram encoded by [`encode_meter_datagram`].
+pub fn decode_meter_datagram(buf: &[u8]) -> Option<(u32, Vec<MeterSample>)> {
+    if buf.len() < 7 || buf[0] != DGRAM_TAG_METERS {
+        return None;
+    }
+    let seq = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let count = u16::from_le_bytes([buf[5], buf[6]]) as usize;
+    if buf.len() < 7 + count * METER_ENTRY_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut off = 7;
+    for _ in 0..count {
+        let track_type = buf[off];
+        let index = u16::from_le_bytes([buf[off + 1], buf[off + 2]]);
+        let db_l = i16::from_le_bytes([buf[off + 3], buf[off + 4]]) as f32 / 10.0;
+        let db_r = i16::from_le_bytes([buf[off + 5], buf[off + 6]]) as f32 / 10.0;
+        let flags = buf[off + 7];
+        out.push(MeterSample {
+            track: TrackId { track_type, index },
+            db_l,
+            db_r,
+            clip_l: (flags & 1) != 0,
+            clip_r: (flags & 2) != 0,
+        });
+        off += METER_ENTRY_BYTES;
+    }
+    Some((seq, out))
+}
+
+fn enc_db_x10(v: f32, lo: f32, hi: f32) -> [u8; 2] {
+    let clamped = if v.is_finite() { v.clamp(lo, hi) } else { lo };
+    ((clamped * 10.0).round() as i16).to_le_bytes()
+}
+
+/// Encode a self-contained v2 extended unreliable meter datagram:
+/// `[tag=0x03: u8][seq: u32 LE][count: u16 LE]` followed by `count` entries of 22 bytes:
+/// `[track_type: u8][track_idx: u16 LE][db_l_x10: i16][db_r_x10: i16][in_l_x10: i16][in_r_x10: i16]`
+/// `[gate_gr_x10: i16][comp_gr_x10: i16][lim_gr_x10: i16][comb_gr_x10: i16][automix_gr_x10: i16][flags: u8]`.
+/// `flags`: bit0=`clip_l`, bit1=`clip_r`, bit2=`in_clip_l`, bit3=`in_clip_r`.
+pub fn encode_meter_datagram_v2(seq: u32, samples: &[MeterExtSample]) -> Vec<u8> {
+    let count = samples.len().min(u16::MAX as usize);
+    let mut buf = Vec::with_capacity(7 + count * METER_V2_ENTRY_BYTES);
+    buf.push(DGRAM_TAG_METERS_V2);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&(count as u16).to_le_bytes());
+    for s in &samples[..count] {
+        buf.push(s.track.track_type);
+        buf.extend_from_slice(&s.track.index.to_le_bytes());
+        buf.extend_from_slice(&enc_db_x10(s.db_l, -144.0, 24.0));
+        buf.extend_from_slice(&enc_db_x10(s.db_r, -144.0, 24.0));
+        buf.extend_from_slice(&enc_db_x10(s.in_l, -144.0, 24.0));
+        buf.extend_from_slice(&enc_db_x10(s.in_r, -144.0, 24.0));
+        buf.extend_from_slice(&enc_db_x10(s.gate_gr, -60.0, 24.0));
+        buf.extend_from_slice(&enc_db_x10(s.comp_gr, -60.0, 24.0));
+        buf.extend_from_slice(&enc_db_x10(s.lim_gr, -60.0, 24.0));
+        buf.extend_from_slice(&enc_db_x10(s.comb_gr, -60.0, 24.0));
+        buf.extend_from_slice(&enc_db_x10(s.automix_gr, -60.0, 24.0));
+        let flags = (u8::from(s.clip_l))
+            | (u8::from(s.clip_r) << 1)
+            | (u8::from(s.in_clip_l) << 2)
+            | (u8::from(s.in_clip_r) << 3);
+        buf.push(flags);
+    }
+    buf
+}
+
+/// Decode a v2 extended meter datagram encoded by [`encode_meter_datagram_v2`].
+pub fn decode_meter_datagram_v2(buf: &[u8]) -> Option<(u32, Vec<MeterExtSample>)> {
+    if buf.len() < 7 || buf[0] != DGRAM_TAG_METERS_V2 {
+        return None;
+    }
+    let seq = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let count = u16::from_le_bytes([buf[5], buf[6]]) as usize;
+    if buf.len() < 7 + count * METER_V2_ENTRY_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut off = 7;
+    for _ in 0..count {
+        let track_type = buf[off];
+        let index = u16::from_le_bytes([buf[off + 1], buf[off + 2]]);
+        let db_l = i16::from_le_bytes([buf[off + 3], buf[off + 4]]) as f32 / 10.0;
+        let db_r = i16::from_le_bytes([buf[off + 5], buf[off + 6]]) as f32 / 10.0;
+        let in_l = i16::from_le_bytes([buf[off + 7], buf[off + 8]]) as f32 / 10.0;
+        let in_r = i16::from_le_bytes([buf[off + 9], buf[off + 10]]) as f32 / 10.0;
+        let gate_gr = i16::from_le_bytes([buf[off + 11], buf[off + 12]]) as f32 / 10.0;
+        let comp_gr = i16::from_le_bytes([buf[off + 13], buf[off + 14]]) as f32 / 10.0;
+        let lim_gr = i16::from_le_bytes([buf[off + 15], buf[off + 16]]) as f32 / 10.0;
+        let comb_gr = i16::from_le_bytes([buf[off + 17], buf[off + 18]]) as f32 / 10.0;
+        let automix_gr = i16::from_le_bytes([buf[off + 19], buf[off + 20]]) as f32 / 10.0;
+        let flags = buf[off + 21];
+        out.push(MeterExtSample {
+            track: TrackId { track_type, index },
+            db_l,
+            db_r,
+            clip_l: (flags & 1) != 0,
+            clip_r: (flags & 2) != 0,
+            in_clip_l: (flags & 4) != 0,
+            in_clip_r: (flags & 8) != 0,
+            in_l,
+            in_r,
+            gate_gr,
+            comp_gr,
+            lim_gr,
+            comb_gr,
+            automix_gr,
+        });
+        off += METER_V2_ENTRY_BYTES;
+    }
+    Some((seq, out))
+}
+
+// ---------------------------------------------------------------------------
+// In-Memory Versioned Mixer State Store (shared by LV1 backend & Simulator)
+// ---------------------------------------------------------------------------
+
+/// Full snapshot returned by `MixerStore::full_snapshot`.
+#[derive(Debug, Clone)]
+pub struct StoreSnapshot {
+    pub rev: u64,
+    pub strips: Vec<StripState>,
+    pub mute_groups: [bool; MUTE_GROUP_COUNT],
+    pub global: GlobalControlsState,
+    pub scenes: ScenesState,
+    pub custom_layouts: CustomLayoutsState,
+    pub spill_groups: Vec<SpillGroup>,
+    pub aux_buses: Vec<AuxBusInfo>,
+    pub routes: Vec<InternalRoute>,
+}
+
+struct StoreInner {
+    rev: u64,
+    strips: BTreeMap<TrackId, StripState>,
+    mute_groups: [bool; MUTE_GROUP_COUNT],
+    global: GlobalControlsState,
+    scenes: ScenesState,
+    custom_layouts: CustomLayoutsState,
+    spill_groups: Vec<SpillGroup>,
+    aux_buses: Vec<AuxBusInfo>,
+    routes: BTreeSet<InternalRoute>,
+    meters: BTreeMap<TrackId, MeterSample>,
+    ext_meters: BTreeMap<TrackId, MeterExtSample>,
+    wmsd_values: BTreeMap<(WmsdAddr, i32), (f64, String)>,
+    wmsd_props: BTreeMap<WmsdAddr, WmsdPropsEntry>,
+    client_wmsd_subs: HashMap<u64, Vec<WmsdSubscription>>,
+}
+
+fn derive_spill_groups(routes: &BTreeSet<InternalRoute>) -> Vec<SpillGroup> {
+    let mut map: BTreeMap<TrackId, BTreeSet<TrackId>> = BTreeMap::new();
+    for &r in routes {
+        if (r.dst.track_type == 12 || r.dst.track_type == 1) && r.src != r.dst {
+            map.entry(r.dst).or_default().insert(r.src);
+        }
+    }
+    map.into_iter()
+        .map(|(owner, members)| SpillGroup {
+            owner,
+            members: members.into_iter().collect(),
+        })
+        .collect()
+}
+
+/// Thread-safe versioned mixer state shared between backend and network sessions.
+pub struct MixerStore {
+    inner: RwLock<StoreInner>,
+}
+
+impl Default for MixerStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MixerStore {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(StoreInner {
+                rev: 1,
+                strips: BTreeMap::new(),
+                mute_groups: [false; MUTE_GROUP_COUNT],
+                global: GlobalControlsState::default(),
+                scenes: ScenesState::default(),
+                custom_layouts: CustomLayoutsState::default(),
+                spill_groups: Vec::new(),
+                aux_buses: Vec::new(),
+                routes: BTreeSet::new(),
+                meters: BTreeMap::new(),
+                ext_meters: BTreeMap::new(),
+                wmsd_values: BTreeMap::new(),
+                wmsd_props: BTreeMap::new(),
+                client_wmsd_subs: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn seed_strips(&self, strips: Vec<StripState>) -> u64 {
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        g.strips.clear();
+        for s in strips {
+            g.strips.insert(s.id, s);
+        }
+        g.rev += 1;
+        g.rev
+    }
+
+    pub fn upsert_strip(&self, strip: StripState) -> (u64, StripState) {
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        g.strips.insert(strip.id, strip.clone());
+        g.rev += 1;
+        (g.rev, strip)
+    }
+
+    /// Remove strips that were not seen during a full rescan pass.
+    pub fn retain_strips(&self, keep: &BTreeSet<TrackId>) -> bool {
+        let Ok(mut g) = self.inner.write() else {
+            return false;
+        };
+        let before = g.strips.len();
+        g.strips.retain(|id, _| keep.contains(id));
+        if g.strips.len() != before {
+            g.rev += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mutate_strip<F>(&self, id: TrackId, f: F) -> Option<(u64, StripState)>
+    where
+        F: FnOnce(&mut StripState) -> bool,
+    {
+        let mut g = self.inner.write().ok()?;
+        let strip = g.strips.get_mut(&id)?;
+        if !f(strip) {
+            return None;
+        }
+        let updated = strip.clone();
+        g.rev += 1;
+        Some((g.rev, updated))
+    }
+
+    pub fn set_mute_group(&self, group: u8, muted: bool) -> Option<(u64, u8, bool)> {
+        let idx = group as usize;
+        if idx >= MUTE_GROUP_COUNT {
+            return None;
+        }
+        let mut g = self.inner.write().ok()?;
+        if g.mute_groups[idx] == muted {
+            return None;
+        }
+        g.mute_groups[idx] = muted;
+        g.rev += 1;
+        Some((g.rev, group, muted))
+    }
+
+    pub fn set_mute_group_force(&self, group: u8, muted: bool) -> Result<(u64, u8, bool), String> {
+        let idx = group as usize;
+        if idx >= MUTE_GROUP_COUNT {
+            return Err(format!("invalid mute group {group}"));
+        }
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        g.mute_groups[idx] = muted;
+        g.rev += 1;
+        Ok((g.rev, group, muted))
+    }
+
+    pub fn get_strip(&self, id: TrackId) -> Option<StripState> {
+        self.inner.read().ok()?.strips.get(&id).cloned()
+    }
+
+    pub fn strip_count(&self) -> usize {
+        self.inner.read().map(|g| g.strips.len()).unwrap_or(0)
+    }
+
+    pub fn soloed_tracks(&self) -> Vec<TrackId> {
+        self.inner
+            .read()
+            .map(|g| {
+                g.strips
+                    .values()
+                    .filter(|s| s.solo)
+                    .map(|s| s.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.inner.read().expect("mixer store poisoned").rev
+    }
+
+    pub fn snapshot(&self) -> (u64, Vec<StripState>, [bool; MUTE_GROUP_COUNT]) {
+        let g = self.inner.read().expect("mixer store poisoned");
+        (g.rev, g.strips.values().cloned().collect(), g.mute_groups)
+    }
+
+    pub fn full_snapshot(&self) -> StoreSnapshot {
+        let g = self.inner.read().expect("mixer store poisoned");
+        StoreSnapshot {
+            rev: g.rev,
+            strips: g.strips.values().cloned().collect(),
+            mute_groups: g.mute_groups,
+            global: g.global.clone(),
+            scenes: g.scenes.clone(),
+            custom_layouts: g.custom_layouts.clone(),
+            spill_groups: g.spill_groups.clone(),
+            aux_buses: g.aux_buses.clone(),
+            routes: g.routes.iter().copied().collect(),
+        }
+    }
+
+    pub fn strips_snapshot(&self) -> Vec<StripState> {
+        self.inner
+            .read()
+            .map(|g| g.strips.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn aux_buses(&self) -> Vec<AuxBusInfo> {
+        self.inner
+            .read()
+            .map(|g| g.aux_buses.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_aux_buses(&self, aux_buses: Vec<AuxBusInfo>) -> Option<(u64, Vec<AuxBusInfo>)> {
+        let mut g = self.inner.write().ok()?;
+        if g.aux_buses == aux_buses {
+            return None;
+        }
+        g.aux_buses = aux_buses.clone();
+        g.rev += 1;
+        Some((g.rev, aux_buses))
+    }
+
+    pub fn set_routes(
+        &self,
+        routes: Vec<InternalRoute>,
+    ) -> Option<(u64, Vec<InternalRoute>, Option<Vec<SpillGroup>>)> {
+        let mut g = self.inner.write().ok()?;
+        let next_set: BTreeSet<InternalRoute> = routes.into_iter().collect();
+        let routes_changed = g.routes != next_set;
+        let derived_spill = derive_spill_groups(&next_set);
+        let spill_changed = g.spill_groups != derived_spill;
+        if !routes_changed && !spill_changed {
+            return None;
+        }
+        g.routes = next_set;
+        if spill_changed {
+            g.spill_groups = derived_spill.clone();
+        }
+        g.rev += 1;
+        Some((
+            g.rev,
+            g.routes.iter().copied().collect(),
+            if spill_changed { Some(derived_spill) } else { None },
+        ))
+    }
+
+    pub fn update_global<F>(&self, f: F) -> Option<(u64, GlobalControlsState)>
+    where
+        F: FnOnce(&mut GlobalControlsState) -> bool,
+    {
+        let mut g = self.inner.write().ok()?;
+        if !f(&mut g.global) {
+            return None;
+        }
+        g.rev += 1;
+        Some((g.rev, g.global.clone()))
+    }
+
+    pub fn set_scenes(&self, scenes: ScenesState) -> Option<(u64, ScenesState)> {
+        let mut g = self.inner.write().ok()?;
+        if g.scenes == scenes {
+            return None;
+        }
+        g.scenes = scenes.clone();
+        g.rev += 1;
+        Some((g.rev, scenes))
+    }
+
+    pub fn set_current_scene(&self, current: Option<u16>) -> Option<(u64, ScenesState)> {
+        let mut g = self.inner.write().ok()?;
+        if g.scenes.current == current {
+            return None;
+        }
+        g.scenes.current = current;
+        g.rev += 1;
+        Some((g.rev, g.scenes.clone()))
+    }
+
+    pub fn set_custom_layers_for_view(
+        &self,
+        view: u8,
+        layers: Vec<CustomLayerDef>,
+    ) -> Option<(u64, CustomLayoutsState)> {
+        let mut g = self.inner.write().ok()?;
+        let target = if view == 1 {
+            &mut g.custom_layouts.mixer2
+        } else {
+            &mut g.custom_layouts.mixer1
+        };
+        if *target == layers {
+            return None;
+        }
+        *target = layers;
+        g.rev += 1;
+        Some((g.rev, g.custom_layouts.clone()))
+    }
+
+    pub fn set_custom_layouts(
+        &self,
+        layouts: CustomLayoutsState,
+    ) -> Option<(u64, CustomLayoutsState)> {
+        let mut g = self.inner.write().ok()?;
+        if g.custom_layouts == layouts {
+            return None;
+        }
+        g.custom_layouts = layouts.clone();
+        g.rev += 1;
+        Some((g.rev, layouts))
+    }
+
+    pub fn has_custom_layers_for_view(&self, view: u8) -> bool {
+        self.inner
+            .read()
+            .map(|g| {
+                if view == 1 {
+                    !g.custom_layouts.mixer2.is_empty()
+                } else {
+                    !g.custom_layouts.mixer1.is_empty()
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn set_spill_groups(&self, spill_groups: Vec<SpillGroup>) -> Option<(u64, Vec<SpillGroup>)> {
+        let mut g = self.inner.write().ok()?;
+        if g.spill_groups == spill_groups {
+            return None;
+        }
+        g.spill_groups = spill_groups.clone();
+        g.rev += 1;
+        Some((g.rev, spill_groups))
+    }
+
+    pub fn apply_op(&self, op: &MixerOp) -> Result<(u64, Vec<StatePatch>), String> {
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        match op {
+            &MixerOp::SetMuteGroup { group, muted } => {
+                let idx = group as usize;
+                if idx >= MUTE_GROUP_COUNT {
+                    return Err(format!("invalid mute group {group}"));
+                }
+                g.mute_groups[idx] = muted;
+                g.rev += 1;
+                return Ok((g.rev, vec![StatePatch::MuteGroupUpdated { group, muted }]));
+            }
+            MixerOp::ClearAllSolos => {
+                let mut patches = Vec::new();
+                for strip in g.strips.values_mut() {
+                    if strip.solo {
+                        strip.solo = false;
+                        patches.push(StatePatch::StripUpdated {
+                            strip: strip.clone(),
+                        });
+                    }
+                }
+                if !patches.is_empty() {
+                    g.rev += 1;
+                }
+                return Ok((g.rev, patches));
+            }
+            &MixerOp::SetTalk { active } => {
+                g.global.talk = active;
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::GlobalUpdated {
+                        global: g.global.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetTalkPreset { preset } => {
+                g.global.talk_preset = Some(preset.min(7));
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::GlobalUpdated {
+                        global: g.global.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetMuteAll { muted } => {
+                g.global.mute_all = muted;
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::GlobalUpdated {
+                        global: g.global.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::RecallScene { index } => {
+                if !g.scenes.list.is_empty()
+                    && !g.scenes.list.iter().any(|s| s.index == index)
+                {
+                    return Err(format!("unknown scene index {index}"));
+                }
+                g.scenes.current = Some(index);
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ScenesUpdated {
+                        scenes: g.scenes.clone(),
+                    }],
+                ));
+            }
+            MixerOp::StoreScene => {
+                if g.scenes.current.is_none() {
+                    return Err("no active scene to store".into());
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ScenesUpdated {
+                        scenes: g.scenes.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetInternalRoute { src, dst, assigned } => {
+                if assigned {
+                    if !g.routes.iter().any(|r| r.src == src && r.dst == dst) {
+                        g.routes.insert(InternalRoute {
+                            src,
+                            dst,
+                            dst_slot: None,
+                            tap_point: None,
+                        });
+                    }
+                } else {
+                    g.routes.retain(|r| !(r.src == src && r.dst == dst));
+                }
+                let mut patches = vec![StatePatch::RoutesUpdated {
+                    routes: g.routes.iter().copied().collect(),
+                }];
+                if dst.track_type == 12 || dst.track_type == 1 {
+                    let derived = derive_spill_groups(&g.routes);
+                    if g.spill_groups != derived {
+                        g.spill_groups = derived.clone();
+                        patches.push(StatePatch::SpillGroupsUpdated {
+                            spill_groups: derived,
+                        });
+                    }
+                }
+                g.rev += 1;
+                return Ok((g.rev, patches));
+            }
+            _ => {}
+        }
+
+        let id = op.track().ok_or_else(|| "missing track id".to_string())?;
+        let strip = g
+            .strips
+            .get_mut(&id)
+            .ok_or_else(|| format!("unknown track {}:{}", id.track_type, id.index))?;
+        match op {
+            &MixerOp::SetFader { db, .. } => strip.fader_db = db.clamp(-144.0, 10.0),
+            &MixerOp::SetMute { muted, .. } => strip.mute = muted,
+            &MixerOp::SetSolo { solo, .. } => strip.solo = solo,
+            &MixerOp::SetPan { pan, .. } => strip.pan = pan.clamp(-1.0, 1.0),
+            &MixerOp::SetPanWidth { width, .. } => {
+                strip.pan_width = Some(width.clamp(-1.4, 1.4));
+            }
+            &MixerOp::SetPanRotate { rotate, .. } => {
+                strip.pan_rotate = Some(rotate.clamp(-45.0, 45.0));
+            }
+            MixerOp::SetStripName { name, .. } => {
+                let clean: String = name.trim().chars().take(63).collect();
+                if !clean.is_empty() {
+                    strip.name = clean;
+                }
+            }
+            &MixerOp::SetInputFader { db, .. } => {
+                strip.input_fader_db = Some(db.clamp(-144.0, 10.0));
+            }
+            &MixerOp::SetInputBank { bank, .. } => {
+                let input = strip.input.get_or_insert_with(InputSectionState::default);
+                input.bank = Some(if bank == 0 { 0 } else { 1 });
+            }
+            &MixerOp::SetPreampGain { leg, db, .. } => {
+                let input = strip.input.get_or_insert_with(InputSectionState::default);
+                let v = db.clamp(-20.0, 80.0);
+                if leg == 1 {
+                    input.preamp_gain_r = Some(v);
+                } else {
+                    input.preamp_gain_l = Some(v);
+                }
+            }
+            &MixerOp::SetPhantom { leg, enabled, .. } => {
+                let input = strip.input.get_or_insert_with(InputSectionState::default);
+                if leg == 1 {
+                    input.phantom_r = Some(enabled);
+                } else {
+                    input.phantom_l = Some(enabled);
+                }
+            }
+            &MixerOp::SetPolarity { leg, inverted, .. } => {
+                let input = strip.input.get_or_insert_with(InputSectionState::default);
+                if leg == 1 {
+                    input.polarity_r = Some(inverted);
+                } else {
+                    input.polarity_l = Some(inverted);
+                }
+            }
+            &MixerOp::SetTrim { leg, db, .. } => {
+                let input = strip.input.get_or_insert_with(InputSectionState::default);
+                let v = db.clamp(-144.0, 10.0);
+                if leg == 1 {
+                    input.trim_r = Some(v);
+                } else {
+                    input.trim_l = Some(v);
+                }
+            }
+            &MixerOp::SetSendOn { aux_index, on, .. } => {
+                if let Some(s) = strip.sends.iter_mut().find(|s| s.aux_index == aux_index) {
+                    s.on = on;
+                } else {
+                    strip.sends.push(SendState {
+                        aux_index,
+                        on,
+                        level_db: -144.0,
+                        pan: None,
+                        src: None,
+                    });
+                    strip.sends.sort_by_key(|s| s.aux_index);
+                }
+            }
+            &MixerOp::SetSendLevel { aux_index, db, .. } => {
+                let v = db.clamp(-144.0, 10.0);
+                if let Some(s) = strip.sends.iter_mut().find(|s| s.aux_index == aux_index) {
+                    s.level_db = v;
+                } else {
+                    strip.sends.push(SendState {
+                        aux_index,
+                        on: false,
+                        level_db: v,
+                        pan: None,
+                        src: None,
+                    });
+                    strip.sends.sort_by_key(|s| s.aux_index);
+                }
+            }
+            &MixerOp::SetSendPan { aux_index, pan, .. } => {
+                let v = pan.clamp(-1.0, 1.0);
+                if let Some(s) = strip.sends.iter_mut().find(|s| s.aux_index == aux_index) {
+                    s.pan = Some(v);
+                } else {
+                    strip.sends.push(SendState {
+                        aux_index,
+                        on: false,
+                        level_db: -144.0,
+                        pan: Some(v),
+                        src: None,
+                    });
+                    strip.sends.sort_by_key(|s| s.aux_index);
+                }
+            }
+            &MixerOp::SetMatrixInputBypass { slot, bypass, .. } => {
+                let slot = slot.min(11);
+                if let Some(mi) = strip.matrix_inputs.iter_mut().find(|m| m.slot == slot) {
+                    mi.bypass = bypass;
+                } else {
+                    strip.matrix_inputs.push(MatrixInputState {
+                        slot,
+                        bypass,
+                        gain_db: 0.0,
+                    });
+                    strip.matrix_inputs.sort_by_key(|m| m.slot);
+                }
+            }
+            &MixerOp::SetMatrixInputGain { slot, db, .. } => {
+                let slot = slot.min(11);
+                let v = db.clamp(-144.0, 10.0);
+                if let Some(mi) = strip.matrix_inputs.iter_mut().find(|m| m.slot == slot) {
+                    mi.gain_db = v;
+                } else {
+                    strip.matrix_inputs.push(MatrixInputState {
+                        slot,
+                        bypass: false,
+                        gain_db: v,
+                    });
+                    strip.matrix_inputs.sort_by_key(|m| m.slot);
+                }
+            }
+            MixerOp::SetMuteGroup { .. }
+            | MixerOp::ClearAllSolos
+            | MixerOp::SetTalk { .. }
+            | MixerOp::SetTalkPreset { .. }
+            | MixerOp::SetMuteAll { .. }
+            | MixerOp::RecallScene { .. }
+            | MixerOp::StoreScene
+            | MixerOp::SetInternalRoute { .. } => unreachable!(),
+        }
+        let updated = strip.clone();
+        g.rev += 1;
+        Ok((g.rev, vec![StatePatch::StripUpdated { strip: updated }]))
+    }
+
+    pub fn update_meters(&self, samples: &[MeterSample]) {
+        if let Ok(mut g) = self.inner.write() {
+            for &s in samples {
+                g.meters.insert(s.track, s);
+                if let Some(ext) = g.ext_meters.get_mut(&s.track) {
+                    ext.db_l = s.db_l;
+                    ext.db_r = s.db_r;
+                    ext.clip_l = s.clip_l;
+                    ext.clip_r = s.clip_r;
+                }
+            }
+        }
+    }
+
+    pub fn update_ext_meters(&self, samples: &[MeterExtSample]) {
+        if let Ok(mut g) = self.inner.write() {
+            for &s in samples {
+                g.ext_meters.insert(s.track, s);
+                g.meters.insert(s.track, s.to_basic());
+            }
+        }
+    }
+
+    pub fn read_meters(&self, filter: Option<&[TrackId]>) -> Vec<MeterSample> {
+        let g = match self.inner.read() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        match filter {
+            Some(ids) if !ids.is_empty() => ids
+                .iter()
+                .filter_map(|id| g.meters.get(id).copied())
+                .collect(),
+            _ => g.meters.values().take(64).copied().collect(),
+        }
+    }
+
+    pub fn read_ext_meters(&self, filter: Option<&[TrackId]>) -> Vec<MeterExtSample> {
+        let g = match self.inner.read() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        let lookup = |id: &TrackId| {
+            g.ext_meters
+                .get(id)
+                .copied()
+                .or_else(|| g.meters.get(id).copied().map(MeterExtSample::from_basic))
+        };
+        match filter {
+            Some(ids) if !ids.is_empty() => ids.iter().filter_map(lookup).collect(),
+            _ => g.ext_meters.values().take(64).copied().collect(),
+        }
+    }
+
+    /// Seed or update a generic WMSD control value + display text in the in-memory store.
+    pub fn set_wmsd_value(
+        &self,
+        addr: WmsdAddr,
+        mode: i32,
+        value: f64,
+        text: impl Into<String>,
+    ) {
+        if let Ok(mut g) = self.inner.write() {
+            let v = if value.is_finite() { value } else { 0.0 };
+            g.wmsd_values.insert((addr, mode), (v, text.into()));
+        }
+    }
+
+    /// Seed or update a generic WMSD control property record (`0x2fd`) in the in-memory store.
+    pub fn set_wmsd_props(&self, props: WmsdPropsEntry) {
+        if let Ok(mut g) = self.inner.write() {
+            g.wmsd_props.insert(props.addr, props);
+        }
+    }
+
+    /// Update one client's active `WmsdSubscribe` filters and return the union across all clients.
+    pub fn update_client_wmsd_subs(
+        &self,
+        client_id: u64,
+        subs: Vec<WmsdSubscription>,
+    ) -> Vec<WmsdSubscription> {
+        let Ok(mut g) = self.inner.write() else {
+            return Vec::new();
+        };
+        if subs.is_empty() {
+            g.client_wmsd_subs.remove(&client_id);
+        } else {
+            g.client_wmsd_subs.insert(client_id, subs);
+        }
+        g.client_wmsd_subs
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect()
+    }
+
+    /// Remove a disconnected client's `WmsdSubscribe` filters and return the remaining union.
+    pub fn remove_client_wmsd_subs(&self, client_id: u64) -> Vec<WmsdSubscription> {
+        self.update_client_wmsd_subs(client_id, Vec::new())
+    }
+
+    fn synth_wmsd_from_store(g: &StoreInner, addr: WmsdAddr, mode: i32) -> Option<(f64, String)> {
+        if addr.tt == 8 && addr.track == 0 && addr.group == 14 && addr.sec_type == -1 {
+            return match addr.cid {
+                0 => {
+                    let v = if g.global.talk { 1.0 } else { 0.0 };
+                    Some((v, if g.global.talk { "On" } else { "Off" }.into()))
+                }
+                1 => {
+                    let p = g.global.talk_preset.unwrap_or(0) as f64;
+                    Some((p, format!("Preset {}", p as u8 + 1)))
+                }
+                _ => None,
+            };
+        }
+        let id = TrackId {
+            track_type: addr.tt,
+            index: addr.track,
+        };
+        let strip = g.strips.get(&id)?;
+        match (addr.group, addr.sec_type, addr.sec_idx, addr.cid) {
+            (8, -1, -1, -1) => Some((1.0, strip.name.clone())),
+            (18, -1, -1, -1) => Some((strip.color_index as f64, strip.color_index.to_string())),
+            (7, -1, -1, 0) | (7, -1, -1, 1) => {
+                let db = strip.fader_db as f64;
+                let txt = if strip.fader_db <= -143.5 {
+                    "-inf".into()
+                } else {
+                    format!("{:.1}", strip.fader_db)
+                };
+                Some((db, txt))
+            }
+            (7, -1, -1, 11) => Some((
+                if strip.mute { 1.0 } else { 0.0 },
+                if strip.mute { "On" } else { "Off" }.into(),
+            )),
+            (7, -1, -1, 10) => Some((
+                if strip.solo { 1.0 } else { 0.0 },
+                if strip.solo { "On" } else { "Off" }.into(),
+            )),
+            (7, -1, -1, 6) => {
+                let deg = (strip.pan * 45.0) as f64;
+                Some((deg, format!("{:.1}", deg)))
+            }
+            (7, -1, -1, 5) => strip.pan_width.map(|w| (w as f64, format!("{:.2}", w))),
+            (7, -1, -1, 2) => strip.pan_rotate.map(|r| (r as f64, format!("{:.1}", r))),
+            (5, aux, -1, cid) if aux >= 0 => {
+                let send = strip.sends.iter().find(|s| s.aux_index == aux as u16)?;
+                match cid {
+                    0 => Some((
+                        if send.on { 1.0 } else { 0.0 },
+                        if send.on { "On" } else { "Off" }.into(),
+                    )),
+                    2 | 3 => {
+                        let db = send.level_db as f64;
+                        let txt = if send.level_db <= -143.5 {
+                            "-inf".into()
+                        } else {
+                            format!("{:.1}", send.level_db)
+                        };
+                        Some((db, txt))
+                    }
+                    7 => send.pan.map(|p| {
+                        let deg = (p * 45.0) as f64;
+                        (deg, format!("{:.1}", deg))
+                    }),
+                    8 => send.src.map(|s| {
+                        let label = match s {
+                            0 => "INP",
+                            1 => "PRE",
+                            2 => "PST",
+                            _ => "PSP",
+                        };
+                        (s as f64, label.into())
+                    }),
+                    _ => None,
+                }
+            }
+            (0, -1, -1, 8) => strip.input_fader_db.map(|db| (db as f64, format!("{:.1}", db))),
+            (0, -1, -1, 21) => strip
+                .mix_buss_mode
+                .map(|m| (if m { 1.0 } else { 0.0 }, if m { "Fader" } else { "Trim" }.into())),
+            _ => {
+                let _ = mode;
+                None
+            }
+        }
+    }
+
+    pub fn wmsd_batch_get(&self, items: &[WmsdQueryItem]) -> Vec<WmsdValueEntry> {
+        let g = match self.inner.read() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        let count = items.len().min(MAX_WMSD_BATCH);
+        let mut out = Vec::with_capacity(count);
+        for item in &items[..count] {
+            let found = g
+                .wmsd_values
+                .get(&(item.addr, item.mode))
+                .or_else(|| g.wmsd_values.get(&(item.addr, 0)))
+                .cloned()
+                .or_else(|| Self::synth_wmsd_from_store(&g, item.addr, item.mode));
+            if let Some((value, text)) = found {
+                out.push(WmsdValueEntry {
+                    addr: item.addr,
+                    mode: item.mode,
+                    ok: true,
+                    value: if value.is_finite() { value } else { 0.0 },
+                    text,
+                });
+            } else {
+                out.push(WmsdValueEntry {
+                    addr: item.addr,
+                    mode: item.mode,
+                    ok: false,
+                    value: 0.0,
+                    text: String::new(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn wmsd_batch_get_props(&self, addrs: &[WmsdAddr]) -> Vec<WmsdPropsEntry> {
+        let g = match self.inner.read() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        let count = addrs.len().min(MAX_WMSD_BATCH);
+        let mut out = Vec::with_capacity(count);
+        for &addr in &addrs[..count] {
+            if let Some(p) = g.wmsd_props.get(&addr) {
+                out.push(p.clone());
+            } else {
+                out.push(WmsdPropsEntry {
+                    addr,
+                    ok: false,
+                    name: String::new(),
+                    min: 0.0,
+                    max: 0.0,
+                    step: 0.0,
+                    flags: 0,
+                    num_steps: 0,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn wmsd_enum_plugin_params(
+        &self,
+        track: TrackId,
+        slot: u8,
+    ) -> Result<WmsdPluginParamsSnapshot, String> {
+        if slot >= 8 {
+            return Err(format!("invalid plugin rack slot {slot}"));
+        }
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| "mixer store poisoned".to_string())?;
+        let slot_i = slot as i32;
+        let name_addr = WmsdAddr {
+            tt: track.track_type,
+            track: track.index,
+            group: 4,
+            sec_type: slot_i,
+            sec_idx: -1,
+            cid: 6,
+        };
+        let has_addr = WmsdAddr { cid: 0, ..name_addr };
+        let subcomp_addr = WmsdAddr { cid: 1, ..name_addr };
+
+        let plugin_name = g
+            .wmsd_values
+            .get(&(name_addr, 0))
+            .map(|(_, t)| t.clone())
+            .filter(|t| !t.is_empty())
+            .or_else(|| g.wmsd_values.get(&(has_addr, 0)).map(|(_, t)| t.clone()))
+            .unwrap_or_default();
+        let subcomp = g
+            .wmsd_values
+            .get(&(subcomp_addr, 0))
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default();
+
+        let mut params = Vec::new();
+        let mut misses = 0u32;
+        for param_idx in 0..MAX_WMSD_BATCH as u16 {
+            let addr = WmsdAddr {
+                tt: track.track_type,
+                track: track.index,
+                group: 4,
+                sec_type: slot_i,
+                sec_idx: param_idx as i32,
+                cid: 11,
+            };
+            let val_opt = g.wmsd_values.get(&(addr, 0));
+            let props_opt = g.wmsd_props.get(&addr);
+            let has_val = val_opt.is_some();
+            let has_name = props_opt.map(|p| p.ok && !p.name.is_empty()).unwrap_or(false);
+            if !has_val && !has_name {
+                misses += 1;
+                if misses >= 4 {
+                    break;
+                }
+                continue;
+            }
+            misses = 0;
+            let (value, display) = val_opt
+                .map(|(v, t)| (if v.is_finite() { *v } else { 0.0 }, t.clone()))
+                .unwrap_or((0.0, String::new()));
+            let (name, min, max, step, flags, num_steps) = props_opt
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        p.min,
+                        p.max,
+                        p.step,
+                        p.flags,
+                        p.num_steps,
+                    )
+                })
+                .unwrap_or_else(|| (String::new(), 0.0, 1000.0, 1.0, 0, 0));
+            params.push(PluginParamEntry {
+                param_idx,
+                name,
+                value,
+                display,
+                min,
+                max,
+                step,
+                flags,
+                num_steps,
+                options: Vec::new(),
+            });
+        }
+
+        Ok(WmsdPluginParamsSnapshot {
+            plugin_name,
+            subcomp,
+            params,
+            disabled_params: Vec::new(),
+            param_sub_seq: BTreeMap::new(),
+        })
+    }
+
+    pub fn wmsd_set(
+        &self,
+        addr: &WmsdAddr,
+        mode: i32,
+        value: Option<f64>,
+        text: Option<&str>,
+    ) -> Result<WmsdValueEntry, String> {
+        if !is_wmsd_write_allowed(addr) {
+            return Err(format!(
+                "WMSD write rejected by server guard (group={}, cid={})",
+                addr.group, addr.cid
+            ));
+        }
+        if let Some(v) = value {
+            if !v.is_finite() {
+                return Err("WMSD write rejected: non-finite value".into());
+            }
+        }
+        if value.is_none() && text.is_none() {
+            return Err("WMSD write requires either value or text".into());
+        }
+
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| "mixer store poisoned".to_string())?;
+
+        let existing = g
+            .wmsd_values
+            .get(&(*addr, mode))
+            .or_else(|| g.wmsd_values.get(&(*addr, 0)))
+            .cloned();
+        let props = g.wmsd_props.get(addr).cloned();
+
+        let next_val = value.unwrap_or_else(|| existing.as_ref().map(|(v, _)| *v).unwrap_or(0.0));
+        let next_text = if let Some(t) = text {
+            t.trim().chars().take(127).collect::<String>()
+        } else if let Some(p) = &props {
+            if p.num_steps == 2 {
+                if next_val >= 0.5 {
+                    "On".into()
+                } else {
+                    "Off".into()
+                }
+            } else if p.num_steps > 2 {
+                format!("{}", next_val.round() as i32)
+            } else {
+                let frac = if (p.max - p.min).abs() > 1e-6 && next_val >= 0.0 && next_val <= 1000.0
+                {
+                    p.min + (next_val / 1000.0) * (p.max - p.min)
+                } else {
+                    next_val
+                };
+                format!("{:.2}", frac)
+            }
+        } else {
+            format!("{:.2}", next_val)
+        };
+
+        g.wmsd_values
+            .insert((*addr, mode), (next_val, next_text.clone()));
+        if mode != 0 {
+            g.wmsd_values
+                .insert((*addr, 0), (next_val, next_text.clone()));
+        }
+
+        // Keep core strip/global snapshot consistent when standard controls are mutated via WmsdSet
+        let id = TrackId {
+            track_type: addr.tt,
+            index: addr.track,
+        };
+        if addr.tt == 8 && addr.track == 0 && addr.group == 14 && addr.sec_type == -1 {
+            if addr.cid == 0 {
+                g.global.talk = next_val >= 0.5;
+            } else if addr.cid == 1 {
+                g.global.talk_preset = Some((next_val.round().clamp(0.0, 7.0)) as u8);
+            }
+        } else if let Some(strip) = g.strips.get_mut(&id) {
+            match (addr.group, addr.sec_type, addr.sec_idx, addr.cid) {
+                (8, -1, -1, -1) if !next_text.is_empty() => strip.name = next_text.clone(),
+                (7, -1, -1, 0) => strip.fader_db = (next_val as f32).clamp(-144.0, 10.0),
+                (7, -1, -1, 11) => strip.mute = next_val >= 0.5,
+                (7, -1, -1, 10) => strip.solo = next_val >= 0.5,
+                (7, -1, -1, 6) => strip.pan = (next_val as f32 / 45.0).clamp(-1.0, 1.0),
+                (5, aux, -1, 8) if aux >= 0 => {
+                    if let Some(s) = strip.sends.iter_mut().find(|s| s.aux_index == aux as u16) {
+                        s.src = Some((next_val.round().clamp(0.0, 3.0)) as u8);
+                    }
+                }
+                _ => {}
+            }
+        }
+        g.rev += 1;
+
+        Ok(WmsdValueEntry {
+            addr: *addr,
+            mode,
+            ok: true,
+            value: next_val,
+            text: next_text,
+        })
+    }
+}
+
+/// Simple in-memory backend backed directly by [`MixerStore`] (for simulator and unit tests).
+pub struct StoreOnlyBackend {
+    store: Arc<MixerStore>,
+}
+
+impl StoreOnlyBackend {
+    pub fn new(store: Arc<MixerStore>) -> Self {
+        Self { store }
+    }
+}
+
+impl MixerBackend for StoreOnlyBackend {
+    fn apply_op(&self, op: &MixerOp) -> Result<Vec<StatePatch>, String> {
+        self.store.apply_op(op).map(|(_, patches)| patches)
+    }
+
+    fn set_meter_subscriptions(&self, _tracks: &[TrackId]) {}
+
+    fn wmsd_batch_get(&self, items: &[WmsdQueryItem]) -> Result<Vec<WmsdValueEntry>, String> {
+        Ok(self.store.wmsd_batch_get(items))
+    }
+
+    fn wmsd_batch_get_props(&self, addrs: &[WmsdAddr]) -> Result<Vec<WmsdPropsEntry>, String> {
+        Ok(self.store.wmsd_batch_get_props(addrs))
+    }
+
+    fn wmsd_enum_plugin_params(
+        &self,
+        track: TrackId,
+        slot: u8,
+    ) -> Result<WmsdPluginParamsSnapshot, String> {
+        self.store.wmsd_enum_plugin_params(track, slot)
+    }
+
+    fn wmsd_set(
+        &self,
+        addr: &WmsdAddr,
+        mode: i32,
+        value: Option<f64>,
+        text: Option<&str>,
+    ) -> Result<WmsdValueEntry, String> {
+        self.store.wmsd_set(addr, mode, value, text)
+    }
+}
+
+/// Parse LV1's WMSD topology array: 8-byte slots of `{ i32 count, [u8; 4] fourcc }`.
+pub fn parse_wmsd_topology(raw: &[u8]) -> Vec<TrackGroupInfo> {
+    let mut out = Vec::new();
+    for (idx, chunk) in raw.chunks_exact(8).enumerate() {
+        let count = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let tag_bytes = [chunk[7], chunk[6], chunk[5], chunk[4]];
+        let printable = tag_bytes.iter().all(|b| (0x20..=0x7e).contains(b));
+        if count > 0 && count <= 512 && printable {
+            let tag = String::from_utf8_lossy(&tag_bytes).trim().to_string();
+            if !tag.is_empty() {
+                out.push(TrackGroupInfo {
+                    track_type: idx,
+                    count,
+                    tag,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Parse a display dB string from LV1 (e.g. `"-6.3"`, `"+2.0 dB"`, `"-inf"`).
+pub fn parse_display_db(text: &str) -> Option<f32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("inf") || lower == "-oo" {
+        return Some(-144.0);
+    }
+    let mut num = String::new();
+    let mut started = false;
+    for ch in trimmed.chars() {
+        if !started {
+            if ch == '-' || ch == '+' || ch.is_ascii_digit() || ch == '.' {
+                num.push(ch);
+                started = true;
+            }
+        } else if ch.is_ascii_digit() || ch == '.' {
+            num.push(ch);
+        } else {
+            break;
+        }
+    }
+    num.parse::<f32>().ok().map(|v| v.clamp(-144.0, 12.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lv1_topology_slots() {
+        let mut buf = vec![0u8; 26 * 8];
+        buf[0..4].copy_from_slice(&64i32.to_le_bytes());
+        buf[4..8].copy_from_slice(b"HCCM");
+        let off2 = 2 * 8;
+        buf[off2..off2 + 4].copy_from_slice(&8i32.to_le_bytes());
+        buf[off2 + 4..off2 + 8].copy_from_slice(b"UACM");
+
+        let groups = parse_wmsd_topology(&buf);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].tag, "MCCH");
+        assert_eq!(groups[1].tag, "MCAU");
+    }
+
+    #[test]
+    fn roundtrips_meter_datagram() {
+        let samples = vec![
+            MeterSample {
+                track: TrackId {
+                    track_type: 0,
+                    index: 1,
+                },
+                db_l: -12.3,
+                db_r: -8.7,
+                clip_l: false,
+                clip_r: true,
+            },
+            MeterSample {
+                track: TrackId {
+                    track_type: 25,
+                    index: 0,
+                },
+                db_l: -144.0,
+                db_r: 0.0,
+                clip_l: false,
+                clip_r: false,
+            },
+        ];
+        let encoded = encode_meter_datagram(42, &samples);
+        assert_eq!(encoded.len(), 7 + 2 * METER_ENTRY_BYTES);
+        let (seq, decoded) = decode_meter_datagram(&encoded).expect("valid datagram");
+        assert_eq!(seq, 42);
+        assert_eq!(decoded.len(), 2);
+        assert!((decoded[0].db_l - (-12.3)).abs() < 0.05);
+        assert!(!decoded[0].clip_l);
+        assert!(decoded[0].clip_r);
+    }
+
+    #[test]
+    fn parses_lv1_display_db_strings() {
+        assert_eq!(parse_display_db("-6.3"), Some(-6.3));
+        assert_eq!(parse_display_db("+2.5 dB"), Some(2.5));
+        assert_eq!(parse_display_db("-inf"), Some(-144.0));
+        assert_eq!(parse_display_db("0.0"), Some(0.0));
+        assert_eq!(parse_display_db(""), None);
+    }
+
+    #[test]
+    fn mute_groups_and_clear_solos_work_idempotently() {
+        let store = MixerStore::new();
+        let t0 = TrackId { track_type: 0, index: 0 };
+        let t1 = TrackId { track_type: 0, index: 1 };
+        store.seed_strips(vec![
+            StripState::basic(t0, "Channel 1", -6.0, false, true, 0.0),
+            StripState::basic(t1, "Channel 2", -12.0, false, true, 0.0),
+        ]);
+
+        let (_, patches) = store
+            .apply_op(&MixerOp::SetMuteGroup {
+                group: 2,
+                muted: true,
+            })
+            .unwrap();
+        assert_eq!(patches.len(), 1);
+        assert!(store.snapshot().2[2]);
+
+        let (_, cleared) = store.apply_op(&MixerOp::ClearAllSolos).unwrap();
+        assert_eq!(cleared.len(), 2);
+        assert!(store.soloed_tracks().is_empty());
+    }
+
+    #[test]
+    fn roundtrips_extended_meter_datagram_v2() {
+        let samples = vec![MeterExtSample {
+            track: TrackId {
+                track_type: 0,
+                index: 3,
+            },
+            db_l: -6.4,
+            db_r: -7.2,
+            clip_l: true,
+            clip_r: false,
+            in_l: -12.1,
+            in_r: -11.8,
+            in_clip_l: false,
+            in_clip_r: true,
+            gate_gr: -18.5,
+            comp_gr: -4.2,
+            lim_gr: -1.1,
+            comb_gr: -5.3,
+            automix_gr: -2.0,
+        }];
+        let encoded = encode_meter_datagram_v2(99, &samples);
+        assert_eq!(encoded.len(), 7 + METER_V2_ENTRY_BYTES);
+        assert_eq!(encoded[0], DGRAM_TAG_METERS_V2);
+        let (seq, decoded) = decode_meter_datagram_v2(&encoded).expect("valid v2 datagram");
+        assert_eq!(seq, 99);
+        assert_eq!(decoded.len(), 1);
+        let s = decoded[0];
+        assert_eq!(s.track, TrackId { track_type: 0, index: 3 });
+        assert!((s.db_l - (-6.4)).abs() < 0.05);
+        assert!((s.in_l - (-12.1)).abs() < 0.05);
+        assert!((s.gate_gr - (-18.5)).abs() < 0.05);
+        assert!((s.comp_gr - (-4.2)).abs() < 0.05);
+        assert!((s.lim_gr - (-1.1)).abs() < 0.05);
+        assert!((s.comb_gr - (-5.3)).abs() < 0.05);
+        assert!((s.automix_gr - (-2.0)).abs() < 0.05);
+        assert!(s.clip_l && !s.clip_r && !s.in_clip_l && s.in_clip_r);
+    }
+
+    #[test]
+    fn wmsd_write_guard_blocks_mix_buss_and_ui_groups() {
+        let mk = |group, sec_type, sec_idx, cid| WmsdAddr {
+            tt: 0,
+            track: 0,
+            group,
+            sec_type,
+            sec_idx,
+            cid,
+        };
+        // Hard red lines: Mix Buss (group=0, cid=21) and UI/window groups (6, 9, 19)
+        assert!(!is_wmsd_write_allowed(&mk(0, -1, -1, 21)));
+        assert!(!is_wmsd_write_allowed(&mk(6, -1, -1, 0)));
+        assert!(!is_wmsd_write_allowed(&mk(9, -1, -1, 0)));
+        assert!(!is_wmsd_write_allowed(&mk(19, -1, -1, 0)));
+        // Read-only groups (10 latency, 18 color) and plugin UI selection/window (group=4 cid=9/10)
+        assert!(!is_wmsd_write_allowed(&mk(10, -1, -1, 4)));
+        assert!(!is_wmsd_write_allowed(&mk(18, -1, -1, -1)));
+        assert!(!is_wmsd_write_allowed(&mk(4, 0, -1, 9)));
+        assert!(!is_wmsd_write_allowed(&mk(4, 0, -1, 10)));
+        assert!(!is_wmsd_write_allowed(&mk(4, 0, -1, 11))); // cid=11 requires sec_idx >= 0
+        assert!(!is_wmsd_write_allowed(&mk(4, 8, -1, 3))); // slot 8 out of range
+
+        // Allowed mixing & DSP controls
+        assert!(is_wmsd_write_allowed(&mk(0, -1, -1, 8))); // Trim / Input Fader
+        assert!(is_wmsd_write_allowed(&mk(0, -1, -1, 6))); // Stereo Link
+        assert!(is_wmsd_write_allowed(&mk(1, 1, -1, 2))); // Filter LPF freq
+        assert!(is_wmsd_write_allowed(&mk(2, 2, -1, 3))); // Dynamics Comp thresh
+        assert!(is_wmsd_write_allowed(&mk(3, 1, -1, 2))); // EQ Band1 freq
+        assert!(is_wmsd_write_allowed(&mk(4, 2, -1, 3))); // Rack Bypass
+        assert!(is_wmsd_write_allowed(&mk(4, 2, -1, 4))); // Rack Disable
+        assert!(is_wmsd_write_allowed(&mk(4, 2, 5, 11))); // Universal Plugin Param
+        assert!(is_wmsd_write_allowed(&mk(5, 0, -1, 8))); // Aux Send Tap
+        assert!(is_wmsd_write_allowed(&mk(7, -1, -1, 0))); // Output Fader
+        assert!(is_wmsd_write_allowed(&mk(8, -1, -1, -1))); // Strip Name
+        assert!(is_wmsd_write_allowed(&mk(11, -1, -1, 0))); // Monitor
+        assert!(is_wmsd_write_allowed(&mk(12, -1, -1, 0))); // Cue
+        assert!(is_wmsd_write_allowed(&mk(13, 0, -1, 2))); // Matrix Input
+        assert!(is_wmsd_write_allowed(&mk(14, -1, -1, 0))); // Talkback
+        assert!(is_wmsd_write_allowed(&mk(15, -1, -1, 0))); // ExtInsert
+        assert!(is_wmsd_write_allowed(&mk(21, -1, -1, 0))); // 31-band GEQ
+    }
+
+    #[test]
+    fn wmsd_subscription_filtering_and_store_roundtrip() {
+        let store = MixerStore::new();
+        let ch0 = TrackId {
+            track_type: 0,
+            index: 0,
+        };
+        store.seed_strips(vec![StripState::basic(ch0, "Lead", -6.0, false, false, 0.0)]);
+        let slot_name = WmsdAddr {
+            tt: 0,
+            track: 0,
+            group: 4,
+            sec_type: 2,
+            sec_idx: -1,
+            cid: 6,
+        };
+        let slot_subcomp = WmsdAddr { cid: 1, ..slot_name };
+        let param0 = WmsdAddr {
+            sec_idx: 0,
+            cid: 11,
+            ..slot_name
+        };
+        store.set_wmsd_value(slot_name, 0, 1.0, "EMO-Q4");
+        store.set_wmsd_value(slot_subcomp, 0, 1.0, "MQ4S");
+        store.set_wmsd_value(param0, 0, 500.0, "1000");
+        store.set_wmsd_props(WmsdPropsEntry {
+            addr: param0,
+            ok: true,
+            name: "Band1 Frq-L".into(),
+            min: 20.0,
+            max: 20000.0,
+            step: 1.0,
+            flags: 0,
+            num_steps: 0,
+        });
+
+        // Enumerate plugin params
+        let snap = store.wmsd_enum_plugin_params(ch0, 2).unwrap();
+        assert_eq!(snap.plugin_name, "EMO-Q4");
+        assert_eq!(snap.subcomp, "MQ4S");
+        assert_eq!(snap.params.len(), 1);
+        assert_eq!(snap.params[0].name, "Band1 Frq-L");
+
+        // Write guard rejects Mix Buss (group=0, cid=21)
+        let mix_buss = WmsdAddr {
+            tt: 2,
+            track: 0,
+            group: 0,
+            sec_type: -1,
+            sec_idx: -1,
+            cid: 21,
+        };
+        assert!(store.wmsd_set(&mix_buss, 0, Some(1.0), None).is_err());
+
+        // Valid write succeeds and updates value
+        let updated = store.wmsd_set(&param0, 0, Some(750.0), None).unwrap();
+        assert!(updated.ok);
+        assert_eq!(updated.value, 750.0);
+
+        // Subscription filter only matches subscribed track & group
+        let subs = vec![WmsdSubscription {
+            tracks: vec![ch0],
+            groups: vec![4],
+        }];
+        let other = WmsdValueEntry {
+            addr: WmsdAddr {
+                tt: 0,
+                track: 1,
+                group: 4,
+                sec_type: 0,
+                sec_idx: -1,
+                cid: 3,
+            },
+            mode: 0,
+            ok: true,
+            value: 1.0,
+            text: "On".into(),
+        };
+        let filtered = filter_wmsd_events(&subs, &[updated.clone(), other]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].addr, param0);
+    }
+}

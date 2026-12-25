@@ -1,0 +1,16 @@
+[package]
+name = "yourremote-lv1-dll"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "YourRemote_Control"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+dev-local-ui = ["yourremote-server/dev-local-ui"]
+
+[dependencies]
+yourremote-core = { path = "../core" }
+yourremote-server = { path = "../server" }

@@ -1,0 +1,2415 @@
+//! Real eMotion LV1 WMSD v6 host control bridge (`WSMixerControl` read/write + `0x1b7a` meters).
+//!
+//! Architecture split:
+//! - [`protocol`]: official LV1 host API (`api[0..7]`) controls, meters, routes, scenes, custom layers.
+//! - [`native_abi`]: direct host memory/vtable interop for capabilities not exposed by the protocol
+//!   (live discrete param translation, `cALGORITHM` disabled/sub-seq state, native presets & Setup A/B).
+//! - `mod.rs` (`Lv1Bridge`): driver-thread request serialization, delta publishing, and `MixerBackend` impl.
+//!
+//! All calls into LV1's `WCMixerCore` host APIs are serialized onto LV1's own
+//! `WMSD_MixerParamWasChanged` callback thread so we never race with LV1's internal mixer state
+//! from Tokio networking threads.
+
+mod native_abi;
+mod protocol;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use yourremote_core::{
+    is_wmsd_write_allowed, parse_display_db, AuxBusInfo, CustomLayoutsState, GlobalControlsState,
+    InternalRoute, MatrixInputState, MeterExtSample, MixerBackend, MixerOp, MixerStore,
+    PluginParamEntry, PluginPresetAction, PluginPresetState, ScenesState, SendState, SpillGroup,
+    StatePatch, StripState, TrackGroupInfo, TrackId, WmsdAddr, WmsdPluginParamsSnapshot,
+    WmsdPropsEntry, WmsdQueryItem, WmsdSubscription, WmsdValueEntry, MAX_WMSD_BATCH,
+    MUTE_GROUP_COUNT,
+};
+use yourremote_server::StatePublisher;
+
+use crate::win_safe;
+use native_abi::{
+    enumerate_plugin_param_options, exec_wmsd_get_plugin_presets, exec_wmsd_plugin_preset_action,
+    read_plugin_disabled_params, resolve_plugin_instance, translate_plugin_param_value,
+};
+use protocol::{
+    call_ctl_get, call_ctl_get_ex, call_ctl_get_name_debug, call_ctl_get_props_entry,
+    call_ctl_get_props_range, call_ctl_get_value_entry, call_ctl_set_ex, call_ctl_set_text,
+    call_meters_register, call_query_channels, call_route_set, detect_aux_buses, exec_wmsd_set,
+    extract_ctl_text, find_meter_entry, is_scene_locked, is_valid_plugin_param,
+    parse_ws_layers_block, read_all_routes, read_cur_scene_index, read_full_strip,
+    read_gr_meter_slot, read_meter_slot, read_scene_list, read_single_send, read_strip_sends,
+    send_ask_custom_layers, send_recall_scene, send_store_snapshot, strip_supports_sends, CTL_SIZE,
+    CUE_TRACK, CUSTOM_LAYER_COUNT, LAYOUT_REC_BYTES, METER_EXT_MASK, METER_TABLE_INDEX_OFFSET,
+    MUTE_ALL_TRACK, MUTE_GROUP_TT, TALK_TRACK,
+};
+
+const METER_SEND_INTERVAL: Duration = Duration::from_millis(30); // ~33 Hz
+const RESYNC_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_STARTUP_RESCAN_ATTEMPTS: u8 = 6;
+const CUSTOM_LAYERS_REQ_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// Track types that represent real mixer strips in eMotion LV1 (including Cue=7 and Talkback=8).
+const STRIP_TRACK_TYPES: &[u8] = &[0, 1, 2, 25, 6, 12, 3, 4, 5, 7, 8];
+
+type WmsdChangeSink = Arc<dyn Fn(Vec<WmsdValueEntry>) + Send + Sync>;
+
+struct HostContext {
+    core: usize,
+    api: [usize; 7],
+    attached: bool,
+    initialized: bool,
+    all_candidates: Vec<TrackId>,
+}
+
+struct PendingOp {
+    op: MixerOp,
+    reply: mpsc::SyncSender<Result<Vec<StatePatch>, String>>,
+}
+
+enum PendingWmsdReq {
+    BatchGet {
+        items: Vec<WmsdQueryItem>,
+        reply: mpsc::SyncSender<Result<Vec<WmsdValueEntry>, String>>,
+    },
+    BatchGetProps {
+        addrs: Vec<WmsdAddr>,
+        reply: mpsc::SyncSender<Result<Vec<WmsdPropsEntry>, String>>,
+    },
+    EnumPluginParams {
+        track: TrackId,
+        slot: u8,
+        reply: mpsc::SyncSender<Result<WmsdPluginParamsSnapshot, String>>,
+    },
+    GetPluginPresets {
+        track: TrackId,
+        slot: u8,
+        reply: mpsc::SyncSender<Result<PluginPresetState, String>>,
+    },
+    GetPluginDisabledParams {
+        track: TrackId,
+        slot: u8,
+        reply: mpsc::SyncSender<Result<(bool, Vec<String>, BTreeMap<String, i16>), String>>,
+    },
+    PluginPresetAction {
+        track: TrackId,
+        slot: u8,
+        action: PluginPresetAction,
+        reply: mpsc::SyncSender<Result<PluginPresetState, String>>,
+    },
+    Set {
+        addr: WmsdAddr,
+        mode: i32,
+        value: Option<f64>,
+        text: Option<String>,
+        reply: mpsc::SyncSender<Result<WmsdValueEntry, String>>,
+    },
+}
+
+struct BridgeQueues {
+    pending_ops: VecDeque<PendingOp>,
+    pending_wmsd: VecDeque<PendingWmsdReq>,
+    sync_queue: VecDeque<TrackId>,
+    sync_seen: BTreeSet<TrackId>,
+    sync_in_progress: bool,
+    resync_pending: bool,
+    sync_found: usize,
+    last_sync_count: usize,
+    settled_passes: u8,
+    auto_retry_count: u8,
+    sync_logged_probe: bool,
+    last_sync_attempt: Instant,
+    refresh_pan: VecDeque<TrackId>,
+    refresh_strip: VecDeque<TrackId>,
+    refresh_send: VecDeque<(TrackId, u16)>,
+    sends_sync_queue: VecDeque<TrackId>,
+    scenes_dirty: bool,
+    spill_dirty: bool,
+    custom_dirty_mask: u8,
+    last_custom_req: Instant,
+    logged_im_msgs: u32,
+    desired_meters: BTreeSet<TrackId>,
+    registered_meters: BTreeSet<TrackId>,
+    meters_dirty: bool,
+    last_meter_scan: Instant,
+}
+
+pub struct Lv1Bridge {
+    store: Arc<MixerStore>,
+    publisher: Mutex<Option<StatePublisher>>,
+    wmsd_change_sink: Mutex<Option<WmsdChangeSink>>,
+    wmsd_sub_group_mask: AtomicU64,
+    pending_wmsd_events: Mutex<(Vec<WmsdValueEntry>, Instant)>,
+    host: Mutex<HostContext>,
+    queues: Mutex<BridgeQueues>,
+    busy: AtomicBool,
+    log: fn(&str),
+}
+
+impl Lv1Bridge {
+    pub fn new(store: Arc<MixerStore>, log: fn(&str)) -> Self {
+        Self {
+            store,
+            publisher: Mutex::new(None),
+            wmsd_change_sink: Mutex::new(None),
+            wmsd_sub_group_mask: AtomicU64::new(0),
+            pending_wmsd_events: Mutex::new((Vec::new(), Instant::now() - Duration::from_secs(1))),
+            host: Mutex::new(HostContext {
+                core: 0,
+                api: [0; 7],
+                attached: false,
+                initialized: false,
+                all_candidates: Vec::new(),
+            }),
+            queues: Mutex::new(BridgeQueues {
+                pending_ops: VecDeque::new(),
+                pending_wmsd: VecDeque::new(),
+                sync_queue: VecDeque::new(),
+                sync_seen: BTreeSet::new(),
+                sync_in_progress: false,
+                resync_pending: false,
+                sync_found: 0,
+                last_sync_count: 0,
+                settled_passes: 0,
+                auto_retry_count: 0,
+                sync_logged_probe: false,
+                last_sync_attempt: Instant::now(),
+                refresh_pan: VecDeque::new(),
+                refresh_strip: VecDeque::new(),
+                refresh_send: VecDeque::new(),
+                sends_sync_queue: VecDeque::new(),
+                scenes_dirty: false,
+                spill_dirty: false,
+                custom_dirty_mask: 0,
+                last_custom_req: Instant::now() - Duration::from_secs(10),
+                logged_im_msgs: 0,
+                desired_meters: BTreeSet::new(),
+                registered_meters: BTreeSet::new(),
+                meters_dirty: false,
+                last_meter_scan: Instant::now() - Duration::from_secs(1),
+            }),
+            busy: AtomicBool::new(false),
+            log,
+        }
+    }
+
+    pub fn attach_publisher(&self, publisher: StatePublisher) {
+        if let Ok(mut g) = self.publisher.lock() {
+            *g = Some(publisher);
+        }
+    }
+
+    pub fn attach_host(&self, core: usize, api: [usize; 7], topology: &[TrackGroupInfo]) {
+        let mut candidates = Vec::new();
+        for &tt in STRIP_TRACK_TYPES {
+            if let Some(group) = topology.iter().find(|g| g.track_type == tt as usize) {
+                let cap = if tt == 7 || tt == 8 { 1 } else { 128 };
+                let count = group.count.clamp(0, cap) as u16;
+                for i in 0..count {
+                    candidates.push(TrackId {
+                        track_type: tt,
+                        index: i,
+                    });
+                }
+            }
+        }
+        // Always include Cue (tt=7, idx=0) and Talkback (tt=8, idx=0) even if omitted from topology.
+        for special in [CUE_TRACK, TALK_TRACK] {
+            if !candidates.contains(&special) {
+                candidates.push(special);
+            }
+        }
+        let total = candidates.len();
+        if let Ok(mut h) = self.host.lock() {
+            h.core = core;
+            h.api = api;
+            h.attached = core != 0 && api[0] != 0 && api[1] != 0;
+            h.initialized = false;
+            h.all_candidates = candidates;
+        }
+        if let Ok(mut q) = self.queues.lock() {
+            q.sync_queue.clear();
+            q.sync_seen.clear();
+            q.sync_in_progress = false;
+            q.resync_pending = false;
+            q.sync_found = 0;
+            q.last_sync_count = 0;
+            q.settled_passes = 0;
+            q.auto_retry_count = 0;
+            q.sync_logged_probe = false;
+            q.refresh_pan.clear();
+            q.refresh_strip.clear();
+            q.refresh_send.clear();
+            q.sends_sync_queue.clear();
+            q.scenes_dirty = false;
+            q.spill_dirty = false;
+            q.custom_dirty_mask = 0;
+            q.logged_im_msgs = 0;
+            q.registered_meters.clear();
+            q.meters_dirty = !q.desired_meters.is_empty();
+        }
+        (self.log)(&format!(
+            "Lv1Bridge attached ({total} candidate strips, waiting for WMSD_InitControllerForType)"
+        ));
+    }
+
+    pub fn mark_initialized(&self) {
+        if let Ok(mut h) = self.host.lock() {
+            h.initialized = true;
+        }
+        self.enqueue_full_sync(true);
+    }
+
+    pub fn detach_host(&self) {
+        if let Ok(mut h) = self.host.lock() {
+            h.attached = false;
+            h.initialized = false;
+            h.core = 0;
+            h.api = [0; 7];
+        }
+        if let Ok(mut q) = self.queues.lock() {
+            while let Some(cmd) = q.pending_ops.pop_front() {
+                let _ = cmd.reply.send(Err("LV1 controller detached".into()));
+            }
+            while let Some(req) = q.pending_wmsd.pop_front() {
+                let err = "LV1 controller detached".to_string();
+                match req {
+                    PendingWmsdReq::BatchGet { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::BatchGetProps { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::EnumPluginParams { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::GetPluginPresets { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::GetPluginDisabledParams { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::PluginPresetAction { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::Set { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            q.sync_queue.clear();
+            q.sync_seen.clear();
+            q.sync_in_progress = false;
+            q.resync_pending = false;
+            q.registered_meters.clear();
+        }
+        if let Ok(mut evs) = self.pending_wmsd_events.lock() {
+            evs.0.clear();
+        }
+    }
+
+    fn enqueue_full_sync(&self, reset_stabilization: bool) {
+        let candidates = {
+            let Ok(h) = self.host.lock() else { return };
+            if !h.attached || h.all_candidates.is_empty() {
+                return;
+            }
+            h.all_candidates.clone()
+        };
+        if let Ok(mut q) = self.queues.lock() {
+            if reset_stabilization {
+                q.settled_passes = 0;
+                q.auto_retry_count = 0;
+                q.custom_dirty_mask = 0b11;
+                q.scenes_dirty = true;
+                q.spill_dirty = true;
+            }
+            if q.sync_in_progress {
+                q.resync_pending = true;
+                return;
+            }
+            q.sync_queue = candidates.into();
+            q.sync_seen.clear();
+            q.sync_in_progress = true;
+            q.resync_pending = false;
+            q.sync_found = 0;
+            q.sync_logged_probe = false;
+            q.last_sync_attempt = Instant::now();
+        }
+    }
+
+    /// Called on LV1's `WMSD_MixerParamWasChanged` thread. Runs non-reentrantly.
+    pub fn on_driver_tick(&self) {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        self.drain_on_driver_thread();
+        self.busy.store(false, Ordering::Release);
+    }
+
+    pub fn mark_scenes_dirty(&self) {
+        if let Ok(mut q) = self.queues.lock() {
+            q.scenes_dirty = true;
+        }
+    }
+
+    pub fn on_cur_scene_param(&self, pm: *const u8) {
+        if pm.is_null() || !win_safe::is_readable(pm, 0x34) {
+            return;
+        }
+        let idx = unsafe { *(pm.add(0x2c) as *const i32) };
+        let current = if idx >= 0 && idx <= u16::MAX as i32 {
+            Some(idx as u16)
+        } else {
+            None
+        };
+        if let Some((rev, scenes)) = self.store.set_current_scene(current) {
+            self.emit_scenes_delta(rev, scenes);
+        }
+        if let Ok(mut q) = self.queues.lock() {
+            q.scenes_dirty = true;
+        }
+    }
+
+    /// Parse LV1 InterMapper notifications arriving via `WMSD_MixerMessageSent`.
+    /// Handles `0x3a` (WSSurfaceCustomLayersNamesCommand) for Mixer 1 (`src=0`) and Mixer 2 (`src=1`),
+    /// and schedules debounced `0x3a` refresh when a view posts `msg 0` state updates.
+    pub fn on_mixer_message(&self, msg_ptr: *const u8) {
+        if msg_ptr.is_null() || !win_safe::is_readable(msg_ptr, 0x460) {
+            return;
+        }
+        let struct_type = unsafe { *(msg_ptr.add(0x04) as *const u32) };
+        let envelope_id = unsafe { *(msg_ptr.add(0x24) as *const u32) };
+        if struct_type != 4 || envelope_id != 0xfbf {
+            return;
+        }
+        let data = unsafe { *(msg_ptr.add(0x448) as *const *const u8) };
+        let size = unsafe { *(msg_ptr.add(0x450) as *const usize) };
+        if data.is_null() || size < 0x1c || size > 0x10000 || !win_safe::is_readable(data, size) {
+            return;
+        }
+        let msg_id = unsafe { *(data.add(0x04) as *const u32) };
+        let src_view = unsafe { *(data.add(0x08) as *const i32) };
+        if src_view != 0 && src_view != 1 {
+            return;
+        }
+
+        if msg_id == 0x3a && size >= 0x9d + CUSTOM_LAYER_COUNT * LAYOUT_REC_BYTES {
+            let layers = parse_ws_layers_block(data, size, CUSTOM_LAYER_COUNT);
+            let non_empty_slots: usize = layers
+                .iter()
+                .map(|l| l.slots.iter().filter(|s| s.is_some()).count())
+                .sum();
+            let first_names: Vec<String> = layers.iter().take(4).map(|l| l.name.clone()).collect();
+            if let Some((rev, custom_layouts)) =
+                self.store.set_custom_layers_for_view(src_view as u8, layers)
+            {
+                (self.log)(&format!(
+                    "LV1 Custom Layers updated for Mixer {} (msg=0x3a size=0x{:x} slots={} names={:?} rev={})",
+                    src_view + 1,
+                    size,
+                    non_empty_slots,
+                    first_names,
+                    rev
+                ));
+                self.emit_custom_layouts_delta(rev, custom_layouts);
+            }
+            return;
+        }
+
+        if msg_id == 0 {
+            let should_log = if let Ok(mut q) = self.queues.lock() {
+                q.custom_dirty_mask |= 1u8 << (src_view as u8);
+                q.logged_im_msgs += 1;
+                q.logged_im_msgs <= 4
+            } else {
+                false
+            };
+            if should_log {
+                (self.log)(&format!(
+                    "LV1 InterMapper view state received: Mixer {} msg=0 size=0x{:x} -> queued Custom 0x3a refresh",
+                    src_view + 1,
+                    size
+                ));
+            }
+        }
+    }
+
+    fn drain_on_driver_thread(&self) {
+        let (core, api, initialized, total_candidates) = {
+            let Ok(h) = self.host.lock() else { return };
+            if !h.attached {
+                return;
+            }
+            (h.core, h.api, h.initialized, h.all_candidates.len())
+        };
+        let api_set = api[0];
+        let api_get = api[1];
+
+        // 1. Prioritize live browser control commands (up to 16 per tick).
+        let ops: Vec<PendingOp> = {
+            let Ok(mut q) = self.queues.lock() else { return };
+            let mut batch = Vec::new();
+            for _ in 0..16 {
+                if let Some(op) = q.pending_ops.pop_front() {
+                    batch.push(op);
+                } else {
+                    break;
+                }
+            }
+            batch
+        };
+        for pending in ops {
+            let res = self.exec_write_op(core, api, &pending.op);
+            let _ = pending.reply.send(res);
+        }
+
+        // 1b. Drain on-demand Partial WMSD RPCs (up to 8 per tick; bounded batches).
+        let wmsd_reqs: Vec<PendingWmsdReq> = {
+            let Ok(mut q) = self.queues.lock() else { return };
+            let mut batch = Vec::new();
+            for _ in 0..8 {
+                if let Some(req) = q.pending_wmsd.pop_front() {
+                    batch.push(req);
+                } else {
+                    break;
+                }
+            }
+            batch
+        };
+        for req in wmsd_reqs {
+            match req {
+                PendingWmsdReq::BatchGet { items, reply } => {
+                    let count = items.len().min(MAX_WMSD_BATCH);
+                    let mut out = Vec::with_capacity(count);
+                    for item in &items[..count] {
+                        out.push(call_ctl_get_value_entry(core, api_get, item.addr, item.mode));
+                    }
+                    let _ = reply.send(Ok(out));
+                }
+                PendingWmsdReq::BatchGetProps { addrs, reply } => {
+                    let count = addrs.len().min(MAX_WMSD_BATCH);
+                    let mut out = Vec::with_capacity(count);
+                    for &addr in &addrs[..count] {
+                        out.push(call_ctl_get_props_entry(core, api_get, addr));
+                    }
+                    let _ = reply.send(Ok(out));
+                }
+                PendingWmsdReq::EnumPluginParams { track, slot, reply } => {
+                    let res = exec_wmsd_enum_plugin_params(core, api_get, track, slot);
+                    let _ = reply.send(res);
+                }
+                PendingWmsdReq::GetPluginPresets { track, slot, reply } => {
+                    let state = exec_wmsd_get_plugin_presets(core, track, slot, true);
+                    let _ = reply.send(Ok(state));
+                }
+                PendingWmsdReq::GetPluginDisabledParams { track, slot, reply } => {
+                    let res = resolve_plugin_instance(core, track, slot)
+                        .map(read_plugin_disabled_params)
+                        .unwrap_or((false, Vec::new(), BTreeMap::new()));
+                    let _ = reply.send(Ok(res));
+                }
+                PendingWmsdReq::PluginPresetAction {
+                    track,
+                    slot,
+                    action,
+                    reply,
+                } => {
+                    let res = exec_wmsd_plugin_preset_action(core, track, slot, &action);
+                    let _ = reply.send(res);
+                }
+                PendingWmsdReq::Set {
+                    addr,
+                    mode,
+                    value,
+                    text,
+                    reply,
+                } => {
+                    let res = exec_wmsd_set(core, api_set, api_get, &addr, mode, value, text.as_deref());
+                    let _ = reply.send(res);
+                }
+            }
+        }
+
+        // 1c. Flush coalesced live WMSD display-update events to subscribed clients.
+        self.flush_wmsd_events();
+
+        // 2. Sync meter registrations if client subscriptions changed.
+        let meter_changes: Vec<(TrackId, u64)> = {
+            let Ok(mut q) = self.queues.lock() else { return };
+            if !q.meters_dirty {
+                Vec::new()
+            } else {
+                let mut changes = Vec::new();
+                for &id in &q.registered_meters {
+                    if !q.desired_meters.contains(&id) {
+                        changes.push((id, 0));
+                    }
+                }
+                for &id in &q.desired_meters {
+                    if !q.registered_meters.contains(&id) {
+                        changes.push((id, METER_EXT_MASK));
+                    }
+                }
+                q.registered_meters = q.desired_meters.clone();
+                q.meters_dirty = false;
+                changes
+            }
+        };
+        for (id, mask) in meter_changes {
+            let rc = call_meters_register(core, api_set, id, mask);
+            if rc != 0 {
+                (self.log)(&format!(
+                    "meters_register({}:{}, mask=0x{:x}) -> rc={rc}",
+                    id.track_type, id.index, mask
+                ));
+            }
+        }
+
+        // 3a. Refresh pan values requested by DisplayUpdate notifications (up to 8 per tick).
+        let pans: Vec<TrackId> = {
+            let Ok(mut q) = self.queues.lock() else { return };
+            let mut batch = Vec::new();
+            for _ in 0..8 {
+                if let Some(id) = q.refresh_pan.pop_front() {
+                    batch.push(id);
+                } else {
+                    break;
+                }
+            }
+            batch
+        };
+        for id in pans {
+            let pan_opt = call_ctl_get(core, api_get, id, 7, 6, 3)
+                .ok()
+                .map(|deg| (deg as f32 / 45.0).clamp(-1.0, 1.0));
+            let (width_opt, rotate_opt) = if id.track_type != 12 && id.track_type != 3 {
+                let w = call_ctl_get(core, api_get, id, 7, 5, 3)
+                    .ok()
+                    .filter(|v| (-1.45..=1.45).contains(v))
+                    .map(|v| (v as f32).clamp(-1.4, 1.4));
+                let r = call_ctl_get(core, api_get, id, 7, 2, 3)
+                    .ok()
+                    .filter(|v| (-45.5..=45.5).contains(v))
+                    .map(|v| (v as f32).clamp(-45.0, 45.0));
+                (w, r)
+            } else {
+                (None, None)
+            };
+            if pan_opt.is_some() || width_opt.is_some() || rotate_opt.is_some() {
+                if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                    let mut changed = false;
+                    if let Some(pan) = pan_opt {
+                        if (s.pan - pan).abs() > 0.001 {
+                            s.pan = pan;
+                            changed = true;
+                        }
+                    }
+                    if s.channels >= 2 {
+                        if let Some(w) = width_opt {
+                            if s.pan_width.map(|cur| (cur - w).abs() > 0.004).unwrap_or(true) {
+                                s.pan_width = Some(w);
+                                changed = true;
+                            }
+                        }
+                        if let Some(r) = rotate_opt {
+                            if s.pan_rotate.map(|cur| (cur - r).abs() > 0.05).unwrap_or(true) {
+                                s.pan_rotate = Some(r);
+                                changed = true;
+                            }
+                        }
+                    }
+                    changed
+                }) {
+                    self.emit_strip_delta(rev, updated);
+                }
+            }
+        }
+
+        // 3c. Handle incremental refreshes for Scenes, Spill Groups, and Mixer 1/2 Custom Layers.
+        if initialized {
+            let (need_scenes, need_spill, custom_mask) = {
+                let Ok(mut q) = self.queues.lock() else { return };
+                let ns = std::mem::take(&mut q.scenes_dirty);
+                let nsp = std::mem::take(&mut q.spill_dirty);
+                let cm = if q.custom_dirty_mask != 0
+                    && q.last_custom_req.elapsed() >= CUSTOM_LAYERS_REQ_INTERVAL
+                {
+                    q.last_custom_req = Instant::now();
+                    std::mem::take(&mut q.custom_dirty_mask)
+                } else {
+                    0
+                };
+                (ns, nsp, cm)
+            };
+            if need_scenes {
+                self.refresh_scenes(core, api[5], true);
+            }
+            if need_spill {
+                self.refresh_spill_groups(core, api[3], true);
+            }
+            if (custom_mask & 1) != 0 {
+                self.request_custom_layers(core, api[6], 0);
+            }
+            if (custom_mask & 2) != 0 {
+                self.request_custom_layers(core, api[6], 1);
+            }
+        }
+
+        // 3d. Incrementally refresh per-strip sends (from console edits or post-discovery sends backfill).
+        let aux_buses_now = self.store.aux_buses();
+        if !aux_buses_now.is_empty() {
+            let sends_to_refresh: Vec<(TrackId, u16)> = {
+                let Ok(mut q) = self.queues.lock() else { return };
+                let mut batch = Vec::new();
+                for _ in 0..8 {
+                    if let Some(pair) = q.refresh_send.pop_front() {
+                        batch.push(pair);
+                    } else {
+                        break;
+                    }
+                }
+                batch
+            };
+            for (id, aux_idx) in sends_to_refresh {
+                if let Some(bus) = aux_buses_now.iter().find(|b| b.aux_index == aux_idx) {
+                    if let Some(fresh_send) = read_single_send(core, api_get, id, bus) {
+                        if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                            if let Some(existing) =
+                                s.sends.iter_mut().find(|x| x.aux_index == aux_idx)
+                            {
+                                if *existing != fresh_send {
+                                    *existing = fresh_send.clone();
+                                    return true;
+                                }
+                                false
+                            } else {
+                                s.sends.push(fresh_send.clone());
+                                s.sends.sort_by_key(|x| x.aux_index);
+                                true
+                            }
+                        }) {
+                            self.emit_strip_delta(rev, updated);
+                        }
+                    }
+                }
+            }
+
+            let sends_backfill: Vec<TrackId> = {
+                let Ok(mut q) = self.queues.lock() else { return };
+                let limit = if aux_buses_now.len() > 12 { 3 } else { 6 };
+                let mut batch = Vec::new();
+                for _ in 0..limit {
+                    if let Some(id) = q.sends_sync_queue.pop_front() {
+                        batch.push(id);
+                    } else {
+                        break;
+                    }
+                }
+                batch
+            };
+            for id in sends_backfill {
+                let sends = read_strip_sends(core, api_get, id, &aux_buses_now);
+                if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                    if s.sends != sends {
+                        s.sends = sends.clone();
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    self.emit_strip_delta(rev, updated);
+                }
+            }
+        }
+
+        // 3b. Refresh full strip state when input-stage controls change on LV1 console (up to 4 per tick).
+        let strips_to_refresh: Vec<TrackId> = {
+            let Ok(mut q) = self.queues.lock() else { return };
+            let mut batch = Vec::new();
+            for _ in 0..4 {
+                if let Some(id) = q.refresh_strip.pop_front() {
+                    batch.push(id);
+                } else {
+                    break;
+                }
+            }
+            batch
+        };
+        for id in strips_to_refresh {
+            if let Some(fresh) = read_full_strip(core, api_get, id, &aux_buses_now) {
+                let changed = self.store.get_strip(id).as_ref() != Some(&fresh);
+                if changed {
+                    let (rev, stored) = self.store.upsert_strip(fresh);
+                    self.emit_strip_delta(rev, stored);
+                }
+            }
+        }
+
+        // 4. Retry initial/partial strip sync until LV1 session finishes loading and stabilizes.
+        //    - While strip_count == 0: keep retrying every 2s until session tracks appear.
+        //    - After partial load (e.g. 33 of 49): run confirmation rescans 2s apart until two
+        //      consecutive passes report the exact same non-zero active count (or cap reached).
+        if initialized {
+            let need_retry = {
+                let Ok(mut q) = self.queues.lock() else { return };
+                if q.sync_in_progress {
+                    false
+                } else if q.resync_pending {
+                    q.resync_pending = false;
+                    true
+                } else if q.last_sync_attempt.elapsed() >= RESYNC_RETRY_INTERVAL {
+                    let current_count = self.store.strip_count();
+                    if current_count == 0 {
+                        true
+                    } else if current_count < total_candidates
+                        && q.settled_passes == 0
+                        && q.auto_retry_count < MAX_STARTUP_RESCAN_ATTEMPTS
+                    {
+                        q.auto_retry_count += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if need_retry {
+                self.enqueue_full_sync(false);
+            }
+        }
+
+        // 5. Incrementally read strip state (10 strips per tick so LV1 UI stays silky smooth).
+        let (sync_batch, log_first_probe) = {
+            let Ok(mut q) = self.queues.lock() else { return };
+            let mut batch = Vec::new();
+            for _ in 0..10 {
+                if let Some(id) = q.sync_queue.pop_front() {
+                    batch.push(id);
+                } else {
+                    break;
+                }
+            }
+            let do_probe_log = !batch.is_empty() && !q.sync_logged_probe;
+            if do_probe_log {
+                q.sync_logged_probe = true;
+            }
+            (batch, do_probe_log)
+        };
+
+        if !sync_batch.is_empty() {
+            let mut seen_in_batch = Vec::new();
+            for (idx, id) in sync_batch.into_iter().enumerate() {
+                if log_first_probe && idx == 0 {
+                    let name_dbg = call_ctl_get_name_debug(core, api_get, id);
+                    let fader_dbg = call_ctl_get(core, api_get, id, 7, 0, 3);
+                    let color_dbg = call_ctl_get_ex(core, api_get, id, 18, -1, -1, -1, 0);
+                    let chans_dbg = call_query_channels(core, api_get, id);
+                    (self.log)(&format!(
+                        "Probe strip {}:{} -> name={:?}, fader_m3={:?}, color={:?}, chans={:?}",
+                        id.track_type, id.index, name_dbg, fader_dbg, color_dbg, chans_dbg
+                    ));
+                }
+                if let Some(strip) = read_full_strip(core, api_get, id, &aux_buses_now) {
+                    if log_first_probe && id.track_type == 0 && id.index < 3 {
+                        let p0 = call_ctl_get_props_range(core, api_get, id, 0, 0, 0, 0);
+                        let p1 = call_ctl_get_props_range(core, api_get, id, 0, 0, 1, 0);
+                        (self.log)(&format!(
+                            "Probe input {}:{} -> ch={} color={} propsL={:?} propsR={:?} input={:?}",
+                            id.track_type, id.index, strip.channels, strip.color_index, p0, p1, strip.input
+                        ));
+                    }
+                    self.store.upsert_strip(strip);
+                    seen_in_batch.push(id);
+                }
+            }
+
+            let finished_seen: Option<(BTreeSet<TrackId>, bool)> = {
+                let Ok(mut q) = self.queues.lock() else { return };
+                q.sync_found += seen_in_batch.len();
+                for id in seen_in_batch {
+                    q.sync_seen.insert(id);
+                }
+                if q.sync_queue.is_empty() && q.sync_in_progress {
+                    q.sync_in_progress = false;
+                    q.last_sync_attempt = Instant::now();
+                    let found = q.sync_seen.len();
+                    if found > 0 && found == q.last_sync_count {
+                        q.settled_passes = q.settled_passes.saturating_add(1);
+                    } else {
+                        q.settled_passes = 0;
+                        q.last_sync_count = found;
+                    }
+                    let rerun_immediately = q.resync_pending;
+                    q.resync_pending = false;
+                    let seen = std::mem::take(&mut q.sync_seen);
+                    Some((seen, rerun_immediately))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((seen, rerun_immediately)) = finished_seen {
+                if !seen.is_empty() {
+                    self.store.retain_strips(&seen);
+                }
+                self.read_all_mute_groups(core, api_get);
+                self.read_global_controls(core, api_get);
+                self.refresh_aux_buses(core, api_get, false);
+                self.refresh_scenes(core, api[5], false);
+                self.refresh_spill_groups(core, api[3], false);
+                self.request_custom_layers(core, api[6], 0);
+                self.request_custom_layers(core, api[6], 1);
+
+                let snap = self.store.full_snapshot();
+                if !snap.aux_buses.is_empty() {
+                    let need_backfill: Vec<TrackId> = snap
+                        .strips
+                        .iter()
+                        .filter(|s| strip_supports_sends(s.id) && s.sends.is_empty())
+                        .map(|s| s.id)
+                        .collect();
+                    if !need_backfill.is_empty() {
+                        if let Ok(mut q) = self.queues.lock() {
+                            for id in need_backfill {
+                                if !q.sends_sync_queue.contains(&id) {
+                                    q.sends_sync_queue.push_back(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                (self.log)(&format!(
+                    "LV1 sync pass complete: {} strips, {} aux buses, {} routes ({} spill), {} scenes (cur={:?}), talk={} mute_all={} (rev={})",
+                    snap.strips.len(),
+                    snap.aux_buses.len(),
+                    snap.routes.len(),
+                    snap.spill_groups.len(),
+                    snap.scenes.list.len(),
+                    snap.scenes.current,
+                    snap.global.talk,
+                    snap.global.mute_all,
+                    snap.rev,
+                ));
+                if !snap.strips.is_empty() {
+                    if let Ok(g) = self.publisher.lock() {
+                        if let Some(pub_h) = g.as_ref() {
+                            pub_h.publish_snapshot();
+                        }
+                    }
+                }
+                if rerun_immediately {
+                    self.enqueue_full_sync(false);
+                }
+            }
+        }
+    }
+
+    fn read_all_mute_groups(&self, core: usize, api_get: usize) {
+        for g in 0..MUTE_GROUP_COUNT {
+            let id = TrackId {
+                track_type: MUTE_GROUP_TT,
+                index: g as u16,
+            };
+            if let Ok(v) = call_ctl_get(core, api_get, id, 7, 11, 3)
+                .or_else(|_| call_ctl_get(core, api_get, id, 7, 11, 0))
+            {
+                let muted = v >= 0.5;
+                let _ = self.store.set_mute_group(g as u8, muted);
+            }
+        }
+    }
+
+    fn read_global_controls(&self, core: usize, api_get: usize) {
+        let talk = call_ctl_get(core, api_get, TALK_TRACK, 14, 0, 3)
+            .or_else(|_| call_ctl_get(core, api_get, TALK_TRACK, 14, 0, 0))
+            .ok()
+            .map(|v| v >= 0.5);
+        let talk_preset = call_ctl_get(core, api_get, TALK_TRACK, 14, 1, 0)
+            .or_else(|_| call_ctl_get(core, api_get, TALK_TRACK, 14, 1, 3))
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 7.5)
+            .map(|v| v.round() as u8);
+        let mute_all = call_ctl_get(core, api_get, MUTE_ALL_TRACK, 7, 11, 3)
+            .or_else(|_| call_ctl_get(core, api_get, MUTE_ALL_TRACK, 7, 11, 0))
+            .ok()
+            .map(|v| v >= 0.5);
+        let _ = self.store.update_global(|g| {
+            let mut changed = false;
+            if let Some(t) = talk {
+                if g.talk != t {
+                    g.talk = t;
+                    changed = true;
+                }
+            }
+            if talk_preset.is_some() && g.talk_preset != talk_preset {
+                g.talk_preset = talk_preset;
+                changed = true;
+            }
+            if let Some(ma) = mute_all {
+                if g.mute_all != ma {
+                    g.mute_all = ma;
+                    changed = true;
+                }
+            }
+            changed
+        });
+    }
+
+    fn refresh_scenes(&self, core: usize, api_get_param: usize, emit: bool) {
+        if api_get_param == 0 {
+            return;
+        }
+        let list = read_scene_list(core, api_get_param);
+        let current = read_cur_scene_index(core, api_get_param);
+        if let Some((rev, scenes)) = self.store.set_scenes(ScenesState { list, current }) {
+            if emit {
+                self.emit_scenes_delta(rev, scenes);
+            }
+        }
+    }
+
+    fn refresh_aux_buses(&self, core: usize, api_get: usize, emit: bool) {
+        let strips = self.store.strips_snapshot();
+        let detected = detect_aux_buses(core, api_get, &strips, self.log);
+        if let Some((rev, buses)) = self.store.set_aux_buses(detected) {
+            if emit {
+                self.emit_aux_buses_delta(rev, buses);
+            }
+        }
+    }
+
+    fn refresh_spill_groups(&self, core: usize, api_get_asgn: usize, emit: bool) {
+        if api_get_asgn == 0 {
+            return;
+        }
+        let routes = read_all_routes(core, api_get_asgn);
+        if let Some((rev, stored_routes, maybe_spill)) = self.store.set_routes(routes) {
+            if emit {
+                self.emit_routes_delta(rev, stored_routes);
+                if let Some(spill) = maybe_spill {
+                    self.emit_spill_groups_delta(rev, spill);
+                }
+            }
+        }
+    }
+
+    fn request_custom_layers(&self, core: usize, api_send_msg: usize, view: i32) {
+        if api_send_msg == 0 {
+            return;
+        }
+        match send_ask_custom_layers(core, api_send_msg, view, self.log) {
+            Ok(rc) => {
+                if rc != 0 {
+                    (self.log)(&format!(
+                        "AskForCstmLayersData(Mixer {}) -> rc={rc}",
+                        view + 1
+                    ));
+                }
+            }
+            Err(e) => {
+                (self.log)(&format!(
+                    "AskForCstmLayersData(Mixer {}) skipped: {e}",
+                    view + 1
+                ));
+            }
+        }
+    }
+
+    fn exec_write_op(
+        &self,
+        core: usize,
+        api: [usize; 7],
+        op: &MixerOp,
+    ) -> Result<Vec<StatePatch>, String> {
+        let api_set = api[0];
+        let api_get = api[1];
+        match op {
+            &MixerOp::SetMuteGroup { group, muted } => {
+                if (group as usize) >= MUTE_GROUP_COUNT {
+                    return Err(format!("invalid mute group {group}"));
+                }
+                let id = TrackId {
+                    track_type: MUTE_GROUP_TT,
+                    index: group as u16,
+                };
+                let rc = call_ctl_set_ex(
+                    core,
+                    api_set,
+                    id,
+                    7,
+                    -1,
+                    -1,
+                    11,
+                    0,
+                    if muted { 1.0 } else { 0.0 },
+                );
+                if rc != 0 {
+                    return Err(format!("LV1 host set mute group returned rc={rc}"));
+                }
+                self.store.set_mute_group_force(group, muted)?;
+                return Ok(vec![StatePatch::MuteGroupUpdated { group, muted }]);
+            }
+            MixerOp::ClearAllSolos => {
+                let soloed = self.store.soloed_tracks();
+                for id in soloed {
+                    let _ = call_ctl_set_ex(core, api_set, id, 7, -1, -1, 10, 0, 0.0);
+                }
+                let (_, patches) = self.store.apply_op(&MixerOp::ClearAllSolos)?;
+                return Ok(patches);
+            }
+            &MixerOp::SetTalk { active } => {
+                let rc = call_ctl_set_ex(
+                    core,
+                    api_set,
+                    TALK_TRACK,
+                    14,
+                    -1,
+                    -1,
+                    0,
+                    0,
+                    if active { 1.0 } else { 0.0 },
+                );
+                if rc != 0 {
+                    return Err(format!("LV1 SetTalk failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            &MixerOp::SetTalkPreset { preset } => {
+                let p = preset.min(7);
+                let rc = call_ctl_set_ex(core, api_set, TALK_TRACK, 14, -1, -1, 1, 0, p as f64);
+                if rc != 0 {
+                    return Err(format!("LV1 SetTalkPreset({p}) failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(&MixerOp::SetTalkPreset { preset: p })?;
+                return Ok(patches);
+            }
+            &MixerOp::SetMuteAll { muted } => {
+                let rc = call_ctl_set_ex(
+                    core,
+                    api_set,
+                    MUTE_ALL_TRACK,
+                    7,
+                    -1,
+                    -1,
+                    11,
+                    0,
+                    if muted { 1.0 } else { 0.0 },
+                );
+                if rc != 0 {
+                    return Err(format!("LV1 SetMuteAll failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            &MixerOp::RecallScene { index } => {
+                if api[6] == 0 {
+                    return Err("LV1 SendMixerMessage API unavailable".into());
+                }
+                if is_scene_locked(core, api[5]) {
+                    return Err("LV1 scenes are locked".into());
+                }
+                let rc = send_recall_scene(core, api[6], index);
+                if rc != 0 {
+                    return Err(format!("LV1 RecallScene({index}) failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                if let Ok(mut q) = self.queues.lock() {
+                    q.scenes_dirty = true;
+                    q.spill_dirty = true;
+                }
+                self.enqueue_full_sync(false);
+                return Ok(patches);
+            }
+            MixerOp::StoreScene => {
+                if api[6] == 0 {
+                    return Err("LV1 SendMixerMessage API unavailable".into());
+                }
+                if is_scene_locked(core, api[5]) {
+                    return Err("LV1 scenes are locked".into());
+                }
+                let cur = read_cur_scene_index(core, api[5])
+                    .ok_or_else(|| "No active LV1 scene to store".to_string())?;
+                let rc = send_store_snapshot(core, api[6], cur);
+                if rc != 0 {
+                    return Err(format!("LV1 StoreSnapshot({cur}) failed (rc={rc})"));
+                }
+                if let Ok(mut q) = self.queues.lock() {
+                    q.scenes_dirty = true;
+                }
+                let (_, patches) = self.store.apply_op(&MixerOp::RecallScene { index: cur })?;
+                return Ok(patches);
+            }
+            &MixerOp::SetInternalRoute { src, dst, assigned } => {
+                if api[2] == 0 {
+                    return Err("LV1 SetInternalAsgn API unavailable".into());
+                }
+                let rc = call_route_set(core, api[2], src, dst, assigned);
+                if rc != 0 {
+                    return Err(format!(
+                        "LV1 SetInternalRoute({}:{} -> {}:{}, {}) failed (rc={rc})",
+                        src.track_type, src.index, dst.track_type, dst.index, assigned
+                    ));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                if let Ok(mut q) = self.queues.lock() {
+                    q.spill_dirty = true;
+                }
+                return Ok(patches);
+            }
+            _ => {}
+        }
+
+        let id = op.track().ok_or_else(|| "missing track id".to_string())?;
+        let active_bank = self
+            .store
+            .get_strip(id)
+            .and_then(|s| s.input)
+            .and_then(|i| i.bank)
+            .unwrap_or(0) as i32;
+
+        let rc = match op {
+            &MixerOp::SetFader { db, .. } => {
+                call_ctl_set_ex(core, api_set, id, 7, -1, -1, 0, 3, db.clamp(-144.0, 10.0) as f64)
+            }
+            &MixerOp::SetMute { muted, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                7,
+                -1,
+                -1,
+                11,
+                0,
+                if muted { 1.0 } else { 0.0 },
+            ),
+            &MixerOp::SetSolo { solo, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                7,
+                -1,
+                -1,
+                10,
+                0,
+                if solo { 1.0 } else { 0.0 },
+            ),
+            &MixerOp::SetPan { pan, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                7,
+                -1,
+                -1,
+                6,
+                3,
+                (pan.clamp(-1.0, 1.0) * 45.0) as f64,
+            ),
+            &MixerOp::SetPanWidth { width, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                7,
+                -1,
+                -1,
+                5,
+                3,
+                width.clamp(-1.4, 1.4) as f64,
+            ),
+            &MixerOp::SetPanRotate { rotate, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                7,
+                -1,
+                -1,
+                2,
+                3,
+                rotate.clamp(-45.0, 45.0) as f64,
+            ),
+            MixerOp::SetStripName { name, .. } => {
+                let clean: String = name.trim().chars().take(63).collect();
+                if clean.is_empty() {
+                    return Err("strip name cannot be empty".into());
+                }
+                call_ctl_set_text(core, api_set, id, 8, -1, -1, -1, &clean)
+            }
+            &MixerOp::SetInputFader { db, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                0,
+                -1,
+                -1,
+                8,
+                3,
+                db.clamp(-144.0, 10.0) as f64,
+            ),
+            &MixerOp::SetInputBank { bank, .. } => {
+                call_ctl_set_ex(core, api_set, id, 0, -1, -1, 5, 0, if bank == 0 { 0.0 } else { 1.0 })
+            }
+            &MixerOp::SetPreampGain { leg, db, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                0,
+                active_bank,
+                leg as i32,
+                0,
+                3,
+                db.clamp(-20.0, 80.0) as f64,
+            ),
+            &MixerOp::SetPhantom { leg, enabled, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                0,
+                active_bank,
+                leg as i32,
+                2,
+                0,
+                if enabled { 1.0 } else { 0.0 },
+            ),
+            &MixerOp::SetPolarity { leg, inverted, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                0,
+                -1,
+                leg as i32,
+                7,
+                0,
+                if inverted { 1.0 } else { 0.0 },
+            ),
+            &MixerOp::SetTrim { leg, db, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                0,
+                -1,
+                leg as i32,
+                8,
+                3,
+                db.clamp(-144.0, 10.0) as f64,
+            ),
+            &MixerOp::SetSendOn { aux_index, on, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                5,
+                aux_index as i32,
+                -1,
+                0,
+                0,
+                if on { 1.0 } else { 0.0 },
+            ),
+            &MixerOp::SetSendLevel { aux_index, db, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                5,
+                aux_index as i32,
+                -1,
+                2,
+                3,
+                db.clamp(-144.0, 10.0) as f64,
+            ),
+            &MixerOp::SetSendPan { aux_index, pan, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                5,
+                aux_index as i32,
+                -1,
+                7,
+                3,
+                (pan.clamp(-1.0, 1.0) * 45.0) as f64,
+            ),
+            &MixerOp::SetMatrixInputBypass { slot, bypass, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                13,
+                slot.min(11) as i32,
+                -1,
+                1,
+                0,
+                if bypass { 1.0 } else { 0.0 },
+            ),
+            &MixerOp::SetMatrixInputGain { slot, db, .. } => call_ctl_set_ex(
+                core,
+                api_set,
+                id,
+                13,
+                slot.min(11) as i32,
+                -1,
+                2,
+                3,
+                db.clamp(-144.0, 10.0) as f64,
+            ),
+            MixerOp::SetMuteGroup { .. }
+            | MixerOp::ClearAllSolos
+            | MixerOp::SetTalk { .. }
+            | MixerOp::SetTalkPreset { .. }
+            | MixerOp::SetMuteAll { .. }
+            | MixerOp::RecallScene { .. }
+            | MixerOp::StoreScene
+            | MixerOp::SetInternalRoute { .. } => unreachable!(),
+        };
+        if rc != 0 {
+            return Err(format!("LV1 host set returned rc={rc}"));
+        }
+
+        let aux_buses_now = self.store.aux_buses();
+        // Switching input bank A/B alters which hardware preamp & +48V are active, so re-read full strip.
+        if matches!(op, MixerOp::SetInputBank { .. }) {
+            if let Some(fresh) = read_full_strip(core, api_get, id, &aux_buses_now) {
+                let (_, stored) = self.store.upsert_strip(fresh);
+                return Ok(vec![StatePatch::StripUpdated { strip: stored }]);
+            }
+        }
+
+        if let Ok((_, patches)) = self.store.apply_op(op) {
+            return Ok(patches);
+        }
+        if let Some(strip) = read_full_strip(core, api_get, id, &aux_buses_now) {
+            let (_, stored) = self.store.upsert_strip(strip);
+            return Ok(vec![StatePatch::StripUpdated { strip: stored }]);
+        }
+        Err(format!("strip {}:{} not found in LV1", id.track_type, id.index))
+    }
+
+    /// Parse live changes made directly on the LV1 console (`WMSD_ControllerDisplayUpdate`).
+    pub fn on_display_update(&self, ptr: *const u8) {
+        if !win_safe::is_readable(ptr, CTL_SIZE) {
+            return;
+        }
+        let size = unsafe { std::ptr::read_unaligned(ptr as *const u32) } as usize;
+        if size != CTL_SIZE {
+            return;
+        }
+        let tt = unsafe { std::ptr::read_unaligned(ptr.add(0x2c) as *const i32) };
+        let track = unsafe { std::ptr::read_unaligned(ptr.add(0x30) as *const i32) };
+        let group = unsafe { std::ptr::read_unaligned(ptr.add(0x34) as *const i32) };
+        let sec_type = unsafe { std::ptr::read_unaligned(ptr.add(0x38) as *const i32) };
+        let sec_idx = unsafe { std::ptr::read_unaligned(ptr.add(0x3c) as *const i32) };
+        let cid = unsafe { std::ptr::read_unaligned(ptr.add(0x40) as *const i32) };
+        let mode = unsafe { std::ptr::read_unaligned(ptr.add(0x44) as *const i32) };
+        let value = unsafe { std::ptr::read_unaligned(ptr.add(0x48) as *const f64) };
+
+        if tt < 0 || tt > 255 || track < 0 || track > 255 {
+            return;
+        }
+        let tt_u8 = tt as u8;
+
+        // Forward live WSMixerControl updates to any client subscribed via `WmsdSubscribe`.
+        let sub_mask = self.wmsd_sub_group_mask.load(Ordering::Acquire);
+        if sub_mask != 0 && group >= 0 {
+            let bit = if group < 63 {
+                1u64 << (group as u32)
+            } else {
+                1u64 << 63
+            };
+            if (sub_mask & bit) != 0 {
+                let clean_val = if value.is_finite() { value } else { 0.0 };
+                let mut text = extract_ctl_text(ptr);
+                if mode == 0
+                    && group == 4
+                    && cid == 11
+                    && (0..8).contains(&sec_type)
+                    && (0..=u16::MAX as i32).contains(&sec_idx)
+                    && clean_val.fract().abs() < 1e-6
+                    && (0.0..=256.0).contains(&clean_val)
+                {
+                    let core = self.host.try_lock().ok().map(|h| h.core).unwrap_or(0);
+                    if core != 0 {
+                        let id = TrackId {
+                            track_type: tt_u8,
+                            index: track as u16,
+                        };
+                        if let Some(inst) = resolve_plugin_instance(core, id, sec_type as u8) {
+                            if let Some(live) =
+                                translate_plugin_param_value(inst, sec_idx as u16, clean_val)
+                            {
+                                if !live.is_empty() && !live.eq_ignore_ascii_case("unused") {
+                                    text = live;
+                                }
+                            }
+                        }
+                    }
+                }
+                let entry = WmsdValueEntry {
+                    addr: WmsdAddr {
+                        tt: tt_u8,
+                        track: track as u16,
+                        group,
+                        sec_type,
+                        sec_idx,
+                        cid,
+                    },
+                    mode,
+                    ok: true,
+                    value: clean_val,
+                    text,
+                };
+                self.queue_wmsd_event(entry);
+            }
+        }
+
+        // Mute Groups (tt=13, track=0..7, group=7, cid=11)
+        if tt_u8 == MUTE_GROUP_TT && group == 7 && sec_type == -1 && cid == 11 {
+            if (track as usize) < MUTE_GROUP_COUNT {
+                let muted = value >= 0.5;
+                if let Some((rev, g, m)) = self.store.set_mute_group(track as u8, muted) {
+                    self.emit_mute_group_delta(rev, g, m);
+                }
+            }
+            return;
+        }
+
+        // Talkback (tt=8, track=0, group=14, cid=0 talk / cid=1 preset)
+        if tt_u8 == TALK_TRACK.track_type && track == 0 && group == 14 && sec_type == -1 {
+            if cid == 0 {
+                let active = value >= 0.5;
+                if let Some((rev, global)) = self.store.update_global(|g| {
+                    if g.talk != active {
+                        g.talk = active;
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    self.emit_global_delta(rev, global);
+                }
+            } else if cid == 1 && value.is_finite() && (0.0..=7.5).contains(&value) {
+                let preset = Some(value.round() as u8);
+                if let Some((rev, global)) = self.store.update_global(|g| {
+                    if g.talk_preset != preset {
+                        g.talk_preset = preset;
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    self.emit_global_delta(rev, global);
+                }
+            }
+            return;
+        }
+
+        // Mute All Outputs (tt=16, track=1, group=7, cid=11)
+        if tt_u8 == MUTE_ALL_TRACK.track_type
+            && track == MUTE_ALL_TRACK.index as i32
+            && group == 7
+            && sec_type == -1
+            && cid == 11
+        {
+            let muted = value >= 0.5;
+            if let Some((rev, global)) = self.store.update_global(|g| {
+                if g.mute_all != muted {
+                    g.mute_all = muted;
+                    true
+                } else {
+                    false
+                }
+            }) {
+                self.emit_global_delta(rev, global);
+            }
+            return;
+        }
+
+        if !STRIP_TRACK_TYPES.contains(&tt_u8) {
+            return;
+        }
+        let id = TrackId {
+            track_type: tt_u8,
+            index: track as u16,
+        };
+
+        // Input section & Mix Buss mode updates (group=0: bank, preamp, 48V, polarity, trim/input-fader, mix-buss)
+        if group == 0 && matches!(cid, 0 | 2 | 5 | 7 | 8 | 21) {
+            if let Ok(mut q) = self.queues.lock() {
+                if q.refresh_strip.len() < 64 && !q.refresh_strip.contains(&id) {
+                    q.refresh_strip.push_back(id);
+                }
+            }
+            return;
+        }
+
+        // Matrix 12-source input controls (tt=6, group=13, sec_type=0..11, cid=1 bypass / cid=2 gain dB)
+        if tt_u8 == 6 && group == 13 && (0..12).contains(&sec_type) && matches!(cid, 1 | 2) {
+            let slot = sec_type as u8;
+            if cid == 1 {
+                let bypass = value >= 0.5;
+                if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                    if let Some(mi) = s.matrix_inputs.iter_mut().find(|m| m.slot == slot) {
+                        if mi.bypass != bypass {
+                            mi.bypass = bypass;
+                            return true;
+                        }
+                        false
+                    } else {
+                        s.matrix_inputs.push(MatrixInputState {
+                            slot,
+                            bypass,
+                            gain_db: 0.0,
+                        });
+                        s.matrix_inputs.sort_by_key(|m| m.slot);
+                        true
+                    }
+                }) {
+                    self.emit_strip_delta(rev, updated);
+                }
+            } else {
+                let text = extract_ctl_text(ptr);
+                if let Some(db) = parse_display_db(&text) {
+                    if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                        if let Some(mi) = s.matrix_inputs.iter_mut().find(|m| m.slot == slot) {
+                            if (mi.gain_db - db).abs() > 0.05 {
+                                mi.gain_db = db;
+                                return true;
+                            }
+                            false
+                        } else {
+                            s.matrix_inputs.push(MatrixInputState {
+                                slot,
+                                bypass: false,
+                                gain_db: db,
+                            });
+                            s.matrix_inputs.sort_by_key(|m| m.slot);
+                            true
+                        }
+                    }) {
+                        self.emit_strip_delta(rev, updated);
+                    }
+                } else if let Ok(mut q) = self.queues.lock() {
+                    if q.refresh_strip.len() < 64 && !q.refresh_strip.contains(&id) {
+                        q.refresh_strip.push_back(id);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Aux Sends (group=5, sec_type = combined aux index): cid=0 On, cid=2 Level, cid=7 Pan
+        if group == 5 && sec_type >= 0 && sec_type < 64 {
+            let aux_idx = sec_type as u16;
+            match cid {
+                0 => {
+                    let on = value >= 0.5;
+                    if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                        if let Some(send) = s.sends.iter_mut().find(|x| x.aux_index == aux_idx) {
+                            if send.on != on {
+                                send.on = on;
+                                return true;
+                            }
+                            false
+                        } else {
+                            s.sends.push(SendState {
+                                aux_index: aux_idx,
+                                on,
+                                level_db: -144.0,
+                                pan: None,
+                                src: None,
+                            });
+                            s.sends.sort_by_key(|x| x.aux_index);
+                            true
+                        }
+                    }) {
+                        self.emit_strip_delta(rev, updated);
+                    }
+                }
+                2 | 3 => {
+                    let text = extract_ctl_text(ptr);
+                    if let Some(db) = parse_display_db(&text) {
+                        if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                            if let Some(send) = s.sends.iter_mut().find(|x| x.aux_index == aux_idx)
+                            {
+                                if (send.level_db - db).abs() > 0.05 {
+                                    send.level_db = db;
+                                    return true;
+                                }
+                                false
+                            } else {
+                                s.sends.push(SendState {
+                                    aux_index: aux_idx,
+                                    on: false,
+                                    level_db: db,
+                                    pan: None,
+                                    src: None,
+                                });
+                                s.sends.sort_by_key(|x| x.aux_index);
+                                true
+                            }
+                        }) {
+                            self.emit_strip_delta(rev, updated);
+                        }
+                    } else if let Ok(mut q) = self.queues.lock() {
+                        if q.refresh_send.len() < 128 && !q.refresh_send.contains(&(id, aux_idx)) {
+                            q.refresh_send.push_back((id, aux_idx));
+                        }
+                    }
+                }
+                7 | 8 => {
+                    if let Ok(mut q) = self.queues.lock() {
+                        if q.refresh_send.len() < 128 && !q.refresh_send.contains(&(id, aux_idx)) {
+                            q.refresh_send.push_back((id, aux_idx));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if sec_type != -1 {
+            return;
+        }
+
+        let text = extract_ctl_text(ptr);
+
+        match (group, cid) {
+            (8, -1) if !text.is_empty() => {
+                if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                    if s.name != text {
+                        s.name = text.clone();
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    self.emit_strip_delta(rev, updated);
+                }
+            }
+            (18, -1) if value.is_finite() => {
+                let color_idx = (value.round() as i32).rem_euclid(32) as u8;
+                if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                    if s.color_index != color_idx {
+                        s.color_index = color_idx;
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    self.emit_strip_delta(rev, updated);
+                }
+            }
+            (7, 1) => {
+                if let Some(db) = parse_display_db(&text) {
+                    if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                        if (s.fader_db - db).abs() > 0.05 {
+                            s.fader_db = db;
+                            true
+                        } else {
+                            false
+                        }
+                    }) {
+                        self.emit_strip_delta(rev, updated);
+                    }
+                }
+            }
+            (7, 11) => {
+                let muted = value >= 0.5;
+                if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                    if s.mute != muted {
+                        s.mute = muted;
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    self.emit_strip_delta(rev, updated);
+                }
+            }
+            (7, 10) => {
+                let solo = value >= 0.5;
+                if let Some((rev, updated)) = self.store.mutate_strip(id, |s| {
+                    if s.solo != solo {
+                        s.solo = solo;
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    self.emit_strip_delta(rev, updated);
+                }
+            }
+            (7, 2) | (7, 5) | (7, 6) => {
+                if let Ok(mut q) = self.queues.lock() {
+                    if q.refresh_pan.len() < 64 && !q.refresh_pan.contains(&id) {
+                        q.refresh_pan.push_back(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Read real-time linear peak and clip flags from LV1's `WSMixerParamMeterInfoBatch` (`0x1b7a`).
+    pub fn on_meters_batch(&self, param_ptr: *const u8) {
+        let tracks_to_read: Vec<TrackId> = {
+            let Ok(mut q) = self.queues.lock() else { return };
+            if q.registered_meters.is_empty() {
+                return;
+            }
+            let now = Instant::now();
+            if now.duration_since(q.last_meter_scan) < METER_SEND_INTERVAL {
+                return;
+            }
+            q.last_meter_scan = now;
+            q.registered_meters.iter().copied().collect()
+        };
+
+        if !win_safe::is_readable(param_ptr, 0x35 + 8) {
+            return;
+        }
+        let tbl_addr = unsafe { std::ptr::read_unaligned(param_ptr.add(0x35) as *const usize) };
+        let tbl = tbl_addr as *const u8;
+        if tbl_addr == 0 || !win_safe::is_readable(tbl, METER_TABLE_INDEX_OFFSET + 0x100) {
+            return;
+        }
+
+        let mut samples = Vec::with_capacity(tracks_to_read.len());
+        for id in tracks_to_read {
+            if let Some(entry) = find_meter_entry(tbl, id.track_type as u32, id.index as u32) {
+                let (db_l, clip_l) = read_meter_slot(entry, 16);
+                let (db_r, clip_r) = read_meter_slot(entry, 17);
+                let (in_l, in_clip_l) = read_meter_slot(entry, 0);
+                let (in_r, in_clip_r) = read_meter_slot(entry, 1);
+                let gate_gr = read_gr_meter_slot(entry, 33);
+                let comp_gr = read_gr_meter_slot(entry, 35);
+                let lim_gr = read_gr_meter_slot(entry, 36);
+                let comb_gr = read_gr_meter_slot(entry, 37);
+                let automix_gr = read_gr_meter_slot(entry, 39);
+                samples.push(MeterExtSample {
+                    track: id,
+                    db_l,
+                    db_r,
+                    clip_l,
+                    clip_r,
+                    in_l,
+                    in_r,
+                    in_clip_l,
+                    in_clip_r,
+                    gate_gr,
+                    comp_gr,
+                    lim_gr,
+                    comb_gr,
+                    automix_gr,
+                });
+            }
+        }
+        if !samples.is_empty() {
+            self.store.update_ext_meters(&samples);
+        }
+    }
+
+    fn queue_wmsd_event(&self, entry: WmsdValueEntry) {
+        let flush_now = if let Ok(mut guard) = self.pending_wmsd_events.lock() {
+            let (buf, last_flush) = &mut *guard;
+            if let Some(existing) = buf
+                .iter_mut()
+                .find(|e| e.addr == entry.addr && e.mode == entry.mode)
+            {
+                *existing = entry;
+            } else if buf.len() < MAX_WMSD_BATCH {
+                buf.push(entry);
+            }
+            if last_flush.elapsed() >= Duration::from_millis(16) {
+                *last_flush = Instant::now();
+                Some(std::mem::take(buf))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(events) = flush_now {
+            if !events.is_empty() {
+                let sink = self.wmsd_change_sink.lock().ok().and_then(|g| g.clone());
+                if let Some(cb) = sink {
+                    cb(events);
+                }
+            }
+        }
+    }
+
+    fn flush_wmsd_events(&self) {
+        let events = {
+            let Ok(mut guard) = self.pending_wmsd_events.lock() else {
+                return;
+            };
+            if guard.0.is_empty() {
+                return;
+            }
+            guard.1 = Instant::now();
+            std::mem::take(&mut guard.0)
+        };
+        let sink = self
+            .wmsd_change_sink
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(cb) = sink {
+            cb(events);
+        }
+    }
+
+    fn emit_strip_delta(&self, rev: u64, strip: StripState) {
+        if let Ok(g) = self.publisher.lock() {
+            if let Some(pub_h) = g.as_ref() {
+                pub_h.publish_strip_delta(rev, strip);
+            }
+        }
+    }
+
+    fn emit_mute_group_delta(&self, rev: u64, group: u8, muted: bool) {
+        if let Ok(g) = self.publisher.lock() {
+            if let Some(pub_h) = g.as_ref() {
+                pub_h.publish_mute_group_delta(rev, group, muted);
+            }
+        }
+    }
+
+    fn emit_global_delta(&self, rev: u64, global: GlobalControlsState) {
+        if let Ok(g) = self.publisher.lock() {
+            if let Some(pub_h) = g.as_ref() {
+                pub_h.publish_global_delta(rev, global);
+            }
+        }
+    }
+
+    fn emit_scenes_delta(&self, rev: u64, scenes: ScenesState) {
+        if let Ok(g) = self.publisher.lock() {
+            if let Some(pub_h) = g.as_ref() {
+                pub_h.publish_scenes_delta(rev, scenes);
+            }
+        }
+    }
+
+    fn emit_custom_layouts_delta(&self, rev: u64, custom_layouts: CustomLayoutsState) {
+        if let Ok(g) = self.publisher.lock() {
+            if let Some(pub_h) = g.as_ref() {
+                pub_h.publish_custom_layouts_delta(rev, custom_layouts);
+            }
+        }
+    }
+
+    fn emit_spill_groups_delta(&self, rev: u64, spill_groups: Vec<SpillGroup>) {
+        if let Ok(g) = self.publisher.lock() {
+            if let Some(pub_h) = g.as_ref() {
+                pub_h.publish_spill_groups_delta(rev, spill_groups);
+            }
+        }
+    }
+
+    fn emit_aux_buses_delta(&self, rev: u64, aux_buses: Vec<AuxBusInfo>) {
+        if let Ok(g) = self.publisher.lock() {
+            if let Some(pub_h) = g.as_ref() {
+                pub_h.publish_aux_buses_delta(rev, aux_buses);
+            }
+        }
+    }
+
+    fn emit_routes_delta(&self, rev: u64, routes: Vec<InternalRoute>) {
+        if let Ok(g) = self.publisher.lock() {
+            if let Some(pub_h) = g.as_ref() {
+                pub_h.publish_routes_delta(rev, routes);
+            }
+        }
+    }
+}
+
+impl MixerBackend for Lv1Bridge {
+    fn apply_op(&self, op: &MixerOp) -> Result<Vec<StatePatch>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_ops.len() >= 128 {
+                return Err("LV1 command queue busy".into());
+            }
+            q.pending_ops.push_back(PendingOp {
+                op: op.clone(),
+                reply: tx,
+            });
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "timed out waiting for LV1 driver callback".to_string())?
+    }
+
+    fn set_meter_subscriptions(&self, tracks: &[TrackId]) {
+        if let Ok(mut q) = self.queues.lock() {
+            let next: BTreeSet<TrackId> = tracks.iter().copied().take(128).collect();
+            if next != q.desired_meters {
+                q.desired_meters = next;
+                q.meters_dirty = true;
+            }
+        }
+    }
+
+    fn request_resync(&self) {
+        self.enqueue_full_sync(true);
+    }
+
+    fn wmsd_batch_get(&self, items: &[WmsdQueryItem]) -> Result<Vec<WmsdValueEntry>, String> {
+        let count = items.len().min(MAX_WMSD_BATCH);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD query queue busy".into());
+            }
+            q.pending_wmsd.push_back(PendingWmsdReq::BatchGet {
+                items: items[..count].to_vec(),
+                reply: tx,
+            });
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "timed out waiting for LV1 WMSD batch get".to_string())?
+    }
+
+    fn wmsd_batch_get_props(&self, addrs: &[WmsdAddr]) -> Result<Vec<WmsdPropsEntry>, String> {
+        let count = addrs.len().min(MAX_WMSD_BATCH);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD query queue busy".into());
+            }
+            q.pending_wmsd.push_back(PendingWmsdReq::BatchGetProps {
+                addrs: addrs[..count].to_vec(),
+                reply: tx,
+            });
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "timed out waiting for LV1 WMSD batch props".to_string())?
+    }
+
+    fn wmsd_enum_plugin_params(
+        &self,
+        track: TrackId,
+        slot: u8,
+    ) -> Result<WmsdPluginParamsSnapshot, String> {
+        if slot >= 8 {
+            return Err(format!("invalid plugin rack slot {slot}"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD query queue busy".into());
+            }
+            q.pending_wmsd.push_back(PendingWmsdReq::EnumPluginParams {
+                track,
+                slot,
+                reply: tx,
+            });
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "timed out waiting for LV1 plugin param enumeration".to_string())?
+    }
+
+    fn wmsd_get_plugin_presets(
+        &self,
+        track: TrackId,
+        slot: u8,
+    ) -> Result<PluginPresetState, String> {
+        if slot >= 8 {
+            return Err(format!("invalid plugin rack slot {slot}"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD query queue busy".into());
+            }
+            q.pending_wmsd.push_back(PendingWmsdReq::GetPluginPresets {
+                track,
+                slot,
+                reply: tx,
+            });
+        }
+        rx.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "timed out waiting for LV1 plugin presets".to_string())?
+    }
+
+    fn wmsd_get_plugin_disabled_params(
+        &self,
+        track: TrackId,
+        slot: u8,
+    ) -> Result<(bool, Vec<String>, BTreeMap<String, i16>), String> {
+        if slot >= 8 {
+            return Err(format!("invalid plugin rack slot {slot}"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD query queue busy".into());
+            }
+            q.pending_wmsd
+                .push_back(PendingWmsdReq::GetPluginDisabledParams {
+                    track,
+                    slot,
+                    reply: tx,
+                });
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "timed out waiting for LV1 plugin disabled params".to_string())?
+    }
+
+    fn wmsd_plugin_preset_action(
+        &self,
+        track: TrackId,
+        slot: u8,
+        action: PluginPresetAction,
+    ) -> Result<PluginPresetState, String> {
+        if slot >= 8 {
+            return Err(format!("invalid plugin rack slot {slot}"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD write queue busy".into());
+            }
+            q.pending_wmsd.push_back(PendingWmsdReq::PluginPresetAction {
+                track,
+                slot,
+                action,
+                reply: tx,
+            });
+        }
+        rx.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "timed out waiting for LV1 plugin preset action".to_string())?
+    }
+
+    fn wmsd_set(
+        &self,
+        addr: &WmsdAddr,
+        mode: i32,
+        value: Option<f64>,
+        text: Option<&str>,
+    ) -> Result<WmsdValueEntry, String> {
+        if !is_wmsd_write_allowed(addr) {
+            return Err(format!(
+                "WMSD write rejected by server guard (group={}, cid={})",
+                addr.group, addr.cid
+            ));
+        }
+        if let Some(v) = value {
+            if !v.is_finite() {
+                return Err("WMSD write rejected: non-finite value".into());
+            }
+        }
+        if value.is_none() && text.is_none() {
+            return Err("WMSD write requires either value or text".into());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD write queue busy".into());
+            }
+            q.pending_wmsd.push_back(PendingWmsdReq::Set {
+                addr: *addr,
+                mode,
+                value,
+                text: text.map(|s| s.to_string()),
+                reply: tx,
+            });
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "timed out waiting for LV1 WMSD set".to_string())?
+    }
+
+    fn set_wmsd_subscriptions(&self, subs: &[WmsdSubscription]) {
+        let mut mask = 0u64;
+        for sub in subs {
+            for &g in &sub.groups {
+                if g >= 0 {
+                    let bit = if g < 63 { 1u64 << (g as u32) } else { 1u64 << 63 };
+                    mask |= bit;
+                }
+            }
+        }
+        self.wmsd_sub_group_mask.store(mask, Ordering::Release);
+        if mask == 0 {
+            if let Ok(mut guard) = self.pending_wmsd_events.lock() {
+                guard.0.clear();
+            }
+        }
+    }
+
+    fn set_wmsd_change_sink(&self, sink: WmsdChangeSink) {
+        if let Ok(mut g) = self.wmsd_change_sink.lock() {
+            *g = Some(sink);
+        }
+    }
+}
+
+
+/// Enumerate all active automated parameters (`sec_idx = 0..256`, stop after 4 consecutive misses)
+/// for one plugin rack slot (`group=4, sec_type=slot, cid=11`), plus slot name (`cid=6`) & subcomp (`cid=1`).
+fn exec_wmsd_enum_plugin_params(
+    core: usize,
+    api_get: usize,
+    track: TrackId,
+    slot: u8,
+) -> Result<WmsdPluginParamsSnapshot, String> {
+    if slot >= 8 {
+        return Err(format!("invalid plugin rack slot {slot}"));
+    }
+    let slot_i = slot as i32;
+    let name_entry = call_ctl_get_value_entry(
+        core,
+        api_get,
+        WmsdAddr {
+            tt: track.track_type,
+            track: track.index,
+            group: 4,
+            sec_type: slot_i,
+            sec_idx: -1,
+            cid: 6,
+        },
+        0,
+    );
+    let plugin_name = if !name_entry.text.is_empty() {
+        name_entry.text
+    } else {
+        call_ctl_get_value_entry(
+            core,
+            api_get,
+            WmsdAddr {
+                tt: track.track_type,
+                track: track.index,
+                group: 4,
+                sec_type: slot_i,
+                sec_idx: -1,
+                cid: 0,
+            },
+            0,
+        )
+        .text
+    };
+    let subcomp = call_ctl_get_value_entry(
+        core,
+        api_get,
+        WmsdAddr {
+            tt: track.track_type,
+            track: track.index,
+            group: 4,
+            sec_type: slot_i,
+            sec_idx: -1,
+            cid: 1,
+        },
+        0,
+    )
+    .text;
+
+    let plugin_inst = resolve_plugin_instance(core, track, slot);
+
+    let mut params = Vec::new();
+    let mut misses = 0u32;
+    for param_idx in 0..MAX_WMSD_BATCH as u16 {
+        let addr = WmsdAddr {
+            tt: track.track_type,
+            track: track.index,
+            group: 4,
+            sec_type: slot_i,
+            sec_idx: param_idx as i32,
+            cid: 11,
+        };
+        let val_entry = call_ctl_get_value_entry(core, api_get, addr, 0);
+        let props_entry = call_ctl_get_props_entry(core, api_get, addr);
+        if !is_valid_plugin_param(&val_entry, &props_entry) {
+            misses += 1;
+            if misses >= 4 {
+                break;
+            }
+            continue;
+        }
+        misses = 0;
+        let options = if (2..=256).contains(&props_entry.num_steps) {
+            plugin_inst
+                .map(|inst| enumerate_plugin_param_options(inst, param_idx, props_entry.num_steps))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let display = if !options.is_empty() {
+            options
+                .iter()
+                .find(|opt| (opt.value - val_entry.value).abs() < 0.5)
+                .map(|opt| opt.label.clone())
+                .unwrap_or(val_entry.text)
+        } else {
+            val_entry.text
+        };
+        params.push(PluginParamEntry {
+            param_idx,
+            name: props_entry.name,
+            value: val_entry.value,
+            display,
+            min: props_entry.min,
+            max: props_entry.max,
+            step: props_entry.step,
+            flags: props_entry.flags,
+            num_steps: props_entry.num_steps,
+            options,
+        });
+    }
+
+    let (dis_supported, disabled_params, param_sub_seq) = plugin_inst
+        .map(read_plugin_disabled_params)
+        .unwrap_or((false, Vec::new(), BTreeMap::new()));
+    crate::log_line(&format!(
+        "Plugin params enum: {} ({}) track={}:{} slot={} params={} disabled_supported={} disabled_count={} subseq_count={}",
+        plugin_name,
+        subcomp,
+        track.track_type,
+        track.index,
+        slot,
+        params.len(),
+        dis_supported,
+        disabled_params.len(),
+        param_sub_seq.len()
+    ));
+
+    Ok(WmsdPluginParamsSnapshot {
+        plugin_name,
+        subcomp,
+        params,
+        disabled_params,
+        param_sub_seq,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::native_abi::finalize_plugin_param_options;
+
+    #[test]
+    fn rejects_lv1_out_of_range_plugin_param_ghosts() {
+        let addr = WmsdAddr {
+            tt: 3,
+            track: 0,
+            group: 4,
+            sec_type: 2,
+            sec_idx: 60,
+            cid: 11,
+        };
+        let empty_props = WmsdPropsEntry {
+            addr,
+            ok: false,
+            name: String::new(),
+            min: 0.0,
+            max: 0.0,
+            step: 0.0,
+            flags: 0,
+            num_steps: 0,
+        };
+        let ghost_neg1 = WmsdValueEntry {
+            addr,
+            mode: 0,
+            ok: true,
+            value: -1.0,
+            text: String::new(),
+        };
+        let ghost_zero = WmsdValueEntry {
+            value: 0.0,
+            ..ghost_neg1.clone()
+        };
+        assert!(!is_valid_plugin_param(&ghost_neg1, &empty_props));
+        assert!(!is_valid_plugin_param(&ghost_zero, &empty_props));
+
+        let real_display = WmsdValueEntry {
+            addr,
+            mode: 0,
+            ok: true,
+            value: 220.0,
+            text: "92".into(),
+        };
+        let real_props = WmsdPropsEntry {
+            addr,
+            ok: true,
+            name: "Band1 Frq-L".into(),
+            min: 16.0,
+            max: 21357.0,
+            step: 1.0,
+            flags: 0,
+            num_steps: 0,
+        };
+        assert!(is_valid_plugin_param(&real_display, &real_props));
+        assert!(is_valid_plugin_param(&ghost_neg1, &real_props));
+        assert!(is_valid_plugin_param(&real_display, &empty_props));
+    }
+
+    #[test]
+    fn finalize_plugin_param_options_strips_unused_and_clamped_tail() {
+        // Simulates GTRAmp Cabinet 1 (Unused tail) and Microphone 1 (clamped duplicate tail).
+        let cab_raw = vec![
+            (0.0, "4_12inchVintage".into()),
+            (1.0, "4_10InchOpenBack".into()),
+            (2.0, "Neil Citron".into()),
+            (3.0, "Unused".into()),
+            (4.0, "Unused".into()),
+            (5.0, "".into()),
+        ];
+        let cab_opts = finalize_plugin_param_options(cab_raw);
+        assert_eq!(cab_opts.len(), 3);
+        assert_eq!(cab_opts[2].value, 2.0);
+        assert_eq!(cab_opts[2].label, "Neil Citron");
+
+        let mic_raw = vec![
+            (0.0, "Dyn409_OffAxis".into()),
+            (1.0, "Dyn57_OnAxis".into()),
+            (2.0, "Cond87_Room".into()),
+            (3.0, "Cond87_Room".into()),
+            (4.0, "Cond87_Room".into()),
+        ];
+        let mic_opts = finalize_plugin_param_options(mic_raw);
+        assert_eq!(mic_opts.len(), 3);
+        assert_eq!(mic_opts[2].value, 2.0);
+        assert_eq!(mic_opts[2].label, "Cond87_Room");
+    }
+}
+
