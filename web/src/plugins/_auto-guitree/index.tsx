@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useZipAssetsVersion } from '../../lv1Skin';
 import {
   WavesGUITreeRenderer,
   findPluginBundleByName,
@@ -35,6 +36,7 @@ export const AutoGuiTreePanel: React.FC<AutoGuiTreePanelProps> = ({
   customWidgets,
   onSwitchViewMode,
 }) => {
+  const zipVersion = useZipAssetsVersion();
   const hookRes = usePluginParams(paramsOverride ? null : store, track, slot);
   const storeVersion = useWmsdStoreVersion(store);
   const params = paramsOverride ?? hookRes.data?.params ?? [];
@@ -47,10 +49,10 @@ export const AutoGuiTreePanel: React.FC<AutoGuiTreePanelProps> = ({
     setXmlFailed(false);
   }, [effectiveName, effectiveSubcomp, track.track_type, track.index, slot]);
 
-  const bundleEntry = useMemo(
-    () => findPluginBundleByName(effectiveName, effectiveSubcomp),
-    [effectiveName, effectiveSubcomp],
-  );
+  const bundleEntry = useMemo(() => {
+    void zipVersion;
+    return findPluginBundleByName(effectiveName, effectiveSubcomp);
+  }, [effectiveName, effectiveSubcomp, zipVersion]);
 
   const binding = useMemo(() => {
     void storeVersion;

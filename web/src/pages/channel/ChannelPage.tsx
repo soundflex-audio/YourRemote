@@ -163,7 +163,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
   requestedPlugin,
   onPluginSlotChange,
 }) => {
-  useZipAssetsVersion();
+  const zipVersion = useZipAssetsVersion();
   const wmsdVersion = useWmsdStoreVersion(wmsdStore);
   const isMobile = useIsMobileViewport();
 
@@ -222,7 +222,19 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     };
   }, [rawDocs.loaded, rawDocs.guiXml]);
 
+  const currentIdx = useMemo(() => {
+    if (strips.length === 0) return -1;
+    if (!selectedTrack) return 0;
+    const key = trackKey(selectedTrack);
+    const hit = strips.findIndex((s) => trackKey(s.id) === key);
+    return hit >= 0 ? hit : 0;
+  }, [strips, selectedTrack]);
+
+  const strip = currentIdx >= 0 ? strips[currentIdx] : null;
+  const hasDesktopStage = Boolean(strip) && !isMobile && !rawDocs.failed;
+
   useLayoutEffect(() => {
+    if (!hasDesktopStage) return;
     const el = stageRef.current;
     if (!el) return;
     const measureNow = () => {
@@ -249,17 +261,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [isMobile, rawDocs.failed]);
-
-  const currentIdx = useMemo(() => {
-    if (strips.length === 0) return -1;
-    if (!selectedTrack) return 0;
-    const key = trackKey(selectedTrack);
-    const hit = strips.findIndex((s) => trackKey(s.id) === key);
-    return hit >= 0 ? hit : 0;
-  }, [strips, selectedTrack]);
-
-  const strip = currentIdx >= 0 ? strips[currentIdx] : null;
+  }, [hasDesktopStage]);
   const currentKey = strip ? trackKey(strip.id) : '';
   const subComp = strip ? trackToEmoTrackSubComp(strip.id) : 'MCCH';
   const isStereo = (strip?.channels ?? 1) >= 2;
@@ -271,6 +273,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
 
   // Sync requested plugin jump from Overview/Mixer or reset inline plugin view on manual track switch
   const lastHandledReqSeqRef = useRef<number>(-1);
+  const pendingReqSlotRef = useRef<number | null>(null);
   const prevTrackKeyRef = useRef<string>(currentKey);
   useEffect(() => {
     const trackChanged = prevTrackKeyRef.current !== currentKey;
@@ -282,6 +285,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
       trackKey(requestedPlugin.track) === currentKey
     ) {
       lastHandledReqSeqRef.current = requestedPlugin.seq;
+      pendingReqSlotRef.current = requestedPlugin.slot;
       setSelectedPluginSlot(requestedPlugin.slot);
       setMobileSection('dsp');
       setOutputListOpen(false);
@@ -291,6 +295,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     }
 
     if (trackChanged) {
+      pendingReqSlotRef.current = null;
       setSelectedPluginSlot(null);
       setOutputListOpen(false);
       setInputListOpen(false);
@@ -307,6 +312,10 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     ) {
       return;
     }
+    if (pendingReqSlotRef.current !== null && selectedPluginSlot !== pendingReqSlotRef.current) {
+      return;
+    }
+    pendingReqSlotRef.current = null;
     onPluginSlotChange?.(selectedPluginSlot);
   }, [strip, currentKey, requestedPlugin, selectedPluginSlot, onPluginSlotChange]);
 
@@ -443,6 +452,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
   );
 
   const inlineResolved = useMemo(() => {
+    void zipVersion;
     if (selectedPluginSlot === null) return null;
     const resolvedName = inlineParamRes.data?.pluginName || activeRackSlot?.name || '';
     if (!resolvedName && !activeRackSlot?.populated) return null;
@@ -451,7 +461,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
       inlineParamRes.data?.subcomp || activeRackSlot?.subcomp || '',
       activeRackSlot?.role ?? 0,
     );
-  }, [selectedPluginSlot, activeRackSlot, inlineParamRes.data]);
+  }, [selectedPluginSlot, activeRackSlot, inlineParamRes.data, zipVersion]);
 
   useEffect(() => {
     if (!inlineResolved) return;

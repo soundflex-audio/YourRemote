@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { runSessionAssetPreload, type PreloadProgress } from './assetPreloader';
+import { ChannelMenu } from './components/ChannelMenu';
 import { ChannelStrip, EmptyChannelSlot } from './components/ChannelStrip';
 import { LayerPanel } from './components/LayerPanel';
 import { getContrastText, getLv1PaletteColor } from './faderCurve';
@@ -162,10 +164,7 @@ export function App() {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [mode, setMode] = useState<TransportMode>('disconnected');
   const [rttMs, setRttMs] = useState<number | null>(null);
-  const [rev, setRev] = useState<number>(0);
-  const [meterFps, setMeterFps] = useState<number>(0);
   const [meterStale, setMeterStale] = useState<boolean>(false);
-  const [droppedPackets, setDroppedPackets] = useState<number>(0);
   const [stripsMap, setStripsMap] = useState<Map<string, StripState>>(() => new Map());
   const [muteGroups, setMuteGroups] = useState<boolean[]>(() => Array(8).fill(false));
   const [globalControls, setGlobalControls] = useState<GlobalControlsState>({
@@ -240,27 +239,21 @@ export function App() {
   );
   const [channelExtMeterTracks, setChannelExtMeterTracks] = useState<TrackId[]>([]);
 
-  const [channelMenuOpen, setChannelMenuOpen] = useState<boolean>(false);
-  const [scenesMenuOpen, setScenesMenuOpen] = useState<boolean>(false);
-  const [talkPresetOpen, setTalkPresetOpen] = useState<boolean>(false);
   const [pendingTracks, setPendingTracks] = useState<Set<string>>(() => new Set());
   const [clockText, setClockText] = useState<string>(() => formatClock(new Date()));
   const [winSize, setWinSize] = useState<{ w: number; h: number }>(readWindowSize);
   const [portraitMode, setPortraitMode] = useState<'vertical' | 'horizontal'>('vertical');
   const [layerDrawerOpen, setLayerDrawerOpen] = useState<boolean>(false);
   const [viewportBox, setViewportBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [shellEl, setShellEl] = useState<HTMLDivElement | null>(null);
 
   const mixerViewportRef = useRef<HTMLDivElement | null>(null);
-  const channelPillRef = useRef<HTMLDivElement | null>(null);
-  const scenesPillRef = useRef<HTMLDivElement | null>(null);
-  const talkGroupRef = useRef<HTMLDivElement | null>(null);
   const transportRef = useRef<YourRemoteTransport | null>(null);
   const pendingCmdMap = useRef<Map<number, string>>(new Map());
   const stripMeterListenersRef = useRef<Map<string, (m: MeterReading) => void>>(new Map());
   const miniMeterListenersRef = useRef<Map<string, Map<string, (m: MeterReading) => void>>>(
     new Map(),
   );
-  const meterFramesSecRef = useRef<number>(0);
   const lastMeterAtRef = useRef<number>(0);
 
   const activeMixer: MixerViewId =
@@ -285,51 +278,6 @@ export function App() {
     },
     [activeMixer],
   );
-
-  // Close Channel / Scenes / Talk Preset popovers on outside click or Escape
-  useEffect(() => {
-    if (!channelMenuOpen && !scenesMenuOpen && !talkPresetOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (
-        channelMenuOpen &&
-        channelPillRef.current &&
-        target &&
-        !channelPillRef.current.contains(target)
-      ) {
-        setChannelMenuOpen(false);
-      }
-      if (
-        scenesMenuOpen &&
-        scenesPillRef.current &&
-        target &&
-        !scenesPillRef.current.contains(target)
-      ) {
-        setScenesMenuOpen(false);
-      }
-      if (
-        talkPresetOpen &&
-        talkGroupRef.current &&
-        target &&
-        !talkGroupRef.current.contains(target)
-      ) {
-        setTalkPresetOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setChannelMenuOpen(false);
-        setScenesMenuOpen(false);
-        setTalkPresetOpen(false);
-      }
-    };
-    window.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [channelMenuOpen, scenesMenuOpen, talkPresetOpen]);
 
   const [preloadProgress, setPreloadProgress] = useState<PreloadProgress | null>(null);
   const [preloadDismissed, setPreloadDismissed] = useState<boolean>(false);
@@ -438,10 +386,7 @@ export function App() {
         setMode(m);
       },
       onReliableMsg: (msg) => {
-        if (msg.type === 'hello') {
-          setRev(msg.rev);
-        } else if (msg.type === 'snapshot') {
-          setRev(msg.rev);
+        if (msg.type === 'snapshot') {
           const next = new Map<string, StripState>();
           for (const s of msg.strips) {
             next.set(trackKey(s.id), s);
@@ -469,7 +414,6 @@ export function App() {
             setRoutes(msg.routes);
           }
         } else if (msg.type === 'delta') {
-          setRev(msg.rev);
           const patch = msg.patch;
           if (patch.kind === 'strip_updated') {
             const updated = patch.strip;
@@ -503,7 +447,6 @@ export function App() {
             setRoutes(patch.routes);
           }
         } else if (msg.type === 'ack') {
-          setRev(msg.rev);
           const tk = pendingCmdMap.current.get(msg.cmd_id);
           if (tk) {
             pendingCmdMap.current.delete(msg.cmd_id);
@@ -513,14 +456,10 @@ export function App() {
               return next;
             });
           }
-        } else if (msg.type === 'pong') {
-          setRev(msg.server_rev);
         }
       },
-      onMeterPacket: (samples, _seq, droppedTotal) => {
+      onMeterPacket: (samples) => {
         lastMeterAtRef.current = performance.now();
-        meterFramesSecRef.current += 1;
-        setDroppedPackets(droppedTotal);
         for (const s of samples) {
           const k = trackKey(s.track);
           const reading: MeterReading = {
@@ -547,8 +486,6 @@ export function App() {
     tr.start();
 
     const meterMonitor = window.setInterval(() => {
-      setMeterFps(meterFramesSecRef.current);
-      meterFramesSecRef.current = 0;
       const elapsed = performance.now() - lastMeterAtRef.current;
       setMeterStale(lastMeterAtRef.current > 0 && elapsed > 1200);
     }, 1000);
@@ -1283,17 +1220,11 @@ export function App() {
     }
   };
 
-  const modeLabel =
-    status === 'connected'
-      ? mode === 'webtransport'
-        ? 'WT'
-        : 'WS'
-      : status === 'connecting'
-        ? '连接中'
-        : '重连中';
-
-  const modeDotClass =
+  // Status dot: green = normal (WT), yellow = fallback (WS), red = disconnected
+  const statusDotClass =
     status === 'connected' ? (mode === 'webtransport' ? 'ok' : 'warn') : 'err';
+  const statusAriaLabel =
+    status === 'connected' ? (mode === 'webtransport' ? '连接正常' : '备用通道') : '已断开';
 
   const selectedBg = selectedStrip
     ? getLv1PaletteColor(selectedStrip.color_index)
@@ -1562,11 +1493,10 @@ export function App() {
   };
 
   return (
-    <div className={shellClasses}>
+    <div className={shellClasses} ref={setShellEl}>
       <header className="lv1-topbar">
         <div
           className="lv1-selected-pill"
-          ref={channelPillRef}
           style={{ backgroundColor: selectedBg, color: selectedFg }}
         >
           <button
@@ -1578,20 +1508,14 @@ export function App() {
           >
             ‹
           </button>
-          <button
-            type="button"
-            className="lv1-selected-name-btn"
-            style={{ color: selectedFg }}
-            onClick={() => {
-              if (allStrips.length > 0) setChannelMenuOpen((v) => !v);
-            }}
-            aria-expanded={channelMenuOpen}
-            aria-haspopup="listbox"
-          >
-            <span className="lv1-selected-name">
-              {selectedStrip ? selectedStrip.name : 'YourRemote'}
-            </span>
-          </button>
+          <ChannelMenu
+            strips={allStrips}
+            selectedKey={selectedKey}
+            selectedLabel={selectedStrip ? selectedStrip.name : 'YourRemote'}
+            selectedFg={selectedFg}
+            portalContainer={shellEl}
+            onSelectTrackKey={setSelectedKey}
+          />
           <button
             type="button"
             className="lv1-nav-arrow"
@@ -1601,112 +1525,78 @@ export function App() {
           >
             ›
           </button>
-          {channelMenuOpen && allStrips.length > 0 && (
-            <div className="lv1-popover-menu" role="listbox" aria-label="选择通道">
-              <div className="lv1-scene-list">
-                {allStrips.map((s) => {
-                  const k = trackKey(s.id);
-                  const isCur = k === selectedKey;
-                  const swatch = getLv1PaletteColor(s.color_index);
-                  return (
-                    <button
-                      key={k}
-                      type="button"
-                      role="option"
-                      aria-selected={isCur}
-                      className={`lv1-scene-item ${isCur ? 'active' : ''}`}
-                      onClick={() => {
-                        setSelectedKey(k);
-                        setChannelMenuOpen(false);
-                      }}
-                    >
-                      <span
-                        className="lv1-ch-menu-swatch"
-                        style={{ backgroundColor: swatch }}
-                      />
-                      <span className="lv1-scene-num">{stripShortNumber(s.id)}</span>
-                      <span className="lv1-scene-name">{s.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
         </div>
 
         {/* Pure-WMSD Scenes Dropdown (Recall / Prev / Next / Store, never switches LV1 tabs) */}
-        <div className="lv1-scene-pill" ref={scenesPillRef}>
-          <button
-            type="button"
-            className={`lv1-scene-trigger ${scenesMenuOpen ? 'open' : ''}`}
-            onClick={() => setScenesMenuOpen((v) => !v)}
-          >
-            <span className="lv1-scene-prefix">Scenes:</span>
-            <span className="lv1-scene-cur">
-              {currentSceneObj
-                ? currentSceneObj.name
-                : scenes.list.length > 0
-                  ? `${scenes.list.length} 场`
-                  : '无场景'}
-            </span>
-            <span className="lv1-scene-caret">▾</span>
-          </button>
-          {scenesMenuOpen && (
-            <div className="lv1-popover-menu">
-              <div className="lv1-scene-actions">
-                <button
-                  type="button"
-                  className="lv1-scene-act-btn"
-                  disabled={!canStepPrevScene}
-                  onClick={() => stepScene(-1)}
-                >
-                  ‹ 上一场
-                </button>
-                <button
-                  type="button"
-                  className="lv1-scene-act-btn"
-                  disabled={!canStepNextScene}
-                  onClick={() => stepScene(1)}
-                >
-                  下一场 ›
-                </button>
-                <button
-                  type="button"
-                  className="lv1-scene-act-btn store"
-                  disabled={scenes.current == null}
-                  onClick={() => {
-                    handleOp({ op: 'store_scene' });
-                    setScenesMenuOpen(false);
-                  }}
-                >
-                  Store
-                </button>
-              </div>
-              <div className="lv1-scene-list">
-                {scenes.list.length === 0 ? (
-                  <div className="lv1-scene-empty">当前 LV1 会话暂无已保存场景</div>
-                ) : (
-                  scenes.list.map((sc) => {
-                    const isCur = scenes.current === sc.index;
-                    return (
-                      <button
-                        key={sc.index}
-                        type="button"
-                        className={`lv1-scene-item ${isCur ? 'active' : ''}`}
-                        onClick={() => {
-                          handleOp({ op: 'recall_scene', index: sc.index });
-                          setScenesMenuOpen(false);
-                        }}
-                      >
-                        <span className="lv1-scene-num">{sc.index + 1}</span>
-                        <span className="lv1-scene-name">{sc.name}</span>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          )}
+        <div className="lv1-scene-pill">
+          <DropdownMenu.Root modal={false}>
+            <DropdownMenu.Trigger asChild>
+              <button type="button" className="lv1-scene-trigger">
+                <span className="lv1-scene-label-row">
+                  <span className="lv1-scene-prefix">Scenes:</span>
+                  {currentSceneObj ? (
+                    <span className="lv1-scene-cur">{currentSceneObj.name}</span>
+                  ) : scenes.list.length > 0 ? (
+                    <span className="lv1-scene-cur">{scenes.list.length}</span>
+                  ) : null}
+                </span>
+                <span className="lv1-pill-caret" aria-hidden="true">⌄</span>
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal container={shellEl ?? undefined}>
+              <DropdownMenu.Content
+                className="lv1-menu-content lv1-scene-menu"
+                align="start"
+                sideOffset={2}
+                collisionPadding={8}
+              >
+                <div className="lv1-scene-actions">
+                  <button
+                    type="button"
+                    className="lv1-scene-act-btn"
+                    disabled={!canStepPrevScene}
+                    onClick={() => stepScene(-1)}
+                  >
+                    ‹ 上一场
+                  </button>
+                  <button
+                    type="button"
+                    className="lv1-scene-act-btn"
+                    disabled={!canStepNextScene}
+                    onClick={() => stepScene(1)}
+                  >
+                    下一场 ›
+                  </button>
+                  <button
+                    type="button"
+                    className="lv1-scene-act-btn store"
+                    disabled={scenes.current == null}
+                    onClick={() => handleOp({ op: 'store_scene' })}
+                  >
+                    Store
+                  </button>
+                </div>
+                <div className="lv1-scene-list">
+                  {scenes.list.length === 0 ? (
+                    <div className="lv1-scene-empty">当前 LV1 会话暂无已保存场景</div>
+                  ) : (
+                    scenes.list.map((sc) => {
+                      const isCur = scenes.current === sc.index;
+                      return (
+                        <DropdownMenu.Item
+                          key={sc.index}
+                          className={`lv1-menu-item${isCur ? ' is-current' : ''}`}
+                          onSelect={() => handleOp({ op: 'recall_scene', index: sc.index })}
+                        >
+                          <span className="lv1-menu-item-label">{sc.name}</span>
+                        </DropdownMenu.Item>
+                      );
+                    })
+                  )}
+                </div>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
         </div>
 
         {/* Authentic 4-Tab Web-Independent LV1 Console Navigation (never switches LV1 desktop page) */}
@@ -1749,22 +1639,6 @@ export function App() {
           </button>
         </div>
 
-        <div className="lv1-status-box">
-          <div className="lv1-status-line">
-            <span className={`lv1-status-dot ${modeDotClass}`} />
-            <span className="lv1-status-key">{modeLabel}</span>
-            <span className="lv1-status-sep">|</span>
-            <span className={`lv1-status-meter ${meterStale ? 'err' : meterFps > 0 ? 'ok' : ''}`}>
-              {meterStale ? '表头停滞' : meterFps > 0 ? `${meterFps} Hz` : '等待表头'}
-            </span>
-          </div>
-          <div className="lv1-status-sub">
-            {rttMs !== null ? `RTT ${rttMs.toFixed(0)} ms` : 'RTT --'}
-            {' | '}rev {rev}
-            {droppedPackets > 0 ? ` | 丢包 ${droppedPackets}` : ''}
-          </div>
-        </div>
-
         <div className="lv1-topbar-spacer" />
 
         {isDevicePortrait && (
@@ -1804,7 +1678,6 @@ export function App() {
         {/* Pure-WMSD Talkback Toggle + Preset Selector */}
         <div
           className={`lv1-talk-group ${globalControls.talk_preset != null ? 'has-preset' : ''}`}
-          ref={talkGroupRef}
         >
           <button
             type="button"
@@ -1814,34 +1687,31 @@ export function App() {
             Talk
           </button>
           {globalControls.talk_preset != null && (
-            <button
-              type="button"
-              className="lv1-talk-preset-btn"
-              onClick={() => setTalkPresetOpen((v) => !v)}
-            >
-              P{globalControls.talk_preset + 1}
-            </button>
-          )}
-          {talkPresetOpen && (
-            <div className="lv1-popover-menu align-right">
-              <div className="lv1-talk-preset-grid">
-                {[0, 1, 2, 3, 4, 5, 6, 7].map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    className={`lv1-talk-preset-opt ${
-                      globalControls.talk_preset === p ? 'active' : ''
-                    }`}
-                    onClick={() => {
-                      handleOp({ op: 'set_talk_preset', preset: p });
-                      setTalkPresetOpen(false);
-                    }}
-                  >
-                    P{p + 1}
-                  </button>
-                ))}
-              </div>
-            </div>
+            <DropdownMenu.Root modal={false}>
+              <DropdownMenu.Trigger asChild>
+                <button type="button" className="lv1-talk-preset-btn">
+                  P{globalControls.talk_preset + 1}
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal container={shellEl ?? undefined}>
+                <DropdownMenu.Content
+                  className="lv1-menu-content lv1-talk-preset-menu"
+                  align="end"
+                  sideOffset={2}
+                  collisionPadding={8}
+                >
+                  {[0, 1, 2, 3, 4, 5, 6, 7].map((p) => (
+                    <DropdownMenu.Item
+                      key={p}
+                      className={`lv1-menu-item${globalControls.talk_preset === p ? ' is-current' : ''}`}
+                      onSelect={() => handleOp({ op: 'set_talk_preset', preset: p })}
+                    >
+                      <span className="lv1-menu-item-label">Preset {p + 1}</span>
+                    </DropdownMenu.Item>
+                  ))}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
           )}
         </div>
 
@@ -1871,17 +1741,14 @@ export function App() {
           </div>
         </div>
 
-        <button
-          type="button"
-          className="lv1-sync-btn"
-          onClick={() => transportRef.current?.requestSync()}
-        >
-          同步
-        </button>
-
-        <div className="lv1-clock-brand">
+        <div className="lv1-clock-brand" aria-label={statusAriaLabel}>
           <span className="lv1-clock">{clockText}</span>
-          <span className="lv1-brand-tag">YourRemote</span>
+          <span className="lv1-clock-status">
+            <span className={`lv1-status-dot ${statusDotClass}`} />
+            <span className="lv1-clock-rtt">
+              {status === 'connected' && rttMs !== null ? `${Math.round(rttMs)}ms` : '--'}
+            </span>
+          </span>
         </div>
       </header>
 

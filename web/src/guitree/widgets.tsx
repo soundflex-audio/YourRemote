@@ -1862,6 +1862,7 @@ export const PopupWidget: GuiWidgetComponent = ({
 
       {open && items.length > 0 && (
         <div
+          className="lv1-menu-content"
           onClick={(e) => e.stopPropagation()}
           style={{
             position: 'absolute',
@@ -1871,13 +1872,7 @@ export const PopupWidget: GuiWidgetComponent = ({
             bottom: openUpward ? `${controller.rect.h + 2}px` : undefined,
             minWidth: `${Math.max(controller.rect.w, 140)}px`,
             maxHeight: `${menuMaxH}px`,
-            overflowY: 'auto',
-            background: '#1b1f26',
-            border: '1px solid #3f4856',
-            borderRadius: '4px',
-            boxShadow: '0 6px 18px rgba(0,0,0,0.65)',
             zIndex: 9999,
-            padding: '2px 0',
           }}
         >
           {items.map((item, idx) => {
@@ -1887,23 +1882,12 @@ export const PopupWidget: GuiWidgetComponent = ({
             return (
               <div
                 key={`${item}_${idx}`}
+                className={`lv1-menu-item lv1-popup-opt${isSelected ? ' is-current' : ''}`}
                 onClick={() => {
                   setOpen(false);
                   const next = items.length > 1 ? idx / (items.length - 1) : 0;
                   binding.setValue(bindKey, next);
                   binding.onAction?.(bindKey, { index: idx, label: item });
-                }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '5px 10px',
-                  fontSize: '12px',
-                  fontWeight: isSelected ? 700 : 500,
-                  background: isSelected ? '#173b52' : undefined,
-                  color: isSelected ? '#7ee3ff' : '#e7e7e7',
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
                 }}
               >
                 {itemImgSrc && (
@@ -1914,7 +1898,7 @@ export const PopupWidget: GuiWidgetComponent = ({
                     style={{ height: '14px', width: 'auto', flexShrink: 0, pointerEvents: 'none' }}
                   />
                 )}
-                <span>{item}</span>
+                <span className="lv1-menu-item-label">{item}</span>
               </div>
             );
           })}
