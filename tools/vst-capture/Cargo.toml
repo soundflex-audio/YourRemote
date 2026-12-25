@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "yourremote-vst-capture"
+version = "0.1.0"
+edition = "2021"
+description = "Automated VST3 plugin GUI screenshot & initial parameter snapshot tool using soundflex-vst3"
+
+[dependencies]
+soundflex-vst3 = { git = "https://github.com/soundflex-audio/soundflex.git", branch = "main" }

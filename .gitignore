@@ -3,3 +3,5 @@
 /web/dist
 *.log
 *.pdb
+tools/vst-capture/captures/
+tools/vst-capture/target/
