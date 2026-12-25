@@ -450,9 +450,9 @@ export function createOverviewGuiTreeBinding(ctx: OverviewBindingContext): GuiTr
       case 'Name':
         return strip.name;
       case 'InSrc L':
-        return activeBank === 1 ? 'IN B' : 'IN A';
+        return activeBank === 1 ? 'Bank B' : 'Bank A';
       case 'InSrc R':
-        return isStereo ? (activeBank === 1 ? 'B R' : 'A R') : '';
+        return '';
       case 'Meter L':
       case 'Meter M':
         return formatPeakDb(Math.max(meterSnap?.dbL ?? -144, meterSnap?.dbR ?? -144));
@@ -854,14 +854,25 @@ export function createOverviewGuiTreeBinding(ctx: OverviewBindingContext): GuiTr
     : undefined;
 
   const getControlColor = (key: string): string | undefined => {
-    if (key === 'Name' || key === 'Channel Number bg' || key === 'Base Channel Number') {
+    if (
+      key === 'BG' ||
+      key === 'Name' ||
+      key === 'Channel Number bg' ||
+      key === 'Base Channel Number'
+    ) {
       return stripColor;
     }
     return undefined;
   };
 
   const getControlTextColor = (key: string): string | undefined => {
-    if (key === 'Name' || key === 'Channel Number' || key === 'Base Channel Number') {
+    if (
+      key === 'Name' ||
+      key === 'InSrc L' ||
+      key === 'InSrc R' ||
+      key === 'Channel Number' ||
+      key === 'Base Channel Number'
+    ) {
       return stripTextColor;
     }
     return undefined;

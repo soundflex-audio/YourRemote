@@ -686,6 +686,19 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
       isParamDisabled: binding.isParamDisabled,
       getParamSubSeq: binding.getParamSubSeq,
       getMeter: binding.getMeter ? (name: string) => binding.getMeter!(resolveKey(name)) : undefined,
+      subscribeMeter: binding.subscribeMeter
+        ? (name: string, listener: (norm: number, clip?: boolean) => void) =>
+            binding.subscribeMeter!(resolveKey(name), listener)
+        : undefined,
+      getControlColor: binding.getControlColor
+        ? (name: string) => binding.getControlColor!(resolveKey(name))
+        : undefined,
+      getControlTextColor: binding.getControlTextColor
+        ? (name: string) => binding.getControlTextColor!(resolveKey(name))
+        : undefined,
+      getDefaultValue: binding.getDefaultValue
+        ? (name: string) => binding.getDefaultValue!(resolveKey(name))
+        : undefined,
       onAction: binding.onAction
         ? (name: string, payload?: unknown) => binding.onAction!(resolveKey(name), payload)
         : undefined,
@@ -826,6 +839,9 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
       }
       if (ctrl.rect.w <= 0 || ctrl.rect.h <= 0 || !ctrl.primaryParam) continue;
       const bindKey = bindBy === 'param' ? ctrl.primaryParam : ctrl.name;
+      if (effectiveBinding.isVisible && !effectiveBinding.isVisible(bindKey)) {
+        continue;
+      }
       const ctrlDisabled = isControllerDisabled(ctrl, bindKey);
       if (ctrl.flags.HideWhenDisabled === true && ctrlDisabled) {
         continue;

@@ -11,6 +11,7 @@ import { useWmsdBatch, useWmsdStoreVersion, type WmsdClientStore } from '../../w
 import { getDuganIemWmsdItems } from './modes';
 import { OvvXmlModule } from './OvvXmlModule';
 import { createOverviewGuiTreeBinding } from './overviewGuiTreeBinding';
+import { readRackSlotsFromStore } from './RackBay';
 
 export interface DuganIemBayProps {
   mode: 'dugan' | 'iem';
@@ -26,9 +27,19 @@ export interface DuganIemBayProps {
   skipFetch?: boolean;
 }
 
+const EMPTY_BINDING = {
+  getValue: () => 0,
+  getDisplay: () => '',
+  setValue: () => {},
+};
+
 /**
  * Official LV1 Dugan AutoMix (`OVVDugan`, 94x276) and Nx/IEM (`OVVNx`, 94x276) Bay
  * rendered directly through `WavesGUITreeRenderer`.
+ *
+ * Strictly verifies via rack slot inspection whether Dugan AutoMix or eMo IEM / Nx is
+ * actually loaded on this channel; when absent, renders official `OVVEmpty` (`ovEB`) so
+ * unequipped channels never display false active Dugan/IEM indicators.
  */
 export const DuganIemBay = React.memo(function DuganIemBay({
   mode,
@@ -50,8 +61,17 @@ export const DuganIemBay = React.memo(function DuganIemBay({
   );
   useWmsdBatch(skipFetch ? null : wmsdStore, queryItems, `ovv-${mode}-${trackKey(strip.id)}`);
 
+  const loadedSlot = useMemo(() => {
+    void version;
+    const slots = readRackSlotsFromStore(wmsdStore, strip.id);
+    if (mode === 'dugan') {
+      return slots.find((s) => s.populated && /dugan|automix/i.test(s.name)) ?? null;
+    }
+    return slots.find((s) => s.populated && /\b(iem|nx)\b|emo.?iem/i.test(s.name)) ?? null;
+  }, [wmsdStore, strip.id, mode, version]);
+
   useEffect(() => {
-    if (!wmsdStore || mode !== 'dugan') {
+    if (!wmsdStore || mode !== 'dugan' || !loadedSlot) {
       setMeterSnap(null);
       return;
     }
@@ -62,11 +82,11 @@ export const DuganIemBay = React.memo(function DuganIemBay({
     poll();
     const id = window.setInterval(poll, 70);
     return () => window.clearInterval(id);
-  }, [wmsdStore, mode, strip.id.track_type, strip.id.index]);
+  }, [wmsdStore, mode, loadedSlot, strip.id.track_type, strip.id.index]);
 
   const binding = useMemo(() => {
     void version;
-    return createOverviewGuiTreeBinding({
+    const base = createOverviewGuiTreeBinding({
       strip,
       selected,
       wmsdStore,
@@ -74,7 +94,29 @@ export const DuganIemBay = React.memo(function DuganIemBay({
       onOp: () => {},
       onSelect,
     });
-  }, [strip, selected, wmsdStore, meterSnap, version, onSelect]);
+    if (!loadedSlot) return base;
+    return {
+      ...base,
+      getValue: (key: string) => {
+        if (key === 'AutoMix Bypass') return loadedSlot.bypassed ? 1 : 0;
+        return base.getValue(key);
+      },
+    };
+  }, [strip, selected, wmsdStore, meterSnap, version, onSelect, loadedSlot]);
+
+  if (!loadedSlot) {
+    return (
+      <div style={{ width: '100%', height: '100%', overflow: 'hidden' }}>
+        <OvvXmlModule
+          bundle="OVVEmpty"
+          subComp="ovEB"
+          binding={EMPTY_BINDING}
+          scaleMode="native"
+          scale={1}
+        />
+      </div>
+    );
+  }
 
   return (
     <div style={{ width: '100%', height: '100%', overflow: 'hidden' }}>

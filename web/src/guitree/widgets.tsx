@@ -733,7 +733,8 @@ export const ToggleWidget: GuiWidgetComponent = ({
     binding.onAction?.(bindKey);
   };
 
-  const dynamicBgColor = binding.getControlColor?.(bindKey);
+  // Only apply dynamic `<ControlColor>` override on controllers that actually declare `<ControlColor>` in XML
+  const dynamicBgColor = controller.controlColor ? binding.getControlColor?.(bindKey) : undefined;
   const dynamicTextColor = binding.getControlTextColor?.(bindKey);
 
   return (
@@ -3041,7 +3042,8 @@ export const TextEntryWidget: GuiWidgetComponent = ({
   };
 
   const displayOnly = isDisplayOnlyController(controller);
-  const dynamicBgColor = binding.getControlColor?.(bindKey);
+  // Only apply dynamic `<ControlColor>` override on controllers that actually declare `<ControlColor>` in XML
+  const dynamicBgColor = controller.controlColor ? binding.getControlColor?.(bindKey) : undefined;
   const dynamicTextColor = binding.getControlTextColor?.(bindKey);
   const editOnDoubleClick = Boolean(controller.flags.AlwaysUpdateTextEntry);
 

@@ -171,17 +171,11 @@ export const ChannelStrip = React.memo(function ChannelStrip({
   const showTopBay = normTop !== 'off';
 
   const layout = skin.layout;
-  const totalH =
-    (showTopBay ? layout.input_io_h + layout.input_h : 0) +
-    layout.strip_panel_h +
-    layout.fader_large_h;
-
-  const pct = (px: number) => `${((px / totalH) * 100).toFixed(4)}%`;
-  const inputIoPct = pct(layout.input_io_h);
-  const bayPct = pct(layout.input_h);
-  const stripPanelPct = pct(layout.strip_panel_h);
-  const faderLargePct = pct(layout.fader_large_h);
-  const footerCuePct = pct(54);
+  const inputIoH = `${layout.input_io_h}px`;
+  const bayH = `${layout.input_h}px`;
+  const stripPanelH = `${layout.strip_panel_h}px`;
+  const faderLargeH = `${layout.fader_large_h}px`;
+  const footerCueH = '54px';
 
   // Build shared strip-level binding + custom widget registry (one per strip render)
   const makeBinding = useCallback(
@@ -379,7 +373,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
       {/* 1. Top IO Cap (44px) + Top Bay (276px) */}
       {showTopBay && (
         <>
-          <div style={{ width: '100%', height: inputIoPct, flexShrink: 0, overflow: 'hidden' }}>
+          <div style={{ width: '100%', height: inputIoH, flexShrink: 0, overflow: 'hidden' }}>
             <OvvXmlModule
               bundle="OVVInputIO"
               subComp="ovII"
@@ -388,7 +382,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
               scale={1}
             />
           </div>
-          <div style={{ width: '100%', height: bayPct, flexShrink: 0, overflow: 'hidden' }}>
+          <div style={{ width: '100%', height: bayH, flexShrink: 0, overflow: 'hidden' }}>
             {renderBay(normTop, 'top')}
           </div>
         </>
@@ -396,7 +390,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
 
       {/* 2. Strip Name & Indicators Panel (45px) */}
       <div
-        style={{ width: '100%', height: stripPanelPct, flexShrink: 0, overflow: 'hidden' }}
+        style={{ width: '100%', height: stripPanelH, flexShrink: 0, overflow: 'hidden' }}
         onDoubleClick={(e) => {
           // Double-clicking the lower sub-bar of OVVStripPanel opens the Channel page
           const rect = e.currentTarget.getBoundingClientRect();
@@ -418,7 +412,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
 
       {/* 3. Lower Stage: Big Fader (606px) OR Mid (276) + Low (276) + Cue Footer (54) = 606px */}
       {bigFader ? (
-        <div style={{ width: '100%', height: faderLargePct, flexShrink: 0, overflow: 'hidden' }}>
+        <div style={{ width: '100%', height: faderLargeH, flexShrink: 0, overflow: 'hidden' }}>
           <OvvXmlModule
             bundle={isMaster ? 'OVVFaderMaster' : 'OVVFaderLarge'}
             subComp={isMaster ? 'ovFM' : 'ovFL'}
@@ -429,13 +423,13 @@ export const ChannelStrip = React.memo(function ChannelStrip({
         </div>
       ) : (
         <>
-          <div style={{ width: '100%', height: bayPct, flexShrink: 0, overflow: 'hidden' }}>
+          <div style={{ width: '100%', height: bayH, flexShrink: 0, overflow: 'hidden' }}>
             {renderBay(normMid, 'mid')}
           </div>
-          <div style={{ width: '100%', height: bayPct, flexShrink: 0, overflow: 'hidden' }}>
+          <div style={{ width: '100%', height: bayH, flexShrink: 0, overflow: 'hidden' }}>
             {renderBay(normLow, 'low')}
           </div>
-          <div style={{ width: '100%', height: footerCuePct, flexShrink: 0, overflow: 'hidden' }}>
+          <div style={{ width: '100%', height: footerCueH, flexShrink: 0, overflow: 'hidden' }}>
             <OvvXmlModule
               bundle="OVVCue"
               subComp="ovCu"
@@ -517,11 +511,6 @@ export const EmptyChannelSlot = React.memo(function EmptyChannelSlot({
   bigFader = true,
 }: EmptyChannelSlotProps) {
   const layout = skin.layout;
-  const totalH =
-    (showTopBay ? layout.input_io_h + layout.input_h : 0) +
-    layout.strip_panel_h +
-    layout.fader_large_h;
-  const pct = (px: number) => `${((px / totalH) * 100).toFixed(4)}%`;
 
   return (
     <div
@@ -537,30 +526,30 @@ export const EmptyChannelSlot = React.memo(function EmptyChannelSlot({
     >
       {showTopBay && (
         <>
-          <div style={{ width: '100%', height: pct(layout.input_io_h), flexShrink: 0 }}>
+          <div style={{ width: '100%', height: `${layout.input_io_h}px`, flexShrink: 0 }}>
             <OvvXmlModule bundle="OVVEmpty" subComp="ovEA" binding={EMPTY_BINDING} scaleMode="native" scale={1} />
           </div>
-          <div style={{ width: '100%', height: pct(layout.input_h), flexShrink: 0 }}>
+          <div style={{ width: '100%', height: `${layout.input_h}px`, flexShrink: 0 }}>
             <OvvXmlModule bundle="OVVEmpty" subComp="ovEB" binding={EMPTY_BINDING} scaleMode="native" scale={1} />
           </div>
         </>
       )}
-      <div style={{ width: '100%', height: pct(layout.strip_panel_h), flexShrink: 0 }}>
+      <div style={{ width: '100%', height: `${layout.strip_panel_h}px`, flexShrink: 0 }}>
         <OvvXmlModule bundle="OVVEmpty" subComp="ovEC" binding={EMPTY_BINDING} scaleMode="native" scale={1} />
       </div>
       {bigFader ? (
-        <div style={{ width: '100%', height: pct(layout.fader_large_h), flexShrink: 0 }}>
+        <div style={{ width: '100%', height: `${layout.fader_large_h}px`, flexShrink: 0 }}>
           <OvvXmlModule bundle="OVVEmpty" subComp="ovED" binding={EMPTY_BINDING} scaleMode="native" scale={1} />
         </div>
       ) : (
         <>
-          <div style={{ width: '100%', height: pct(layout.input_h), flexShrink: 0 }}>
+          <div style={{ width: '100%', height: `${layout.input_h}px`, flexShrink: 0 }}>
             <OvvXmlModule bundle="OVVEmpty" subComp="ovEB" binding={EMPTY_BINDING} scaleMode="native" scale={1} />
           </div>
-          <div style={{ width: '100%', height: pct(layout.input_h), flexShrink: 0 }}>
+          <div style={{ width: '100%', height: `${layout.input_h}px`, flexShrink: 0 }}>
             <OvvXmlModule bundle="OVVEmpty" subComp="ovEB" binding={EMPTY_BINDING} scaleMode="native" scale={1} />
           </div>
-          <div style={{ width: '100%', height: pct(54), flexShrink: 0 }}>
+          <div style={{ width: '100%', height: '54px', flexShrink: 0 }}>
             <OvvXmlModule bundle="OVVEmpty" subComp="ovEE" binding={EMPTY_BINDING} scaleMode="native" scale={1} />
           </div>
         </>
