@@ -53,14 +53,14 @@ function buildProcessXmlIndex() {
     }
     const blocks = xml.match(/<SubComponent>[\s\S]*?<\/SubComponent>/g) || [];
     for (const block of blocks) {
-      const m = block.match(/<SubComponentType\s+Name="([^"]+)"[^>]*>\s*'([^']{4})'\s*<\/SubComponentType>/i);
+      const m = block.match(/<SubComponentType\s+Name="([^"]+)"[^>]*>\s*'?([A-Za-z0-9_]{4})'?\s*<\/SubComponentType>/i);
       if (!m) continue;
       const name = m[1].trim();
       const subComp = m[2].trim();
       let ch = 'stereo';
-      if (/default_mono_to_stereo/i.test(block)) ch = 'm2s';
-      else if (/default_mono\b/i.test(block) && !/default_stereo/i.test(block)) ch = 'mono';
-      else if (/default_5dot0|default_5dot1/i.test(block)) ch = 'surround';
+      if (/mono_to_stereo/i.test(block)) ch = 'm2s';
+      else if (/5dot0|5dot1|surround/i.test(block)) ch = 'surround';
+      else if (/(?:default_mono(?:_side_chain)?|mono_to_\d+)\b/i.test(block) && !/stereo/i.test(block)) ch = 'mono';
 
       const entry = { bundle, subComp };
       const keyExact = `${name.toLowerCase()}::${ch}`;
@@ -191,10 +191,17 @@ function comparePngs(webBuf, vstBuf) {
   const vst = decodePngRgb(vstBuf);
   if (!web || !vst) return null;
 
-  const dy = vst.height - web.height;
+  // Handle HiDPI-captured VST3 reference PNGs (e.g. 1.25x on SSL EV2, Atlas Reverb, Waves Harmony)
+  const scaleRatioW = vst.width / Math.max(1, web.width);
+  const isDpi125 = Math.abs(scaleRatioW - 1.25) < 0.025;
+  const vstEffW = isDpi125 ? Math.round(vst.width / 1.25) : vst.width;
+  const vstEffH = isDpi125 ? Math.round(vst.height / 1.25) : vst.height;
+  const vstScale = isDpi125 ? 1.25 : 1;
+
+  const dy = vstEffH - web.height;
   const vstYOffset = dy > 0 && dy <= 48 ? dy : 0;
-  const w = Math.min(web.width, vst.width);
-  const h = Math.min(web.height, vst.height - vstYOffset);
+  const w = Math.min(web.width, vstEffW);
+  const h = Math.min(web.height, vstEffH - vstYOffset);
   if (w <= 0 || h <= 0) return null;
 
   let sumAbs = 0;
@@ -202,10 +209,12 @@ function comparePngs(webBuf, vstBuf) {
   const totalPixels = w * h;
   for (let y = 0; y < h; y++) {
     const wRow = y * web.width * web.bpp;
-    const vRow = (y + vstYOffset) * vst.width * vst.bpp;
+    const vy = Math.min(vst.height - 1, Math.round((y + vstYOffset) * vstScale));
+    const vRow = vy * vst.width * vst.bpp;
     for (let x = 0; x < w; x++) {
       const wi = wRow + x * web.bpp;
-      const vi = vRow + x * vst.bpp;
+      const vx = Math.min(vst.width - 1, Math.round(x * vstScale));
+      const vi = vRow + vx * vst.bpp;
       const dr = Math.abs(web.data[wi] - vst.data[vi]);
       const dg = Math.abs(web.data[wi + 1] - vst.data[vi + 1]);
       const db = Math.abs(web.data[wi + 2] - vst.data[vi + 2]);
@@ -220,9 +229,10 @@ function comparePngs(webBuf, vstBuf) {
     webH: web.height,
     vstW: vst.width,
     vstH: vst.height,
+    vstScale,
     vstYOffset,
-    sizeDeltaW: web.width - vst.width,
-    sizeDeltaH: web.height - (vst.height - vstYOffset),
+    sizeDeltaW: web.width - vstEffW,
+    sizeDeltaH: web.height - (vstEffH - vstYOffset),
     mae: Number((sumAbs / totalPixels).toFixed(2)),
     diffPct: Number(((diffPixels / totalPixels) * 100).toFixed(1)),
   };

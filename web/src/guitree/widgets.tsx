@@ -8,6 +8,7 @@ import {
   type GuiBitmapFrame,
   type GuiColor,
   type GuiController,
+  type GuiParamRef,
   type GuiFont,
   type GuiImageEntry,
   type GuiRect,
@@ -70,6 +71,7 @@ export interface GuiWidgetProps {
   scale: number;
   subComp?: string;
   bypassed?: boolean;
+  controllersByName?: Map<string, GuiController>;
 }
 
 export type GuiWidgetComponent = React.ComponentType<GuiWidgetProps>;
@@ -123,6 +125,7 @@ export function resolveCssFontPx(font: GuiFont | undefined, rectHeight?: number)
 export function fontStyleFromTextWin(
   tw: GuiTextWin | undefined,
   rectHeight?: number,
+  fallbackColor = '#000000',
 ): React.CSSProperties {
   const font = tw?.font;
   const alignH = font?.alignH ?? 'center';
@@ -134,7 +137,7 @@ export function fontStyleFromTextWin(
     fontFamily: font?.name ? `'${font.name}', 'Montserrat', sans-serif` : "'Montserrat', sans-serif",
     fontSize: `${resolveCssFontPx(font, rectHeight)}px`,
     fontWeight: font?.bold ? 600 : 500,
-    color: cssColor(font?.color, '#e7e7e7'),
+    color: cssColor(font?.color, fallbackColor),
     display: 'flex',
     alignItems: 'center',
     justifyContent,
@@ -255,6 +258,40 @@ export function getExternalTextWins(controller: GuiController): GuiTextWin[] {
     const isExternal = !isRectContainedIn(tw.rect, controller.rect);
     if (isExternal || tw !== controller.textWin) {
       out.push(tw);
+    }
+  }
+  return out;
+}
+
+export interface ExternalBitmapWinEntry {
+  paramRef: GuiParamRef;
+  rect: GuiRect;
+}
+
+/**
+ * Returns true when a `<Param>`'s `<BitmapWin><PositionRect>` sits outside the owning
+ * controller's `ControlRect` (e.g. L2 IDR logo above Dither, MetaFlanger Waveform display,
+ * C6/Enigma VU Clip LEDs, Enigma Stereo graphic).
+ */
+export function isExternalBitmapParam(controller: GuiController, paramRef: GuiParamRef): boolean {
+  const r = paramRef.bitmapRect;
+  if (!r || r.w <= 0 || r.h <= 0) return false;
+  return !isRectContainedIn(r, controller.rect);
+}
+
+/**
+ * Collects all external `<BitmapWin>` overlays on a controller that must be rendered
+ * in root view coordinates rather than clipped inside the controller's `ControlRect`.
+ */
+export function getExternalBitmapWins(controller: GuiController): ExternalBitmapWinEntry[] {
+  if (controller.primitive === 'Marker' || controller.primitive === 'Custom' || controller.primitive === 'NoGUI') {
+    return [];
+  }
+  const out: ExternalBitmapWinEntry[] = [];
+  for (const pRef of controller.params) {
+    if (pRef.bitmapFrames.length === 0) continue;
+    if (pRef.bitmapRect && isExternalBitmapParam(controller, pRef)) {
+      out.push({ paramRef: pRef, rect: pRef.bitmapRect });
     }
   }
   return out;
@@ -570,7 +607,12 @@ export const ToggleWidget: GuiWidgetComponent = ({
   // TRACT Measure Run Test: PARAM_FILTER_MODE for MouseUp click + PARAM_FILTER_MODE_DISPLAY for
   // DisplayOnly 3-frame BitmapWin), drive the visual frame from the BitmapWin's owning param
   // while keeping click writes bound to `bindKey` (primaryParam).
-  const bitmapParams = controller.params.filter((p) => p.bitmapFrames.length > 0);
+  // Exclude external <BitmapWin><PositionRect> entries rendered by ExternalBitmapWinOverlay
+  // so buttons like L2 IDR Type & MetaFlanger WaveForm keep their own Selection Idle sprite.
+  const bitmapParams = controller.params.filter(
+    (p) => p.bitmapFrames.length > 0 && !isExternalBitmapParam(controller, p),
+  );
+  const inlineBitmapFrames = bitmapParams.flatMap((p) => p.bitmapFrames);
   const singleBmpParamRef = bitmapParams.length === 1 ? bitmapParams[0] : undefined;
   const bmpBindKey =
     singleBmpParamRef && singleBmpParamRef.name && singleBmpParamRef.name !== controller.primaryParam
@@ -597,7 +639,7 @@ export const ToggleWidget: GuiWidgetComponent = ({
     bmpParam && bmpParam.scaleType.toLowerCase() === 'toggle' && bmpParam.max > bmpParam.min
       ? Math.round(bmpParam.max - bmpParam.min) + 1
       : 0;
-  const frameCount = controller.bitmapFrames.length;
+  const frameCount = inlineBitmapFrames.length;
   const discreteSteps =
     hostSteps > 1 ? hostSteps : paramSteps > 1 ? paramSteps : frameCount;
   const curStepIdx =
@@ -623,7 +665,7 @@ export const ToggleWidget: GuiWidgetComponent = ({
         : 0;
 
   const activeBitmapFrame =
-    frameCount > 0 ? controller.bitmapFrames[Math.min(stateIdx, frameCount - 1)] : undefined;
+    frameCount > 0 ? inlineBitmapFrames[Math.min(stateIdx, frameCount - 1)] : undefined;
   const activeResId = useAnimatedFrame(activeBitmapFrame);
 
   const pushedClassImg = controller.classImages.find((i) => i.type === 'Pushed')?.resId;
@@ -823,7 +865,11 @@ export const ToggleWidget: GuiWidgetComponent = ({
         <div
           style={{
             ...inlineTextBox,
-            ...fontStyleFromTextWin(tw, tw?.rect?.h ?? controller.rect.h),
+            ...fontStyleFromTextWin(
+              tw,
+              tw?.rect?.h ?? controller.rect.h,
+              controller.classType.includes('ModSource') ? '#e7e7e7' : '#000000',
+            ),
             ...(dynamicTextColor ? { color: dynamicTextColor } : {}),
           }}
         >
@@ -1262,7 +1308,7 @@ export const TextKnobWidget: GuiWidgetComponent = ({
       onDoubleClick={onDoubleClick}
     >
       <SpriteImg src={bgSrc} />
-      {!isExternalTw &&
+      {((Boolean(tw) && !isExternalTw) || editing) &&
         (!tw?.hidden || editing) &&
         (!tw?.showOnHover ||
           Boolean(isFocused) ||
@@ -1331,6 +1377,7 @@ export const SliderWidget: GuiWidgetComponent = ({
   disabled,
   isFocused,
   scale,
+  controllersByName,
 }) => {
   const [hovered, setHovered] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -1576,21 +1623,75 @@ export const SliderWidget: GuiWidgetComponent = ({
           }}
         />
       )}
-      {followKnobText && (
-        <div
-          style={{
-            position: 'absolute',
-            left: `${thumbLeft}px`,
-            top: `${thumbTop}px`,
-            width: `${thumbW}px`,
-            height: `${thumbH}px`,
-            zIndex: 2,
-            ...fontStyleFromTextWin(tw, thumbH),
-          }}
-        >
-          {sliderText}
-        </div>
-      )}
+      {followKnobText && (() => {
+        const rel = controller.textWindowRelativeToThumb;
+        const boxLeft = rel ? thumbLeft + rel.l : thumbLeft;
+        const boxTop = rel ? thumbTop + rel.t : thumbTop;
+        const boxW = rel ? rel.w : thumbW;
+        const boxH = rel ? rel.h : thumbH;
+        return (
+          <div
+            style={{
+              position: 'absolute',
+              left: `${boxLeft}px`,
+              top: `${boxTop}px`,
+              width: `${boxW}px`,
+              height: `${boxH}px`,
+              zIndex: 2,
+              ...fontStyleFromTextWin(tw, boxH),
+            }}
+          >
+            {sliderText}
+          </div>
+        );
+      })()}
+      {controller.toggleRect && (() => {
+        const tr = controller.toggleRect;
+        const depName = controller.dependents?.[0];
+        const depCtrl = depName ? controllersByName?.get(depName) : undefined;
+        const depKey = depCtrl?.primaryParam || depCtrl?.name;
+        if (!depCtrl || !depKey) return null;
+        const depVal = binding.getValue(depKey);
+        const depOn = depVal >= 0.5;
+        const depFrames = depCtrl.bitmapFrames;
+        const depFrame =
+          depFrames.length > 1
+            ? depFrames[depOn ? Math.min(1, depFrames.length - 1) : 0]
+            : depFrames[0];
+        const depResId =
+          depFrame?.kind === 'image'
+            ? depFrame.resId
+            : depFrame?.kind === 'animation'
+              ? depFrame.animation.frames[0]
+              : depOn
+                ? depCtrl.selectionImages.Active
+                : depCtrl.selectionImages.Idle;
+        const depSrc = depResId ? resolveSprite(depResId) : undefined;
+        return (
+          <div
+            style={{
+              position: 'absolute',
+              left: `${thumbLeft + tr.l}px`,
+              top: `${thumbTop + tr.t}px`,
+              width: `${tr.w}px`,
+              height: `${tr.h}px`,
+              zIndex: 3,
+              cursor: disabled ? 'default' : 'pointer',
+              pointerEvents: disabled ? 'none' : 'auto',
+            }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+            }}
+            onClick={(e) => {
+              if (disabled) return;
+              e.stopPropagation();
+              binding.setValue(depKey, depOn ? 0 : 1);
+            }}
+          >
+            {depSrc && <SpriteImg src={depSrc} style={{ objectFit: 'contain' }} />}
+          </div>
+        );
+      })()}
       {internalStaticText && tw?.rect && (
         <div
           style={{
@@ -1990,7 +2091,11 @@ export const PopupWidget: GuiWidgetComponent = ({
         <div
           style={{
             ...textBoxStyle,
-            ...fontStyleFromTextWin(tw, tw?.rect?.h ?? controller.rect.h),
+            ...fontStyleFromTextWin(
+              tw,
+              tw?.rect?.h ?? controller.rect.h,
+              controller.classType.includes('ModSource') ? '#e7e7e7' : '#000000',
+            ),
           }}
         >
           {bgSrc && eraseSrc && <SpriteImg src={eraseSrc} />}
@@ -3839,6 +3944,84 @@ export const ExternalTextWinOverlay: React.FC<{
     >
       {eraseSrc && <SpriteImg src={eraseSrc} />}
       <span style={{ position: 'relative', zIndex: 1 }}>{text}</span>
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// External BitmapWin Overlay (view-coordinate PositionRect outside ControlRect)
+// ---------------------------------------------------------------------------
+
+export const ExternalBitmapWinOverlay: React.FC<{
+  controller: GuiController;
+  entry: ExternalBitmapWinEntry;
+  paramTable?: ParsedParamTable | null;
+  binding: GuiTreeBinding;
+  resolveSprite: (resId: string) => string | undefined;
+  resolveSpriteScale?: (resId: string) => number;
+}> = ({ controller, entry, paramTable, binding, resolveSprite, resolveSpriteScale }) => {
+  const { paramRef, rect } = entry;
+  const pKey = paramRef.name || controller.primaryParam || controller.name;
+  const pDef = paramTable?.byName.get(pKey);
+  const rawVal = binding.getValue(pKey);
+  const frames = paramRef.bitmapFrames;
+
+  const fixedReg = paramRef.registerTypes.find(
+    (r) => r.type.toLowerCase() === 'fixedstate' && r.state !== undefined,
+  );
+  const hostOpts = binding.getParamOptions?.(pKey);
+  const hostSteps =
+    hostOpts && hostOpts.length > 0 ? hostOpts.length : (binding.getStepCount?.(pKey) ?? 0);
+  const paramSteps =
+    pDef && pDef.scaleType.toLowerCase() === 'toggle' && pDef.max > pDef.min
+      ? Math.round(pDef.max - pDef.min) + 1
+      : 0;
+  const discreteSteps =
+    hostSteps > 1 ? hostSteps : paramSteps > 1 ? paramSteps : frames.length;
+
+  let frameIdx = 0;
+  if (frames.length > 1) {
+    if (fixedReg?.state !== undefined && frames.length === 2) {
+      const rw = pDef
+        ? Math.round(normalizedToRealWorld(pDef, clamp01(rawVal)))
+        : Math.round(rawVal);
+      frameIdx = rw === fixedReg.state ? 1 : 0;
+    } else if (controller.primitive === 'VU' || controller.primitive === 'PolygonVU') {
+      // VU Clip LEDs (e.g. C6 / MetaFlanger / Enigma) are driven by live meter level (not static
+      // ParamXML InitialValue=0 dB which normalizes to 1.0): frame 0 = unclipped, last = clipped.
+      const meterLevel = binding.getMeter ? binding.getMeter(pKey) : rawVal;
+      frameIdx = meterLevel >= 0.98 ? frames.length - 1 : 0;
+    } else {
+      const idx =
+        rawVal > 1
+          ? Math.round(rawVal)
+          : Math.round(clamp01(rawVal) * Math.max(1, discreteSteps - 1));
+      frameIdx = Math.max(0, Math.min(frames.length - 1, idx));
+    }
+  }
+
+  const resId = useAnimatedFrame(frames[Math.min(frameIdx, Math.max(0, frames.length - 1))]);
+  const src = resId ? resolveSprite(resId) : undefined;
+  if (!src) return null;
+
+  return (
+    <div
+      style={{
+        position: 'absolute',
+        left: `${rect.l}px`,
+        top: `${rect.t}px`,
+        width: `${rect.w}px`,
+        height: `${rect.h}px`,
+        zIndex: controller.zIndex + 1,
+        pointerEvents: 'none',
+      }}
+    >
+      <NativeOverflowSpriteImg
+        resId={resId}
+        src={src}
+        rect={rect}
+        resolveSpriteScale={resolveSpriteScale}
+      />
     </div>
   );
 };

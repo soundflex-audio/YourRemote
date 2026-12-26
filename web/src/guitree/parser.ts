@@ -188,6 +188,10 @@ export interface GuiController {
   drawArea?: GuiRect;
   backgroundPictRect?: GuiRect;
   thumbMovementArea?: GuiRect;
+  /** Optional `<TextWindowRelativeToThumb>` box relative to Slider thumb top-left */
+  textWindowRelativeToThumb?: GuiRect;
+  /** Optional `<ToggleRect>` hit box relative to SliderToggle thumb top-left */
+  toggleRect?: GuiRect;
   direction?: string;
   maxSelection: number;
   group?: string;
@@ -765,12 +769,21 @@ function getFirstChildByTag(
 function parseRectFromNode(node: XmlNode | undefined, fallback?: GuiRect): GuiRect {
   if (!node) return fallback ? { ...fallback } : { l: 0, t: 0, w: 0, h: 0 };
   const a = node.attrs;
-  return {
-    l: parseNumber(a.l ?? a.left ?? a.x, fallback?.l ?? 0),
-    t: parseNumber(a.t ?? a.top ?? a.y, fallback?.t ?? 0),
-    w: parseNumber(a.w ?? a.width, fallback?.w ?? 0),
-    h: parseNumber(a.h ?? a.height, fallback?.h ?? 0),
-  };
+  const l = parseNumber(a.l ?? a.left ?? a.x, fallback?.l ?? 0);
+  const t = parseNumber(a.t ?? a.top ?? a.y, fallback?.t ?? 0);
+  const hasExplicitW = a.w !== undefined || a.width !== undefined;
+  const hasExplicitH = a.h !== undefined || a.height !== undefined;
+  const w = hasExplicitW
+    ? parseNumber(a.w ?? a.width, fallback?.w ?? 0)
+    : a.right !== undefined || a.r !== undefined
+      ? Math.max(0, parseNumber(a.right ?? a.r, l) - l)
+      : (fallback?.w ?? 0);
+  const h = hasExplicitH
+    ? parseNumber(a.h ?? a.height, fallback?.h ?? 0)
+    : a.bottom !== undefined || a.b !== undefined
+      ? Math.max(0, parseNumber(a.bottom ?? a.b, t) - t)
+      : (fallback?.h ?? 0);
+  return { l, t, w, h };
 }
 
 function parseColorFromNode(node: XmlNode | undefined): GuiColor | undefined {
@@ -878,7 +891,9 @@ function parseTextWinNode(
   const truncNode = getFirstChildByTag(node, 'TextTruncRule', activeSubComp, preferredOs);
   const linesNode = getFirstChildByTag(node, 'NumOfLines', activeSubComp, preferredOs);
   const showHoverNode = getFirstChildByTag(node, 'ShowOnHover', activeSubComp, preferredOs);
-  const hiddenNode = getFirstChildByTag(node, 'Hidden', activeSubComp, preferredOs);
+  const hiddenNode = getChildrenByTag(node, 'Hidden', activeSubComp, preferredOs).find(
+    (h) => !h.attrs.Affiliation,
+  );
   const imgNodes = getChildrenByTag(node, 'Image', activeSubComp, preferredOs);
   const eraseImg = imgNodes.find((i) => i.attrs.Type === 'EraseBitmap');
 
@@ -971,6 +986,7 @@ export function resolvePrimitiveKind(classType: string, isCustom: boolean): GuiP
   if (clean.includes('TextKnob')) return 'TextKnob';
   if (clean.includes('RadioButton')) return 'RadioButton';
   if (clean === 'IncrementToggle' || clean === 'DecrementToggle') return 'IncDec';
+  if (clean.includes('Slider')) return 'Slider';
   if (
     clean.includes('Toggle') ||
     clean === 'AutoTrim' ||
@@ -985,7 +1001,6 @@ export function resolvePrimitiveKind(classType: string, isCustom: boolean): GuiP
     return 'DynamicPopup';
   }
   if (clean.includes('Popup')) return 'Popup';
-  if (clean.includes('Slider')) return 'Slider';
   if (clean.includes('Marker')) return 'Marker';
   if (clean.includes('DigitDisplay')) return 'DigitDisplay';
   if (clean.endsWith('PolygonVU')) return 'PolygonVU';
@@ -1049,6 +1064,8 @@ function extractController(
   for (const flagsNode of getChildrenByTag(node, 'Flags', activeSubComp, preferredOs)) {
     for (const flag of flagsNode.children) {
       if (!matchesSubComp(flag.attrs.SubComp, activeSubComp)) continue;
+      // Ignore host-specific Affiliation overrides (e.g. Affiliation="wppi" hiding DPR-402 Collapse)
+      if (flag.attrs.Affiliation) continue;
       if (flag.attrs.Value !== undefined) {
         const v = flag.attrs.Value.toLowerCase();
         flags[flag.tag] = v === 'true' ? true : v === 'false' ? false : flag.attrs.Value;
@@ -1103,6 +1120,8 @@ function extractController(
   let drawArea: GuiRect | undefined;
   let backgroundPictRect: GuiRect | undefined;
   let thumbMovementArea: GuiRect | undefined;
+  let textWindowRelativeToThumb: GuiRect | undefined;
+  let toggleRect: GuiRect | undefined;
   let sequenceResId: string | undefined;
   let sequenceSteps: number | undefined;
   let subSequenceSteps: number | undefined;
@@ -1176,6 +1195,28 @@ function extractController(
       thumbMovementArea = parseRectFromNode(thumbAreaNode);
       thumbMovementArea.l += ox;
       thumbMovementArea.t += oy;
+    }
+
+    const twRelThumbNode = getFirstChildByTag(
+      classNode,
+      'TextWindowRelativeToThumb',
+      activeSubComp,
+      preferredOs,
+    );
+    if (twRelThumbNode) {
+      const r = parseRectFromNode(twRelThumbNode);
+      if (r.w > 0 && r.h > 0) textWindowRelativeToThumb = r;
+    }
+
+    const toggleRectNode = getFirstChildByTag(
+      classNode,
+      'ToggleRect',
+      activeSubComp,
+      preferredOs,
+    );
+    if (toggleRectNode) {
+      const r = parseRectFromNode(toggleRectNode);
+      if (r.w > 0 && r.h > 0) toggleRect = r;
     }
 
     // Class-level Image entries (RotationKnob sequence, IncDec Released/Pushed, Marker On/Off, Tab Released/Pushed)
@@ -1600,6 +1641,8 @@ function extractController(
     drawArea,
     backgroundPictRect,
     thumbMovementArea,
+    textWindowRelativeToThumb,
+    toggleRect,
     direction: dirNode?.text?.toLowerCase() || undefined,
     maxSelection: parseNumber(maxSelNode?.text, 0),
     group: groupNode?.attrs.Name || undefined,
@@ -1967,7 +2010,10 @@ export function parseGuiXml(xml: string, options: ParseGuiTreeOptions = {}): Par
           preferredOs,
           defaultFont,
         );
-        controllers.push(ctrl);
+        // Skip leaked unexpanded template placeholder controllers (e.g. "$(GUI_NAME_BASE)...")
+        if (!ctrl.name.includes('$(')) {
+          controllers.push(ctrl);
+        }
       } else if (child.tag === 'Instance') {
         const tplName = expandVariables(child.attrs.Template || '', scope);
         const tpl = templates.get(tplName);

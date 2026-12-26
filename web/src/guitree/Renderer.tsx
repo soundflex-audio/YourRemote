@@ -32,9 +32,11 @@ import {
   type ParsedSkinTable,
 } from './parser';
 import {
+  ExternalBitmapWinOverlay,
   ExternalTextWinOverlay,
   STANDARD_WIDGETS,
   StaticPictureWidget,
+  getExternalBitmapWins,
   getExternalTextWins,
   type CustomWidgetRegistry,
   type GuiTreeBinding,
@@ -904,6 +906,20 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
       string,
       { rect: { l: number; t: number; w: number; h: number }; zIndex: number; tabs: GuiController[] }
     >();
+    const resolveControlledGroup = (group: string | undefined): string | undefined => {
+      if (!group) return undefined;
+      if (controlledGroupSet.has(group)) return group;
+      // Match subgroup prefixes separated by '-' or space (e.g. RVerb "Damp-Low" -> "Damp",
+      // Atlas Reverb "EQ Wide Hover" -> "EQ Wide"), intentionally excluding '_' so permanent
+      // channel strips like CLA Epic "DLYSLAP_CHAN" remain unaffected.
+      for (const tg of controlledGroupSet) {
+        if (group.startsWith(`${tg}-`) || group.startsWith(`${tg} `)) {
+          return tg;
+        }
+      }
+      return undefined;
+    };
+
     if (!activeTree) {
       return {
         controlledGroupSet,
@@ -911,6 +927,7 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
         controlledControlSet,
         activeControlSet,
         activeTabViewRect,
+        resolveControlledGroup,
         alphaTabOverlays: [] as Array<{
           key: string;
           rect: { l: number; t: number; w: number; h: number };
@@ -995,7 +1012,8 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
       if (ctrl.flags.Hidden === true || ctrl.masterAlpha === 0) continue;
       if (ctrl.primitive !== 'Tab' || !ctrl.tabGroup) continue;
       if (controlledControlSet.has(ctrl.name) && !activeControlSet.has(ctrl.name)) continue;
-      if (ctrl.group && controlledGroupSet.has(ctrl.group) && !activeGroupSet.has(ctrl.group)) {
+      const matchedTabGrp = resolveControlledGroup(ctrl.group);
+      if (matchedTabGrp && !activeGroupSet.has(matchedTabGrp)) {
         continue;
       }
       const bindKey = bindBy === 'param' && ctrl.primaryParam ? ctrl.primaryParam : ctrl.name;
@@ -1025,6 +1043,7 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
       controlledControlSet,
       activeControlSet,
       activeTabViewRect,
+      resolveControlledGroup,
       alphaTabOverlays,
     };
   }, [activeTree, activeParams, effectiveBinding, bindBy]);
@@ -1190,11 +1209,11 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
       {/* Expanded <cCONTROLLER> tree in exact z-order */}
       {activeTree.controllers.map((ctrl) => {
         if (ctrl.flags.Hidden === true || ctrl.masterAlpha === 0) return null;
-        if (
-          ctrl.group &&
-          tabEngine.controlledGroupSet.has(ctrl.group) &&
-          !tabEngine.activeGroupSet.has(ctrl.group)
-        ) {
+        // Skip rect-less <ChildControl /> helpers (e.g. MaxxVolume "Leveler On") that are
+        // positioned and rendered by their owning parent controller (e.g. SliderToggle ToggleRect).
+        if (ctrl.flags.ChildControl === true && ctrl.rect.w <= 0 && ctrl.rect.h <= 0) return null;
+        const matchedTabGrp = tabEngine.resolveControlledGroup(ctrl.group);
+        if (matchedTabGrp && !tabEngine.activeGroupSet.has(matchedTabGrp)) {
           return null;
         }
         if (
@@ -1249,6 +1268,10 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
         const externalTextWins = allowExternalText
           ? getExternalTextWins(ctrl).filter((tw) => !tw.hidden && (!tw.showOnHover || isInteracting))
           : [];
+        const externalBitmapWins =
+          !customWidgets?.[ctrl.name] && !customWidgets?.[ctrl.classType]
+            ? getExternalBitmapWins(ctrl)
+            : [];
 
         const widgetEl = (
           <WidgetComp
@@ -1265,6 +1288,7 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
             scale={effectiveScale}
             subComp={subComp}
             bypassed={bypassed}
+            controllersByName={activeTree.controllersByName}
           />
         );
 
@@ -1295,6 +1319,17 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
             ) : (
               widgetEl
             )}
+            {externalBitmapWins.map((bw, bwIdx) => (
+              <ExternalBitmapWinOverlay
+                key={`bw_${bwIdx}`}
+                controller={ctrl}
+                entry={bw}
+                paramTable={activeParams}
+                binding={effectiveBinding}
+                resolveSprite={resolveSprite}
+                resolveSpriteScale={resolveSpriteScale}
+              />
+            ))}
             {externalTextWins.map((tw, twIdx) => (
               <ExternalTextWinOverlay
                 key={`tw_${twIdx}`}
