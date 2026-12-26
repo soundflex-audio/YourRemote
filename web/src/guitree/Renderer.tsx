@@ -1304,7 +1304,22 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
           !customWidgets?.[ctrl.name] &&
           !customWidgets?.[ctrl.classType];
         const externalTextWins = allowExternalText
-          ? getExternalTextWins(ctrl).filter((tw) => !tw.hidden && (!tw.showOnHover || isInteracting))
+          ? getExternalTextWins(ctrl).filter((tw) => {
+              if (tw.hidden || (tw.showOnHover && !isInteracting)) return false;
+              // Graph / Custom widgets declare hover-only cursor readouts (e.g. F6/EMO-Q4/REQ
+              // PARAM_FREQUENCY_CURSOR / PARAM_MAGNITUDE_CURSOR) and dynamic status readouts
+              // (TRACT Status Message) as external TextWins; hide unless static Free text or
+              // backed by a live non-cursor host display string.
+              if (ctrl.primitive === 'Custom') {
+                const twType = tw.type?.toLowerCase() ?? '';
+                if (twType === 'free') return true;
+                const twKey = tw.paramName || bindKey;
+                if (/cursor/i.test(tw.paramName ?? '')) return false;
+                const liveDisp = effectiveBinding.getDisplay(twKey);
+                return Boolean(liveDisp && liveDisp.trim().length > 0);
+              }
+              return true;
+            })
           : [];
         const externalBitmapWins =
           !customWidgets?.[ctrl.name] && !customWidgets?.[ctrl.classType]
@@ -1368,17 +1383,22 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
                 resolveSpriteScale={resolveSpriteScale}
               />
             ))}
-            {externalTextWins.map((tw, twIdx) => (
-              <ExternalTextWinOverlay
-                key={`tw_${twIdx}`}
-                controller={ctrl}
-                textWin={tw}
-                bindKey={bindKey}
-                param={param}
-                binding={effectiveBinding}
-                resolveSprite={resolveSprite}
-              />
-            ))}
+            {externalTextWins.map((tw, twIdx) => {
+              const twBindKey = tw.paramName || bindKey;
+              const twParam =
+                (tw.paramName ? activeParams?.byName.get(tw.paramName) : undefined) ?? param;
+              return (
+                <ExternalTextWinOverlay
+                  key={`tw_${twIdx}`}
+                  controller={ctrl}
+                  textWin={tw}
+                  bindKey={twBindKey}
+                  param={twParam}
+                  binding={effectiveBinding}
+                  resolveSprite={resolveSprite}
+                />
+              );
+            })}
           </React.Fragment>
         );
       })}

@@ -341,10 +341,57 @@ function resolveDisplayText(
   }
   const hostDisp = binding.getDisplay(bindKey);
   if (hostDisp !== undefined && hostDisp !== '') return hostDisp;
+
+  // Fallback to static XML MenuItemList (own or sibling Popup sharing primaryParam) when host
+  // TranslateController display is unavailable (e.g. OVox Note Mapper Root, TRACT Type/Banding Popups).
+  const menuLabels =
+    controller.menuItems && controller.menuItems.length > 0
+      ? controller.menuItems
+      : controller.fallbackMenuItems;
+  const menuStates =
+    controller.menuItems && controller.menuItems.length > 0
+      ? controller.menuItemStates
+      : controller.fallbackMenuItemStates;
+  if (
+    menuLabels &&
+    menuLabels.length > 0 &&
+    (controller.primitive === 'Popup' ||
+      controller.primitive === 'DynamicPopup' ||
+      param?.scaleType.toLowerCase() === 'toggle')
+  ) {
+    if (menuStates && menuStates.some((s) => s !== undefined) && param) {
+      const rw = Math.round(normalizedToRealWorld(param, clamp01(val)));
+      const stateIdx = menuStates.findIndex((s) => s === rw);
+      if (stateIdx >= 0 && menuLabels[stateIdx]) return menuLabels[stateIdx];
+    }
+    const idx = Math.max(
+      0,
+      Math.min(
+        menuLabels.length - 1,
+        val > 1 ? Math.round(val) : Math.round(clamp01(val) * (menuLabels.length - 1)),
+      ),
+    );
+    if (menuLabels[idx] !== undefined && menuLabels[idx] !== '') {
+      return menuLabels[idx];
+    }
+  }
+
   if (param) {
     const df = param.displayFunction?.toLowerCase() ?? '';
-    // Unbound host-string placeholders (DisplayTheSame with no host value) should stay blank rather than printing "0"
-    if (df === 'displaythesame' && binding.hasParam && !binding.hasParam(bindKey)) {
+    // Unbound host-string placeholders (DisplayTheSame with no host display text) stay blank
+    if (df === 'displaythesame') {
+      return '';
+    }
+    // DynamicPopup / Popup without static MenuItemList or ParamXML discreteLabels whose custom
+    // C++ DisplayFunction produces names (e.g. TRACT Smaart Views/Meas/Avg, OVox Scale/Chord
+    // presets) must not stamp raw table indices (63, 7, 16) when host display text is unavailable.
+    if (
+      (controller.primitive === 'Popup' || controller.primitive === 'DynamicPopup') &&
+      (!menuLabels || menuLabels.length === 0) &&
+      Object.keys(param.discreteLabels).length === 0 &&
+      (df === '' ||
+        !/^display(?:float|int|db|freq|hz|ms|sec|percent|gain|time|pan|ratio|num)/i.test(df))
+    ) {
       return '';
     }
     if (df.includes('off') && val <= 0.0005) {
@@ -3504,6 +3551,20 @@ export const DigitDisplayWidget: GuiWidgetComponent = ({
     }
   }
 
+  // When a status-coded loudness DigitDisplay (WLM / WLM Plus) sits at its uninitialized DSP floor
+  // (e.g. "-120" when Minimum=-120 before audio playback), display its idle defaultValue (-80 / 0)
+  // rather than showing "-120" or truncating integer digits into "-12" / "-1".
+  if (
+    cfg?.useFirstDigitAsStatus &&
+    param &&
+    param.min <= -100 &&
+    Number.isFinite(param.defaultValue) &&
+    param.defaultValue > param.min &&
+    displayText === String(Math.round(param.min))
+  ) {
+    displayText = String(Math.trunc(param.defaultValue));
+  }
+
   // 3) AlwaysDisplayMaximumDigits (prepends spaces up to MaximumDisplayDigits)
   if (
     cfg?.alwaysMaxDigits &&
@@ -3516,7 +3577,14 @@ export const DigitDisplayWidget: GuiWidgetComponent = ({
   }
 
   let chars = Array.from(displayText);
-  if (cfg?.maxDigits && cfg.maxDigits > 0 && chars.length > cfg.maxDigits) {
+  // Only right-truncate fractional precision when a decimal point is present; never chop trailing
+  // integer digits off a whole number (which would divide "-120" by 10 into "-12").
+  if (
+    cfg?.maxDigits &&
+    cfg.maxDigits > 0 &&
+    chars.length > cfg.maxDigits &&
+    displayText.includes('.')
+  ) {
     chars = chars.slice(0, cfg.maxDigits);
     if (chars[chars.length - 1] === '.') {
       chars = chars.slice(0, -1);

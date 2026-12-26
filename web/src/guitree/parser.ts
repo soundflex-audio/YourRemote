@@ -58,6 +58,8 @@ export type GuiBitmapFrame =
 
 export interface GuiTextWin {
   type: string;
+  /** Owning `<Param Name="...">` inside multi-param controllers (e.g. CAnalyzerGraph cursor readouts) */
+  paramName?: string;
   freeText?: string;
   rect?: GuiRect;
   font?: GuiFont;
@@ -219,7 +221,11 @@ export interface GuiController {
   divisions?: GuiRadioDivision[];
   radioGrid?: { cols: number; rows: number };
   menuItems?: string[];
+  menuItemStates?: Array<number | undefined>;
   menuItemImages?: Array<string | undefined>;
+  /** Static MenuItem labels inherited from a sibling Popup sharing the same primaryParam (display fallback only) */
+  fallbackMenuItems?: string[];
+  fallbackMenuItemStates?: Array<number | undefined>;
   incDecConstant?: number;
   hasExplicitIncDecConstant?: boolean;
   slit?: GuiSliderSlit;
@@ -1128,6 +1134,7 @@ function extractController(
   let divisions: GuiRadioDivision[] | undefined;
   let radioGrid: { cols: number; rows: number } | undefined;
   let menuItems: string[] | undefined;
+  let menuItemStates: Array<number | undefined> | undefined;
   let menuItemImages: Array<string | undefined> | undefined;
   let incDecConstant: number | undefined;
   let hasExplicitIncDecConstant = false;
@@ -1286,6 +1293,13 @@ function extractController(
     if (menuListNode) {
       const mNodes = getChildrenByTag(menuListNode, 'MenuItem', activeSubComp, preferredOs);
       menuItems = mNodes.map((m) => m.text.trim());
+      const parsedStates = mNodes.map((m) => {
+        const raw = m.attrs.State !== undefined ? Number(m.attrs.State) : NaN;
+        return Number.isFinite(raw) ? raw : undefined;
+      });
+      if (parsedStates.some((s) => s !== undefined)) {
+        menuItemStates = parsedStates;
+      }
       menuItemImages = mNodes.map((m) => {
         const img = getFirstChildByTag(m, 'Image', activeSubComp, preferredOs);
         return img?.attrs.ResID?.trim() || undefined;
@@ -1546,9 +1560,11 @@ function extractController(
         }
       }
 
+      const ownerParamName = pNode.attrs.Name?.trim() || undefined;
       const directTextWins: GuiTextWin[] = [];
       for (const tw of getChildrenByTag(pNode, 'TextWin', activeSubComp, preferredOs)) {
         const parsed = parseTextWinNode(tw, activeSubComp, preferredOs, defaultFont);
+        parsed.paramName = ownerParamName;
         if (parsed.rect) {
           parsed.rect = {
             ...parsed.rect,
@@ -1572,6 +1588,7 @@ function extractController(
             defaultFont,
             inherited,
           );
+          parsed.paramName = ownerParamName;
           if (parsed.rect) {
             parsed.rect = {
               ...parsed.rect,
@@ -1665,6 +1682,7 @@ function extractController(
     divisions,
     radioGrid,
     menuItems,
+    menuItemStates,
     menuItemImages,
     incDecConstant,
     hasExplicitIncDecConstant,
@@ -2142,9 +2160,25 @@ export function parseGuiXml(xml: string, options: ParseGuiTreeOptions = {}): Par
   });
 
   const controllersByName = new Map<string, GuiController>();
+  const menuByParam = new Map<
+    string,
+    { items: string[]; states?: Array<number | undefined> }
+  >();
   for (const c of controllers) {
     if (c.name) {
       controllersByName.set(c.name, c);
+    }
+    if (c.primaryParam && c.menuItems && c.menuItems.length > 0 && !menuByParam.has(c.primaryParam)) {
+      menuByParam.set(c.primaryParam, { items: c.menuItems, states: c.menuItemStates });
+    }
+  }
+  for (const c of controllers) {
+    if (c.primaryParam && (!c.menuItems || c.menuItems.length === 0)) {
+      const siblingMenu = menuByParam.get(c.primaryParam);
+      if (siblingMenu) {
+        c.fallbackMenuItems = siblingMenu.items;
+        c.fallbackMenuItemStates = siblingMenu.states;
+      }
     }
   }
 
