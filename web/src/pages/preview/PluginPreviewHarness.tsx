@@ -371,6 +371,11 @@ export const PluginPreviewHarness: React.FC = () => {
       const finalImgs = stage ? Array.from(stage.querySelectorAll('img')) : [];
       const brokenImgs = finalImgs.filter((img) => !img.complete || img.naturalWidth === 0).length;
       const isEmpty = loadedTree.controllers.length === 0 && loadedTree.picts.length === 0;
+      const stageRect = stage ? stage.getBoundingClientRect() : null;
+      const actualW =
+        stageRect && stageRect.width > 0 ? Math.round(stageRect.width) : loadedTree.viewRect.w;
+      const actualH =
+        stageRect && stageRect.height > 0 ? Math.round(stageRect.height) : loadedTree.viewRect.h;
 
       window.__YR_PREVIEW_READY = {
         token: activeToken,
@@ -378,8 +383,8 @@ export const PluginPreviewHarness: React.FC = () => {
         query,
         bundle: entry.name,
         subComp: activeSubComp,
-        width: loadedTree.viewRect.w,
-        height: loadedTree.viewRect.h,
+        width: actualW,
+        height: actualH,
         controllers: loadedTree.controllers.length,
         picts: loadedTree.picts.length,
         brokenImgs,

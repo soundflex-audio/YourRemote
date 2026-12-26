@@ -723,9 +723,15 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
         if (activeParams.byName.has(pName)) {
           const isCollapsed = effectiveBinding.getValue(pName) >= 0.5;
           if (isCollapsed) return 'Collapsed';
-          return activeSkins.byName.has('Expanded') ? 'Expanded' : 'Default';
+          return 'Default';
         }
       }
+    }
+    if (activeSkins.byName.has('Simple') && activeParams.byName.has('PARAM_COLLAPSE')) {
+      return effectiveBinding.getValue('PARAM_COLLAPSE') >= 0.5 ? 'Simple' : 'Default';
+    }
+    if (activeSkins.byName.has('Main') && activeParams.byName.has('PARAM_SKIN')) {
+      return effectiveBinding.getValue('PARAM_SKIN') >= 0.5 ? 'Main' : 'Default';
     }
     if (activeSkins.byName.has('open') && activeParams.byName.has('PARAM_EXPAND_TAB')) {
       return effectiveBinding.getValue('PARAM_EXPAND_TAB') >= 0.5 ? 'open' : 'Default';
@@ -1212,6 +1218,18 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
         // Skip rect-less <ChildControl /> helpers (e.g. MaxxVolume "Leveler On") that are
         // positioned and rendered by their owning parent controller (e.g. SliderToggle ToggleRect).
         if (ctrl.flags.ChildControl === true && ctrl.rect.w <= 0 && ctrl.rect.h <= 0) return null;
+        // Skip Waves internal debug-only <DefaultDraw /> controls that have no artwork sprites
+        // (e.g. Vocal Bender CorrectionTc*, Waves Harmony DBG_TP*, TrueVerb DSPSGain, PuigTec resH/L).
+        if (
+          ctrl.flags.DefaultDraw === true &&
+          Object.keys(ctrl.selectionImages).length === 0 &&
+          ctrl.backgroundImages.length === 0 &&
+          ctrl.classImages.length === 0 &&
+          ctrl.bitmapFrames.length === 0 &&
+          !ctrl.sequenceResId
+        ) {
+          return null;
+        }
         const matchedTabGrp = tabEngine.resolveControlledGroup(ctrl.group);
         if (matchedTabGrp && !tabEngine.activeGroupSet.has(matchedTabGrp)) {
           return null;

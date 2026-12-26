@@ -2176,12 +2176,14 @@ export interface ParsedSkinControllerPatch {
   hasParams: boolean;
   hasImages: boolean;
   hasDirection: boolean;
+  hasGroup: boolean;
   parsed: GuiController;
 }
 
 export interface ParsedSkinDef {
   name: string;
   fatherName?: string;
+  hideControls?: boolean;
   viewRect?: GuiRect;
   picts?: GuiImageEntry[];
   additionalPictLists?: GuiImageEntry[][];
@@ -2232,6 +2234,7 @@ export function parseSkinXml(
     const name = skinNode.attrs.Name?.trim();
     if (!name) continue;
     const fatherName = skinNode.attrs.FatherName?.trim() || undefined;
+    const hideControls = skinNode.attrs.HideControls?.trim().toLowerCase() === 'true';
 
     // 1. Optional <ViewRect_List>
     let viewRect: GuiRect | undefined;
@@ -2294,6 +2297,9 @@ export function parseSkinXml(
         const hasDirection = Boolean(
           getFirstChildByTag(cNode, 'Direction', activeSubComp, preferredOs),
         );
+        const hasGroup = Boolean(
+          getFirstChildByTag(cNode, 'Group', activeSubComp, preferredOs),
+        );
         const parsed = extractController(cNode, 0, activeSubComp, preferredOs);
         controlPatches.push({
           name: ctrlName,
@@ -2303,6 +2309,7 @@ export function parseSkinXml(
           hasParams,
           hasImages,
           hasDirection,
+          hasGroup,
           parsed,
         });
       }
@@ -2311,6 +2318,7 @@ export function parseSkinXml(
     const def: ParsedSkinDef = {
       name,
       fatherName,
+      hideControls,
       viewRect,
       picts,
       additionalPictLists,
@@ -2365,29 +2373,52 @@ export function applySkinToTree(
       additionalPictLists = skin.additionalPictLists ?? [];
       additionalPicts = additionalPictLists.flat();
     }
-    if (skin.controlPatches.length > 0) {
+    if (skin.controlPatches.length > 0 || skin.hideControls) {
       const patchByName = new Map<string, ParsedSkinControllerPatch>();
       for (const p of skin.controlPatches) {
         patchByName.set(p.name, p);
       }
+      const matchedNames = new Set<string>();
       controllers = controllers.map((orig) => {
         const patch = patchByName.get(orig.name);
-        if (!patch) return orig;
+        if (!patch) {
+          // Waves <Skin HideControls="true"> hides every ancestor control not explicitly listed
+          if (skin.hideControls) {
+            return { ...orig, flags: { ...orig.flags, Hidden: true } };
+          }
+          return orig;
+        }
+        matchedNames.add(orig.name);
         const p = patch.parsed;
+        const nextFlags = patch.hasFlags ? { ...orig.flags, ...p.flags } : { ...orig.flags };
+        if (skin.hideControls && !(patch.hasFlags && p.flags.Hidden === true)) {
+          nextFlags.Hidden = false;
+        }
         const next: GuiController = {
           ...orig,
-          flags: patch.hasFlags ? { ...orig.flags, ...p.flags } : { ...orig.flags },
+          flags: nextFlags,
         };
+        if (patch.hasGroup) {
+          next.group = p.group;
+        }
         if (patch.hasClass) {
           next.classType = p.classType;
           next.isCustomClass = p.isCustomClass;
           next.primitive = p.primitive;
           next.classImages = p.classImages;
+          next.tabGroup = p.tabGroup ?? orig.tabGroup;
+          next.controlledGroups = p.controlledGroups;
+          next.controlledControls = p.controlledControls;
+          next.tabViewRect = p.tabViewRect;
           if (p.sequenceResId !== undefined) next.sequenceResId = p.sequenceResId;
           if (p.sequenceSteps !== undefined) next.sequenceSteps = p.sequenceSteps;
           if (p.subSequenceSteps !== undefined) next.subSequenceSteps = p.subSequenceSteps;
           if (p.drawArea !== undefined) next.drawArea = p.drawArea;
           if (p.thumbMovementArea !== undefined) next.thumbMovementArea = p.thumbMovementArea;
+          if (p.textWindowRelativeToThumb !== undefined) {
+            next.textWindowRelativeToThumb = p.textWindowRelativeToThumb;
+          }
+          if (p.toggleRect !== undefined) next.toggleRect = p.toggleRect;
           if (p.divisions !== undefined) next.divisions = p.divisions;
           if (p.radioGrid !== undefined) next.radioGrid = p.radioGrid;
           if (p.menuItems !== undefined) next.menuItems = p.menuItems;
@@ -2413,10 +2444,19 @@ export function applySkinToTree(
           next.primaryParam = p.primaryParam ?? orig.primaryParam;
           next.bitmapFrames = p.bitmapFrames;
           next.textWin = p.textWin;
+          next.textWins = p.textWins;
+          next.directTextWins = p.directTextWins;
           next.stateTextWins = p.stateTextWins;
         }
         return next;
       });
+      // Append any skin-only controls not present in the base tree
+      for (const patch of skin.controlPatches) {
+        if (matchedNames.has(patch.name)) continue;
+        if (patch.hasClass && patch.hasRect) {
+          controllers.push({ ...patch.parsed, zIndex: controllers.length });
+        }
+      }
     }
   }
 
