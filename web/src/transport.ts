@@ -256,7 +256,9 @@ export class YourRemoteTransport {
   >();
   private pluginGraphListeners = new Set<(frame: PluginGraphFrame) => void>();
 
-  constructor(private readonly cb: TransportCallbacks) {}
+  private readonly cb: TransportCallbacks;
+
+  constructor(cb: TransportCallbacks) { this.cb = cb; }
 
   isConnected(): boolean {
     return this.sendRaw !== null;

@@ -1,10 +1,12 @@
+import { updateSlotFlags, type CachedPluginParams, type PluginSlotState } from './pluginSlot.ts';
+export type { CachedPluginParams } from './pluginSlot.ts';
 import { useCallback, useEffect, useId, useMemo, useState, useSyncExternalStore } from 'react';
 import type { GuiDisplayFormat, GuiTreeBinding } from './guitree/widgets';
 import {
   isWmsdWriteAllowed,
   type ConnectionStatus,
   type YourRemoteTransport,
-} from './transport';
+} from './transport.ts';
 import {
   trackKey,
   type AvailablePluginItem,
@@ -21,7 +23,7 @@ import {
   type WmsdQueryItem,
   type WmsdSubscription,
   type WmsdValueEntry,
-} from './types';
+} from './types.ts';
 
 export const MAX_WMSD_BATCH = 256;
 const DEFAULT_RPC_TIMEOUT_MS = 4000;
@@ -41,17 +43,6 @@ export interface WmsdCachedValue {
   ok: boolean;
   value: number;
   text: string;
-  updatedAt: number;
-}
-
-export interface CachedPluginParams {
-  track: TrackId;
-  slot: number;
-  pluginName: string;
-  subcomp: string;
-  params: PluginParamEntry[];
-  disabledParams: Set<string>;
-  paramSubSeq: Map<string, number>;
   updatedAt: number;
 }
 
@@ -75,7 +66,13 @@ export function pluginSlotKey(track: TrackId, slot: number): string {
   return `${track.track_type}:${track.index}:${slot}`;
 }
 
+function slotOf(addr: WmsdAddr): string {
+  return pluginSlotKey({ track_type: addr.tt, index: addr.track }, addr.sec_type ?? -1);
+}
+
 interface PendingRpc<T> {
+  slotKey?: string;
+  revision: number;
   resolve: (val: T) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -184,12 +181,9 @@ export class WmsdClientStore {
 
   private readonly values = new Map<string, WmsdCachedValue>();
   private readonly props = new Map<string, WmsdPropsEntry>();
-  private readonly pluginParams = new Map<string, CachedPluginParams>();
-  private readonly pluginDisabledParams = new Map<string, Set<string>>();
-  private readonly pluginParamSubSeq = new Map<string, Map<string, number>>();
-  private readonly pluginParamAlgStates = new Map<string, Map<string, number>>();
-  private readonly pluginParamImageIdx = new Map<string, Map<string, number>>();
-  private readonly disabledRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly slots = new Map<string, PluginSlotState>();
+  private slotRevision = 0;
+  private readonly changingSlots = new Set<string>();
   /** Learned numeric format (suffix + decimals) per continuous WMSD key */
   private readonly displayFormats = new Map<string, GuiDisplayFormat>();
   private readonly extMeters = new Map<string, MeterExtReading>();
@@ -220,10 +214,12 @@ export class WmsdClientStore {
   private readonly unsubStatus: () => void;
   private readonly unsubExtMeters: () => void;
 
-  constructor(
-    private readonly transport: YourRemoteTransport,
-    private readonly rpcTimeoutMs = DEFAULT_RPC_TIMEOUT_MS,
-  ) {
+  private readonly transport: YourRemoteTransport;
+  private readonly rpcTimeoutMs: number;
+
+  constructor(transport: YourRemoteTransport, rpcTimeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
+    this.transport = transport;
+    this.rpcTimeoutMs = rpcTimeoutMs;
     this.unsubReliable = transport.addReliableListener((msg) => this.handleServerMsg(msg));
     this.unsubStatus = transport.addStatusListener((status) => this.handleStatus(status));
     this.unsubExtMeters = transport.addExtMeterListener((samples) => {
@@ -284,8 +280,23 @@ export class WmsdClientStore {
     return this.props.get(wmsdKey(addr));
   }
 
+  private slotState(key: string): PluginSlotState {
+    let state = this.slots.get(key);
+    if (!state) {
+      state = { revision: 0 };
+      this.slots.set(key, state);
+    }
+    return state;
+  }
+
+  /** Null while replacing the slot. Mounted views reload once the operation settles. */
+  getSlotRevision(track: TrackId, slot: number): number | null {
+    const key = pluginSlotKey(track, slot);
+    return this.changingSlots.has(key) ? null : this.slots.get(key)?.revision ?? 0;
+  }
+
   getCachedPluginParams(track: TrackId, slot: number): CachedPluginParams | undefined {
-    return this.pluginParams.get(pluginSlotKey(track, slot));
+    return this.slots.get(pluginSlotKey(track, slot))?.snapshot;
   }
 
   getActiveDialog(): HostDialogPrompt | null {
@@ -310,19 +321,19 @@ export class WmsdClientStore {
   }
 
   getCachedDisabledParams(track: TrackId, slot: number): ReadonlySet<string> | undefined {
-    return this.pluginDisabledParams.get(pluginSlotKey(track, slot));
+    return this.slots.get(pluginSlotKey(track, slot))?.disabled;
   }
 
   getCachedParamSubSeq(track: TrackId, slot: number): ReadonlyMap<string, number> | undefined {
-    return this.pluginParamSubSeq.get(pluginSlotKey(track, slot));
+    return this.slots.get(pluginSlotKey(track, slot))?.subSeq;
   }
 
   getCachedParamAlgStates(track: TrackId, slot: number): ReadonlyMap<string, number> | undefined {
-    return this.pluginParamAlgStates.get(pluginSlotKey(track, slot));
+    return this.slots.get(pluginSlotKey(track, slot))?.algStates;
   }
 
   getCachedParamImageIdx(track: TrackId, slot: number): ReadonlyMap<string, number> | undefined {
-    return this.pluginParamImageIdx.get(pluginSlotKey(track, slot));
+    return this.slots.get(pluginSlotKey(track, slot))?.imageIdx;
   }
 
   setPluginAlgParam(
@@ -335,18 +346,19 @@ export class WmsdClientStore {
     if (slot < 0 || slot >= 8) {
       return Promise.reject(new Error(`Invalid plugin rack slot: ${slot}`));
     }
+    if (this.changingSlots.has(pluginSlotKey(track, slot))) {
+      return Promise.reject(new Error('Rack slot is changing'));
+    }
     if (optimisticNorm !== undefined && Number.isFinite(optimisticNorm)) {
       const slotKey = pluginSlotKey(track, slot);
-      let algMap = this.pluginParamAlgStates.get(slotKey);
-      if (!algMap) {
-        algMap = new Map<string, number>();
-        this.pluginParamAlgStates.set(slotKey, algMap);
-      }
-      algMap.set(paramName, clamp01(optimisticNorm));
+      const state = this.slotState(slotKey);
+      state.algStates ??= new Map();
+      state.algStates.set(paramName, clamp01(optimisticNorm));
       this.bumpVersion();
     }
     return this.request(this.pendingDisabledParams, 'wmsd_set_plugin_alg_param',
-      reqId => this.transport.sendWmsdSetPluginAlgParam(reqId, track, slot, paramName, realWorld));
+      reqId => this.transport.sendWmsdSetPluginAlgParam(reqId, track, slot, paramName, realWorld),
+      this.rpcTimeoutMs, pluginSlotKey(track, slot));
   }
 
   getPluginDisabledParams(track: TrackId, slot: number): Promise<string[]> {
@@ -354,20 +366,20 @@ export class WmsdClientStore {
       return Promise.reject(new Error(`Invalid plugin rack slot: ${slot}`));
     }
     return this.request(this.pendingDisabledParams, 'wmsd_get_plugin_disabled_params',
-      reqId => this.transport.sendWmsdGetPluginDisabledParams(reqId, track, slot));
+      reqId => this.transport.sendWmsdGetPluginDisabledParams(reqId, track, slot),
+      this.rpcTimeoutMs, pluginSlotKey(track, slot));
   }
 
   scheduleDisabledParamsRefresh(track: TrackId, slot: number, delayMs = 65): void {
     if (slot < 0 || slot >= 8) return;
     const key = pluginSlotKey(track, slot);
-    if (!this.pluginParams.has(key)) return;
-    const prev = this.disabledRefreshTimers.get(key);
-    if (prev) clearTimeout(prev);
-    const t = setTimeout(() => {
-      this.disabledRefreshTimers.delete(key);
+    const state = this.slots.get(key);
+    if (!state?.snapshot) return;
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = setTimeout(() => {
+      state.refreshTimer = undefined;
       void this.getPluginDisabledParams(track, slot).catch(() => {});
     }, delayMs);
-    this.disabledRefreshTimers.set(key, t);
   }
 
   getDisplayFormat(addr: WmsdAddr): GuiDisplayFormat | undefined {
@@ -377,7 +389,7 @@ export class WmsdClientStore {
   private lookupOptionLabel(addr: WmsdNormalizedAddr, value: number): string {
     if (addr.group !== 4 || addr.cid !== 11 || addr.sec_type < 0 || addr.sec_idx < 0) return '';
     const slotKey = pluginSlotKey({ track_type: addr.tt, index: addr.track }, addr.sec_type);
-    const entry = this.pluginParams.get(slotKey)?.params.find((p) => p.param_idx === addr.sec_idx);
+    const entry = this.slots.get(slotKey)?.snapshot?.params.find((p) => p.param_idx === addr.sec_idx);
     if (!entry?.options || entry.options.length === 0) return '';
     const found = entry.options.find((o) => Math.abs(o.value - value) < 0.5);
     return found ? found.label : '';
@@ -456,7 +468,8 @@ export class WmsdClientStore {
       return Promise.reject(new Error(`Invalid plugin rack slot: ${slot}`));
     }
     return this.request(this.pendingPluginParams, 'wmsd_enum_plugin_params',
-      reqId => this.transport.sendWmsdEnumPluginParams(reqId, track, slot));
+      reqId => this.transport.sendWmsdEnumPluginParams(reqId, track, slot),
+      this.rpcTimeoutMs, pluginSlotKey(track, slot));
   }
 
   getPluginPresets(track: TrackId, slot: number): Promise<PluginPresetState> {
@@ -464,7 +477,8 @@ export class WmsdClientStore {
       return Promise.reject(new Error(`Invalid plugin rack slot: ${slot}`));
     }
     return this.request(this.pendingPluginPresets, 'wmsd_get_plugin_presets',
-      reqId => this.transport.sendWmsdGetPluginPresets(reqId, track, slot));
+      reqId => this.transport.sendWmsdGetPluginPresets(reqId, track, slot),
+      this.rpcTimeoutMs, pluginSlotKey(track, slot));
   }
 
   runPluginPresetAction(
@@ -476,7 +490,8 @@ export class WmsdClientStore {
       return Promise.reject(new Error(`Invalid plugin rack slot: ${slot}`));
     }
     return this.request(this.pendingPresetAction, 'wmsd_plugin_preset_action',
-      reqId => this.transport.sendWmsdPluginPresetAction(reqId, track, slot, action));
+      reqId => this.transport.sendWmsdPluginPresetAction(reqId, track, slot, action),
+      this.rpcTimeoutMs, pluginSlotKey(track, slot));
   }
 
   listAvailablePlugins(track: TrackId, slot: number): Promise<AvailablePluginItem[]> {
@@ -484,36 +499,75 @@ export class WmsdClientStore {
       reqId => this.transport.sendWmsdListAvailablePlugins(reqId, track, slot));
   }
 
-  async loadPlugin(
+  loadPlugin(
     track: TrackId,
     slot: number,
     pluginIndex: number,
     pluginName: string,
   ): Promise<void> {
-    try {
-      await this.request(this.pendingRackOp, 'wmsd_load_plugin',
-      reqId => this.transport.sendWmsdLoadPlugin(reqId, track, slot, pluginIndex, pluginName), Math.max(this.rpcTimeoutMs, 6500));
-    } finally {
-      this.invalidateSlotCache(track, slot);
-    }
+    return this.changeSlot(track, slot, 'wmsd_load_plugin', 6500,
+      id => this.transport.sendWmsdLoadPlugin(id, track, slot, pluginIndex, pluginName));
   }
 
-  async removePlugin(track: TrackId, slot: number): Promise<void> {
+  removePlugin(track: TrackId, slot: number): Promise<void> {
+    return this.changeSlot(track, slot, 'wmsd_remove_plugin', 4500,
+      id => this.transport.sendWmsdRemovePlugin(id, track, slot));
+  }
+
+  private async changeSlot(
+    track: TrackId, slot: number, name: string, timeout: number, send: (id: number) => boolean,
+  ): Promise<void> {
+    const key = pluginSlotKey(track, slot);
+    if (this.changingSlots.has(key)) throw new Error('Rack slot is already changing');
+    this.changingSlots.add(key);
+    this.invalidateSlotCache(track, slot);
+    this.bumpVersion();
     try {
-      await this.request(this.pendingRackOp, 'wmsd_remove_plugin',
-      reqId => this.transport.sendWmsdRemovePlugin(reqId, track, slot), Math.max(this.rpcTimeoutMs, 4500));
+      await this.request(this.pendingRackOp, name, send, Math.max(this.rpcTimeoutMs, timeout));
     } finally {
+      // Even a failed replacement may have removed the old plugin.
+      this.changingSlots.delete(key);
       this.invalidateSlotCache(track, slot);
+      if (!this.destroyed && this.transport.isConnected()) this.refreshRackMetadata(track, slot);
+      this.bumpVersion();
     }
   }
 
   private invalidateSlotCache(track: TrackId, slot: number): void {
-    const sk = pluginSlotKey(track, slot);
-    this.pluginParams.delete(sk);
-    this.pluginDisabledParams.delete(sk);
-    this.pluginParamSubSeq.delete(sk);
-    this.pluginParamAlgStates.delete(sk);
-    const metaItems: WmsdQueryItem[] = [0, 1, 3, 4, 6].map((cid) => ({
+    const key = pluginSlotKey(track, slot);
+    clearTimeout(this.slots.get(key)?.refreshTimer);
+    this.slots.set(key, { revision: ++this.slotRevision });
+
+    const error = new Error('Rack slot changed');
+    for (const pending of [this.pendingPluginParams, this.pendingDisabledParams,
+      this.pendingPluginPresets, this.pendingPresetAction]) {
+      for (const [id, rpc] of pending) {
+        if (rpc.slotKey !== key) continue;
+        clearTimeout(rpc.timer);
+        pending.delete(id);
+        rpc.reject(error);
+      }
+    }
+
+    // Group 4 addresses are reused by every plugin loaded into the same slot.
+    const prefix = [track.track_type, track.index, 4, slot, ''].join(':');
+    for (const cache of [this.values, this.props, this.displayFormats,
+      this.pendingReconcileAddrs, this.activeGestureKeys]) {
+      for (const k of cache.keys()) if (k.startsWith(prefix)) cache.delete(k);
+    }
+    for (const [k, flight] of this.inFlightSetByKey) {
+      if (!k.startsWith(prefix)) continue;
+      clearTimeout(flight.timer);
+      this.inFlightSetByKey.delete(k);
+      this.inFlightKeyByReqId.delete(flight.reqId);
+      const queued = this.queuedSetByKey.get(k);
+      this.queuedSetByKey.delete(k);
+      for (const waiter of [...flight.waiters, ...(queued?.waiters ?? [])]) waiter.reject(error);
+    }
+  }
+
+  private refreshRackMetadata(track: TrackId, slot: number): void {
+    const metaItems: WmsdQueryItem[] = [0, 1, 3, 4, 6, 21].map((cid) => ({
       tt: track.track_type,
       track: track.index,
       group: 4,
@@ -522,8 +576,7 @@ export class WmsdClientStore {
       cid,
       mode: 0,
     }));
-    this.batchGet(metaItems).catch(() => {});
-    this.bumpVersion();
+    void this.batchGet(metaItems).catch(() => {});
   }
 
   setSubscribedPluginGraph(track: TrackId | null, slot: number | null): void {
@@ -536,6 +589,9 @@ export class WmsdClientStore {
 
   setValue(addr: WmsdAddr, value: number, mode = 0): Promise<WmsdValueEntry> {
     const norm = normalizeWmsdAddr(addr);
+    if (norm.group === 4 && this.changingSlots.has(slotOf(norm))) {
+      return Promise.reject(new Error('Rack slot is changing'));
+    }
     if (!isWmsdWriteAllowed(norm)) {
       return Promise.reject(
         new Error(`WMSD write blocked by client guard (group=${norm.group}, cid=${norm.cid})`),
@@ -597,6 +653,7 @@ export class WmsdClientStore {
   previewLocalValue(addr: WmsdAddr, value: number): void {
     if (!Number.isFinite(value)) return;
     const norm = normalizeWmsdAddr(addr);
+    if (!this.currentAddress(norm, this.slotRevision)) return;
     const key = wmsdKey(norm);
     this.pendingReconcileAddrs.delete(key);
     const optionLabel = this.lookupOptionLabel(norm, value);
@@ -626,7 +683,7 @@ export class WmsdClientStore {
       return false;
     }
     const slotKey = pluginSlotKey({ track_type: norm.tt, index: norm.track }, norm.sec_type);
-    const entry = this.pluginParams.get(slotKey)?.params.find((p) => p.param_idx === norm.sec_idx);
+    const entry = this.slots.get(slotKey)?.snapshot?.params.find((p) => p.param_idx === norm.sec_idx);
     return Boolean(entry?.options && entry.options.length > 2);
   }
 
@@ -677,6 +734,9 @@ export class WmsdClientStore {
 
   setText(addr: WmsdAddr, text: string, mode = 0): Promise<WmsdValueEntry> {
     const norm = normalizeWmsdAddr(addr);
+    if (norm.group === 4 && this.changingSlots.has(slotOf(norm))) {
+      return Promise.reject(new Error('Rack slot is changing'));
+    }
     if (!isWmsdWriteAllowed(norm)) {
       return Promise.reject(
         new Error(`WMSD write blocked by client guard (group=${norm.group}, cid=${norm.cid})`),
@@ -851,14 +911,16 @@ export class WmsdClientStore {
     name: string,
     send: (id: number) => boolean,
     timeout = this.rpcTimeoutMs,
+    slotKey?: string,
   ): Promise<T> {
+    if (slotKey && this.changingSlots.has(slotKey)) return Promise.reject(new Error('Rack slot is changing'));
     const id = this.allocReqId();
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(name + ' timed out (req_id=' + id + ')'));
       }, timeout);
-      pending.set(id, { resolve, reject, timer });
+      pending.set(id, { resolve, reject, timer, slotKey, revision: this.slotRevision });
       try {
         if (!send(id)) throw new Error('Transport disconnected');
       } catch (error) {
@@ -915,9 +977,9 @@ export class WmsdClientStore {
       }
       pending.clear();
     }
-    for (const [k, t] of this.disabledRefreshTimers) {
-      clearTimeout(t);
-      this.disabledRefreshTimers.delete(k);
+    for (const state of this.slots.values()) {
+      clearTimeout(state.refreshTimer);
+      state.refreshTimer = undefined;
     }
     for (const [key, flight] of this.inFlightSetByKey) {
       clearTimeout(flight.timer);
@@ -942,6 +1004,26 @@ export class WmsdClientStore {
   }
 
   private ingestValueEntries(entries: WmsdValueEntry[]): boolean {
+    // A change made on LV1 or another client can reuse the same slot.
+    // Compare metadata before writing the packet so field order does not matter.
+    for (const entry of entries) {
+      if (!entry.ok || entry.group !== 4 || entry.sec_idx !== -1 ||
+          (entry.cid !== 6 && entry.cid !== 1 && entry.cid !== 0)) continue;
+      const prev = this.getCachedValue(entry);
+      const snapshot = this.slots.get(slotOf(entry))?.snapshot;
+      if (!prev?.ok && !snapshot) continue;
+      const oldText = prev?.ok ? prev.text : entry.cid === 6 ? snapshot?.pluginName : snapshot?.subcomp;
+      const changed = entry.cid === 0
+        ? (prev?.ok ? prev.value >= 0.5 : Boolean(snapshot?.pluginName)) !== (entry.value >= 0.5)
+        : oldText?.trim() !== entry.text.trim();
+      if (changed) {
+        const track = { track_type: entry.tt, index: entry.track };
+        const slot = entry.sec_type ?? -1;
+        if (slot < 0 || slot >= 8) continue;
+        this.invalidateSlotCache(track, slot);
+        this.refreshRackMetadata(track, slot);
+      }
+    }
     let changed = false;
     const now = Date.now();
     for (const e of entries) {
@@ -976,8 +1058,9 @@ export class WmsdClientStore {
   private syncPluginParamEntry(addr: WmsdNormalizedAddr, value: number, text: string): void {
     if (addr.group !== 4 || addr.cid !== 11 || addr.sec_type < 0 || addr.sec_idx < 0) return;
     const slotKey = pluginSlotKey({ track_type: addr.tt, index: addr.track }, addr.sec_type);
-    const cached = this.pluginParams.get(slotKey);
-    if (!cached) return;
+    const state = this.slots.get(slotKey);
+    if (!state?.snapshot) return;
+    const cached = state.snapshot;
     const idx = cached.params.findIndex((p) => p.param_idx === addr.sec_idx);
     if (idx < 0) return;
     const cur = cached.params[idx];
@@ -991,79 +1074,68 @@ export class WmsdClientStore {
       value,
       display: nextDisplay,
     };
-    this.pluginParams.set(slotKey, {
-      ...cached,
-      params: nextParams,
-      updatedAt: Date.now(),
-    });
+    state.snapshot = { ...cached, params: nextParams, updatedAt: Date.now() };
+  }
+
+  private currentAddress(addr: WmsdAddr, revision: number): boolean {
+    if (addr.group !== 4) return true;
+    const key = slotOf(addr);
+    return !this.changingSlots.has(key) && (this.slots.get(key)?.revision ?? 0) <= revision;
   }
 
   private handleServerMsg(msg: ServerReliableMsg): void {
     if (this.destroyed) return;
     switch (msg.type) {
       case 'wmsd_batch_result': {
-        const safeEntries = msg.entries.filter((e) => {
-          const k = wmsdKey(e);
-          return (
-            !this.activeGestureKeys.has(k) &&
-            !this.inFlightSetByKey.has(k) &&
-            !this.queuedSetByKey.has(k)
-          );
-        });
-        const changed = safeEntries.length > 0 && this.ingestValueEntries(safeEntries);
-        if (changed) this.bumpVersion();
         const p = this.pendingBatch.get(msg.req_id);
-        if (p) {
-          clearTimeout(p.timer);
-          this.pendingBatch.delete(msg.req_id);
-          p.resolve(msg.entries);
-        }
+        if (!p) break;
+        clearTimeout(p.timer);
+        this.pendingBatch.delete(msg.req_id);
+        const entries = msg.entries.filter(e => this.currentAddress(e, p.revision));
+        const safeEntries = entries.filter(e => {
+          const k = wmsdKey(e);
+          return !this.activeGestureKeys.has(k) && !this.inFlightSetByKey.has(k) && !this.queuedSetByKey.has(k);
+        });
+        if (this.ingestValueEntries(safeEntries)) this.bumpVersion();
+        p.resolve(entries);
         break;
       }
       case 'wmsd_props_result': {
-        let changed = false;
-        for (const e of msg.entries) {
-          const key = wmsdKey(e);
-          this.props.set(key, e);
-          changed = true;
-        }
-        if (changed) this.bumpVersion();
         const p = this.pendingProps.get(msg.req_id);
-        if (p) {
-          clearTimeout(p.timer);
-          this.pendingProps.delete(msg.req_id);
-          p.resolve(msg.entries);
-        }
+        if (!p) break;
+        clearTimeout(p.timer);
+        this.pendingProps.delete(msg.req_id);
+        const entries = msg.entries.filter(e => this.currentAddress(e, p.revision));
+        for (const e of entries) this.props.set(wmsdKey(e), e);
+        if (entries.length) this.bumpVersion();
+        p.resolve(entries);
         break;
       }
       case 'wmsd_plugin_params': {
+        const p = this.pendingPluginParams.get(msg.req_id);
+        const key = pluginSlotKey(msg.track, msg.slot);
+        if (!p || p.slotKey !== key) break;
+        clearTimeout(p.timer);
+        this.pendingPluginParams.delete(msg.req_id);
+        const old = this.slots.get(key)?.snapshot;
+        if (old && (old.pluginName !== msg.plugin_name || old.subcomp !== msg.subcomp)) {
+          this.invalidateSlotCache(msg.track, msg.slot);
+          this.refreshRackMetadata(msg.track, msg.slot);
+        }
+        const state = this.slotState(key);
         const now = Date.now();
-        const disabledSet = new Set<string>(msg.disabled_params ?? []);
-        const subSeqMap = new Map<string, number>(
-          Object.entries(msg.param_sub_seq ?? {}),
-        );
-        const algStatesMap = new Map<string, number>(
-          Object.entries(msg.param_alg_states ?? {}),
-        );
-        const imageIdxMap = new Map<string, number>(
-          Object.entries(msg.param_image_idx ?? {}),
-        );
-        const slotKey = pluginSlotKey(msg.track, msg.slot);
+        updateSlotFlags(state, msg);
         const snap: CachedPluginParams = {
           track: msg.track,
           slot: msg.slot,
           pluginName: msg.plugin_name,
           subcomp: msg.subcomp,
           params: msg.params,
-          disabledParams: disabledSet,
-          paramSubSeq: subSeqMap,
+          disabledParams: state.disabled ?? new Set(),
+          paramSubSeq: state.subSeq ?? new Map(),
           updatedAt: now,
         };
-        this.pluginParams.set(slotKey, snap);
-        this.pluginDisabledParams.set(slotKey, disabledSet);
-        this.pluginParamSubSeq.set(slotKey, subSeqMap);
-        this.pluginParamAlgStates.set(slotKey, algStatesMap);
-        this.pluginParamImageIdx.set(slotKey, imageIdxMap);
+        state.snapshot = snap;
         for (const param of msg.params) {
           const addr: WmsdNormalizedAddr = {
             tt: msg.track.track_type,
@@ -1084,94 +1156,17 @@ export class WmsdClientStore {
           this.recordDisplayFormat(addr, param.display);
         }
         this.bumpVersion();
-        const p = this.pendingPluginParams.get(msg.req_id);
-        if (p) {
-          clearTimeout(p.timer);
-          this.pendingPluginParams.delete(msg.req_id);
-          p.resolve(snap);
-        }
+        p.resolve(snap);
         break;
       }
       case 'wmsd_plugin_disabled_params': {
-        if (msg.supported) {
-          const slotKey = pluginSlotKey(msg.track, msg.slot);
-          const nextSet = new Set<string>(msg.disabled_params);
-          const prevSet = this.pluginDisabledParams.get(slotKey);
-          let changed = !prevSet || prevSet.size !== nextSet.size;
-          if (!changed && prevSet) {
-            for (const nm of nextSet) {
-              if (!prevSet.has(nm)) {
-                changed = true;
-                break;
-              }
-            }
-          }
-          const nextSubSeq = new Map<string, number>(
-            Object.entries(msg.param_sub_seq ?? {}),
-          );
-          const prevSubSeq = this.pluginParamSubSeq.get(slotKey);
-          if (!changed) {
-            if (!prevSubSeq || prevSubSeq.size !== nextSubSeq.size) {
-              changed = true;
-            } else {
-              for (const [k, v] of nextSubSeq) {
-                if (prevSubSeq.get(k) !== v) {
-                  changed = true;
-                  break;
-                }
-              }
-            }
-          }
-          const nextAlgStates = new Map<string, number>(
-            Object.entries(msg.param_alg_states ?? {}),
-          );
-          const prevAlgStates = this.pluginParamAlgStates.get(slotKey);
-          if (!changed) {
-            if (!prevAlgStates || prevAlgStates.size !== nextAlgStates.size) {
-              changed = true;
-            } else {
-              for (const [k, v] of nextAlgStates) {
-                const pv = prevAlgStates.get(k);
-                if (pv === undefined || Math.abs(pv - v) > 1e-4) {
-                  changed = true;
-                  break;
-                }
-              }
-            }
-          }
-          const nextImageIdx = new Map<string, number>(
-            Object.entries(msg.param_image_idx ?? {}),
-          );
-          const prevImageIdx = this.pluginParamImageIdx.get(slotKey);
-          if (!changed) {
-            if (!prevImageIdx || prevImageIdx.size !== nextImageIdx.size) {
-              changed = true;
-            } else {
-              for (const [k, v] of nextImageIdx) {
-                if (prevImageIdx.get(k) !== v) {
-                  changed = true;
-                  break;
-                }
-              }
-            }
-          }
-          this.pluginDisabledParams.set(slotKey, nextSet);
-          this.pluginParamSubSeq.set(slotKey, nextSubSeq);
-          this.pluginParamAlgStates.set(slotKey, nextAlgStates);
-          this.pluginParamImageIdx.set(slotKey, nextImageIdx);
-          const cached = this.pluginParams.get(slotKey);
-          if (cached) {
-            cached.disabledParams = nextSet;
-            cached.paramSubSeq = nextSubSeq;
-          }
-          if (changed) this.bumpVersion();
-        }
         const p = this.pendingDisabledParams.get(msg.req_id);
-        if (p) {
-          clearTimeout(p.timer);
-          this.pendingDisabledParams.delete(msg.req_id);
-          p.resolve(msg.disabled_params);
-        }
+        const key = pluginSlotKey(msg.track, msg.slot);
+        if (!p || p.slotKey !== key) break;
+        clearTimeout(p.timer);
+        this.pendingDisabledParams.delete(msg.req_id);
+        if (msg.supported && updateSlotFlags(this.slotState(key), msg)) this.bumpVersion();
+        p.resolve(msg.disabled_params);
         break;
       }
       case 'wmsd_plugin_presets': {
@@ -1184,11 +1179,9 @@ export class WmsdClientStore {
         break;
       }
       case 'wmsd_plugin_preset_action_result': {
-        if (msg.ok) {
-          this.scheduleDisabledParamsRefresh(msg.track, msg.slot, 120);
-        }
         const p = this.pendingPresetAction.get(msg.req_id);
         if (p) {
+          if (msg.ok) this.scheduleDisabledParamsRefresh(msg.track, msg.slot, 120);
           clearTimeout(p.timer);
           this.pendingPresetAction.delete(msg.req_id);
           if (msg.ok && msg.state) {
@@ -1258,6 +1251,7 @@ export class WmsdClientStore {
       }
       case 'wmsd_changed': {
         const filtered = msg.events.filter((e) => {
+          if (!this.currentAddress(e, this.slotRevision)) return false;
           const k = wmsdKey(e);
           return (
             !this.activeGestureKeys.has(k) &&
@@ -1427,7 +1421,8 @@ export function usePluginParams(
 
   const tt = track?.track_type ?? -1;
   const idx = track?.index ?? -1;
-  const valid = store !== null && tt >= 0 && idx >= 0 && slot !== null && slot >= 0 && slot < 8;
+  const slotRevision = store && track && slot !== null ? store.getSlotRevision(track, slot) : 0;
+  const valid = slotRevision !== null && store !== null && tt >= 0 && idx >= 0 && slot !== null && slot >= 0 && slot < 8;
 
   useEffect(() => {
     if (!valid || !store || slot === null) return;
@@ -1464,7 +1459,7 @@ export function usePluginParams(
       cancelled = true;
       unsubReconnect();
     };
-  }, [valid, store, tt, idx, slot, refreshTick]);
+  }, [valid, store, tt, idx, slot, slotRevision, refreshTick]);
 
   const data = useMemo(() => {
     if (!valid || !store || slot === null) return null;

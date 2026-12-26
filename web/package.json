@@ -7,7 +7,7 @@
     "dev": "rsbuild dev",
     "build": "rsbuild build",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/controls.test.mjs"
+    "test": "node --test tests/controls.test.mjs tests/pluginSlots.test.mjs"
   },
   "dependencies": {
     "@radix-ui/react-alert-dialog": "^1.2.6",

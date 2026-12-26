@@ -430,6 +430,9 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     setInlineViewMode(inlineResolved.hasNativeSkin ? 'native' : 'pagetable');
   }, [currentKey, selectedPluginSlot, inlineResolved?.hasNativeSkin]);
 
+  const slotRevision = strip && selectedPluginSlot !== null
+    ? wmsdStore?.getSlotRevision(strip.id, selectedPluginSlot) : undefined;
+
   // Native LV1 plugin preset list, current preset name, and Setup A/B state
   const [presetState, setPresetState] = useState<PluginPresetState | null>(null);
   const presetRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -439,7 +442,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
       clearTimeout(presetRefreshTimerRef.current);
       presetRefreshTimerRef.current = null;
     }
-    if (!pluginViewOpen || !wmsdStore || !strip || selectedPluginSlot === null) {
+    if (!pluginViewOpen || !wmsdStore || !strip || selectedPluginSlot === null || slotRevision === null) {
       setPresetState(null);
       return;
     }
@@ -460,7 +463,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
         presetRefreshTimerRef.current = null;
       }
     };
-  }, [pluginViewOpen, wmsdStore, currentKey, selectedPluginSlot]);
+  }, [pluginViewOpen, wmsdStore, currentKey, selectedPluginSlot, slotRevision]);
 
   const scheduleInlinePluginRefresh = useCallback(
     (trackId: TrackId, slot: number) => {
