@@ -736,6 +736,26 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
     if (activeSkins.byName.has('open') && activeParams.byName.has('PARAM_EXPAND_TAB')) {
       return effectiveBinding.getValue('PARAM_EXPAND_TAB') >= 0.5 ? 'open' : 'Default';
     }
+    if (activeParams.byName.has('PARAM_SKIN_TYPE')) {
+      const pDef = activeParams.byName.get('PARAM_SKIN_TYPE')!;
+      const idx = Math.round(normalizedToRealWorld(pDef, effectiveBinding.getValue('PARAM_SKIN_TYPE')));
+      if (idx === 1 && activeSkins.byName.has('Dark-Mode')) return 'Dark-Mode';
+      if (idx === 2 && activeSkins.byName.has('Legacy')) return 'Legacy';
+      return 'Default';
+    }
+    if (activeSkins.byName.has('Classic') && activeParams.byName.has('PARAM_MODERN_CLASSIC_SKIN')) {
+      return effectiveBinding.getValue('PARAM_MODERN_CLASSIC_SKIN') >= 0.5 ? 'Classic' : 'Default';
+    }
+    if (activeSkins.byName.has('BigGraph') && activeParams.byName.has('PARAM_GRAPH_SIZE_SKIN')) {
+      return effectiveBinding.getValue('PARAM_GRAPH_SIZE_SKIN') >= 0.5 ? 'BigGraph' : 'Default';
+    }
+    if (activeParams.byName.has('PARAM_RESIZE')) {
+      const pDef = activeParams.byName.get('PARAM_RESIZE')!;
+      const idx = Math.round(normalizedToRealWorld(pDef, effectiveBinding.getValue('PARAM_RESIZE')));
+      if (idx === 0 && activeSkins.byName.has('SmallMeterSkin')) return 'SmallMeterSkin';
+      if (idx === 2 && activeSkins.byName.has('LargeMeterSkin')) return 'LargeMeterSkin';
+      return 'Default';
+    }
     return null;
   }, [activeSkins, activeParams, effectiveBinding]);
 

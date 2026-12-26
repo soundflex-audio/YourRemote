@@ -309,6 +309,10 @@ function resolveDisplayText(
   const tw = textWinOverride ?? controller.textWin;
   const twType = tw?.type?.toLowerCase() ?? '';
   if (twType === 'label') {
+    if (controller.classType.includes('ModSource')) {
+      const hostDisp = binding.getDisplay(bindKey);
+      return hostDisp && hostDisp !== 'Off' && hostDisp !== 'None' && hostDisp !== '0' ? hostDisp : '';
+    }
     return param?.label || controller.name;
   }
   if (twType === 'units') {
@@ -3939,7 +3943,11 @@ export const ExternalTextWinOverlay: React.FC<{
         width: `${tw.rect.w}px`,
         height: `${tw.rect.h}px`,
         zIndex: controller.zIndex + 1,
-        ...fontStyleFromTextWin(tw, tw.rect.h),
+        ...fontStyleFromTextWin(
+          tw,
+          tw.rect.h,
+          controller.classType.includes('ModSource') ? '#e7e7e7' : '#000000',
+        ),
       }}
     >
       {eraseSrc && <SpriteImg src={eraseSrc} />}

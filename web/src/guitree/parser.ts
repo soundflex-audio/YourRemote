@@ -1020,22 +1020,22 @@ function extractController(
   defaultFont?: string,
   extra?: { subViewName?: string; batchIndex?: number; offsetX?: number; offsetY?: number },
 ): GuiController {
-  const ox = extra?.offsetX ?? 0;
-  const oy = extra?.offsetY ?? 0;
+  let ox = extra?.offsetX ?? 0;
+  let oy = extra?.offsetY ?? 0;
 
   const classNode = getFirstChildByTag(node, 'Class', activeSubComp, preferredOs);
   const classType = classNode?.attrs.Type?.trim() || 'NoGUI';
   const isCustomClass = classNode?.attrs.Custom?.toLowerCase() === 'true';
   const primitive = resolvePrimitiveKind(classType, isCustomClass);
 
-  // ControlRect + optional ControlRectOffset
+  // ControlRect + optional ControlRectOffset (applies to the control and all child PositionRects)
   const rectNode = getFirstChildByTag(node, 'ControlRect', activeSubComp, preferredOs);
   const offsetNode = getFirstChildByTag(node, 'ControlRectOffset', activeSubComp, preferredOs);
   const rect = parseRectFromNode(rectNode);
   if (offsetNode) {
     const off = parseRectFromNode(offsetNode);
-    rect.l += off.l;
-    rect.t += off.t;
+    ox += off.l;
+    oy += off.t;
   }
   rect.l += ox;
   rect.t += oy;
