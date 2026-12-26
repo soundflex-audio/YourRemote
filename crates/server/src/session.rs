@@ -777,4 +777,123 @@ mod tests {
             .await;
         assert!(filter_broadcast_for_client(bcast, &sess.wmsd_subs).is_some());
     }
+
+    #[tokio::test]
+    async fn session_patch_snapshot_and_apply_changes_json_roundtrip() {
+        use yourremote_core::{
+            MixerOp, PatchAssignment, PatchChannelInfo, PatchDeviceGender, PatchDeviceInfo,
+            PatchEndpoint, PatchSnapshot, StatePatch,
+        };
+
+        let (state, store) = make_test_state();
+        let mut sess = ClientSessionState::default();
+        let mut rx = state.delta_tx.subscribe();
+
+        let dev = PatchDeviceInfo {
+            gender: PatchDeviceGender::Io,
+            assign_idx: 0,
+            mac: "00:1a:2b:3c:4d:01".into(),
+            name: "StageGrid 4000".into(),
+            model: "StageGrid 4000".into(),
+            online: true,
+            in_channels: vec![PatchChannelInfo {
+                index: 0,
+                short_name: "ML 1".into(),
+                friendly_name: "Mic/Line 1".into(),
+                domain: "Analog".into(),
+                connector: "Mic/Line".into(),
+                label: "1".into(),
+            }],
+            out_channels: vec![PatchChannelInfo {
+                index: 0,
+                short_name: "LO 1".into(),
+                friendly_name: "Line Out 1".into(),
+                domain: "Analog".into(),
+                connector: "Line".into(),
+                label: "1".into(),
+            }],
+        };
+        let ep_in0 = PatchEndpoint {
+            track_type: 10,
+            track_idx: 0,
+            group: 0,
+            sec_type: -1,
+            sec_idx: 0,
+            cid: -1,
+            extra: 0,
+        };
+        let ep_ch0_a_l = PatchEndpoint {
+            track_type: 0,
+            track_idx: 0,
+            group: 0,
+            sec_type: 0,
+            sec_idx: 0,
+            cid: -1,
+            extra: 0,
+        };
+        let asgn0 = PatchAssignment {
+            src: ep_in0,
+            dst: ep_ch0_a_l,
+            flags: 0,
+        };
+        let asgn1 = PatchAssignment {
+            src: PatchEndpoint {
+                sec_idx: 1,
+                ..ep_in0
+            },
+            dst: ep_ch0_a_l,
+            flags: 0,
+        };
+        let initial = PatchSnapshot {
+            devices: vec![dev],
+            assignments: vec![asgn0],
+        };
+        store.set_patch(initial.clone());
+
+        // PatchSnapshot JSON roundtrip matches frozen snake_case schema
+        let snap_json = serde_json::to_string(&initial).expect("serialize PatchSnapshot");
+        assert!(snap_json.contains("\"gender\":\"io\""));
+        let snap_back: PatchSnapshot =
+            serde_json::from_str(&snap_json).expect("deserialize PatchSnapshot");
+        assert_eq!(snap_back, initial);
+
+        // MixerOp::ApplyPatchChanges JSON roundtrip & end-to-end session command dispatch
+        let op = MixerOp::ApplyPatchChanges {
+            unassign: vec![asgn0],
+            assign: vec![asgn1],
+        };
+        let op_json = serde_json::to_string(&op).expect("serialize ApplyPatchChanges");
+        assert!(op_json.contains("\"op\":\"apply_patch_changes\""));
+        let op_back: MixerOp =
+            serde_json::from_str(&op_json).expect("deserialize ApplyPatchChanges");
+        assert_eq!(op_back, op);
+
+        let replies = state
+            .handle_client_msg(
+                1,
+                ClientReliableMsg::Command { cmd_id: 99, op },
+                &mut sess,
+            )
+            .await;
+        match &replies[0] {
+            ServerReliableMsg::Ack { cmd_id, ok, error, .. } => {
+                assert_eq!(*cmd_id, 99);
+                assert!(*ok, "expected ok ack, got error={error:?}");
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let bcast = rx.recv().await.expect("broadcast PatchUpdated delta");
+        let bcast_json = serde_json::to_string(&bcast).expect("serialize Delta");
+        assert!(bcast_json.contains("\"kind\":\"patch_updated\""));
+        match bcast {
+            ServerReliableMsg::Delta {
+                patch: StatePatch::PatchUpdated { patch },
+                ..
+            } => {
+                assert_eq!(patch.assignments, vec![asgn1]);
+            }
+            other => panic!("unexpected broadcast: {other:?}"),
+        }
+    }
 }

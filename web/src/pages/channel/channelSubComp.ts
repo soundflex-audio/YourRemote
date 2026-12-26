@@ -149,11 +149,8 @@ const ALWAYS_HIDDEN_CTRLS = new Set([
   'TouchAndSlide',
   'Slots Delay Comp Exceeded',
   'Input Delay Comp Exceeded Aux',
-  'SideChainPopup',
   'Processing Group',
   'Input Textbox Mic line',
-  'Input Local Left',
-  'Input Local Right',
   'Input List Add',
   'Dugan Speech',
   'Output Record',
@@ -264,20 +261,22 @@ export function transformEmoTrackTree(
       continue;
     }
 
-    // Top bar plugin controls: HidePluginView ("Main"), GEQ Assign ("Faders");
+    // Top bar plugin controls: HidePluginView ("Main"), SideChainPopup, GEQ Assign ("Faders");
     // UndockButton is hidden because all plugins render inline inside Channel (no floating modal).
     if (ctrl.name === 'UndockButton') continue;
     if (ctrl.name === 'HidePluginView' && !opts.pluginViewOpen) continue;
+    if (ctrl.name === 'SideChainPopup' && !opts.pluginViewOpen) continue;
     if (ctrl.name === 'GEQ Assign' && !(opts.pluginViewOpen && opts.isGeqPluginActive)) {
       continue;
     }
 
     // When Plugin View is active, hide all middle Main-view controls (Dynamics, Equalizer,
     // EQ L/R Display, Filters, Aux Sends, MTX) while keeping Channel Input, Rack, Output,
-    // and top-bar plugin buttons (Main / Faders).
+    // and top-bar plugin buttons (Main / SideChain / Faders).
     if (
       opts.pluginViewOpen &&
       ctrl.name !== 'HidePluginView' &&
+      ctrl.name !== 'SideChainPopup' &&
       ctrl.name !== 'GEQ Assign' &&
       ctrl.rect.l >= 398 &&
       ctrl.rect.l < 1648

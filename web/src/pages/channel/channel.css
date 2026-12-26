@@ -747,6 +747,204 @@
   color: #fecaca;
 }
 
+/* Channel Input Local L/R Patch Selector (48px slot) */
+.yr-emo-in-local-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border-radius: 3px;
+  border: 1px solid #485466;
+  background: #141920;
+  color: #cbd5e1;
+  font-family: 'Montserrat', sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  box-sizing: border-box;
+  overflow: hidden;
+  user-select: none;
+}
+
+.yr-emo-in-local-btn.is-stereo {
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.yr-emo-in-local-btn.is-connected {
+  border-color: #38c9ff;
+  background: #102432;
+  color: #e9f8ff;
+}
+
+.yr-emo-in-local-btn:hover {
+  border-color: #7ee3ff;
+  background: #1a2d3d;
+}
+
+.yr-emo-in-local-badge {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: #232d3b;
+  color: #8ce7ff;
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.yr-emo-in-local-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.yr-emo-in-local-caret {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: #9bb0c7;
+}
+
+/* Channel SideChainPopup (Plugin View top-center) */
+.yr-emo-sc-btn {
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: #dce6f2;
+  font-family: 'Montserrat', sans-serif;
+  cursor: pointer;
+  box-sizing: border-box;
+  overflow: hidden;
+  user-select: none;
+}
+
+.yr-emo-sc-btn.is-connected {
+  box-shadow: inset 0 0 0 1px #38c9ff;
+}
+
+.yr-emo-sc-btn:hover {
+  box-shadow: inset 0 0 0 1px #7ee3ff;
+}
+
+.yr-emo-sc-inner {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 124px;
+  box-sizing: border-box;
+  font-size: 11.5px;
+}
+
+.yr-emo-sc-val {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: center;
+  font-weight: 700;
+  color: #cfd8e4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.yr-emo-sc-btn.is-connected .yr-emo-sc-val {
+  color: #38c9ff;
+}
+
+.yr-emo-sc-caret {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: #a9b8ca;
+}
+
+/* Channel Output Drawer Hardware Direct Out controls */
+.yr-emo-out-add-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #586577;
+  border-radius: 3px;
+  background: #1d2530;
+  color: #e6edf5;
+  font-family: 'Montserrat', sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.yr-emo-out-add-btn:hover {
+  background: #38c9ff;
+  border-color: #38c9ff;
+  color: #090909;
+}
+
+.yr-emo-io-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.yr-emo-io-section-head .yr-emo-io-head {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.yr-emo-io-add-btn {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 3px;
+  border: 1px solid #38c9ff;
+  background: rgba(56, 201, 255, 0.14);
+  color: #8ce7ff;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.yr-emo-io-add-btn:hover {
+  background: #38c9ff;
+  color: #090909;
+}
+
+.yr-emo-io-leg-badge {
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background: #232d3b;
+  color: #cbd5e1;
+  font-size: 9.5px;
+  font-weight: 800;
+}
+
+.yr-emo-io-tap-badge {
+  flex: 0 0 auto;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 2px;
+  border: 1px solid #fb923c;
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.yr-emo-io-tap-badge:hover {
+  filter: brightness(1.18);
+}
+
 
 /* Mobile 5-Zone EMO-Track XML Bar (LV1 V17 flat styling) */
 .yr-ch-mobile-tabs {

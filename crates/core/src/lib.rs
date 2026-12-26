@@ -103,6 +103,12 @@ pub struct PatchChannelInfo {
     pub index: u16,
     pub short_name: String,
     pub friendly_name: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub connector: String,
+    #[serde(default)]
+    pub label: String,
 }
 
 /// Device gender in SoundGrid inventory (`io` = I/O box, `driver` = SG Driver / DAW).
@@ -3053,5 +3059,109 @@ mod tests {
         assert_eq!(decoded.primitives[1].rgba, [255, 220, 60, 255]);
         assert!((decoded.primitives[1].points[1].0 - 300.0).abs() < 0.1);
         assert!((decoded.primitives[1].points[1].1 - 60.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn apply_patch_changes_mutates_store_and_roundtrips_json() {
+        let store = MixerStore::new();
+        let dev = PatchDeviceInfo {
+            gender: PatchDeviceGender::Io,
+            assign_idx: 0,
+            mac: "00:1a:2b:3c:4d:01".into(),
+            name: "StageGrid 4000".into(),
+            model: "StageGrid 4000".into(),
+            online: true,
+            in_channels: vec![PatchChannelInfo {
+                index: 0,
+                short_name: "ML 1".into(),
+                friendly_name: "Mic/Line 1".into(),
+                domain: "Analog".into(),
+                connector: "Mic/Line".into(),
+                label: "1".into(),
+            }],
+            out_channels: vec![PatchChannelInfo {
+                index: 0,
+                short_name: "LO 1".into(),
+                friendly_name: "Line Out 1".into(),
+                domain: "Analog".into(),
+                connector: "Line".into(),
+                label: "1".into(),
+            }],
+        };
+        let ep_hw_in0 = PatchEndpoint {
+            track_type: 10,
+            track_idx: 0,
+            group: 0,
+            sec_type: -1,
+            sec_idx: 0,
+            cid: -1,
+            extra: 0,
+        };
+        let ep_hw_in1 = PatchEndpoint {
+            sec_idx: 1,
+            ..ep_hw_in0
+        };
+        let ep_ch0_a_l = PatchEndpoint {
+            track_type: 0,
+            track_idx: 0,
+            group: 0,
+            sec_type: 0,
+            sec_idx: 0,
+            cid: -1,
+            extra: 0,
+        };
+        let initial_asgn = PatchAssignment {
+            src: ep_hw_in0,
+            dst: ep_ch0_a_l,
+            flags: 0,
+        };
+        let replacement_asgn = PatchAssignment {
+            src: ep_hw_in1,
+            dst: ep_ch0_a_l,
+            flags: 0,
+        };
+
+        assert!(store
+            .set_patch(PatchSnapshot {
+                devices: vec![dev.clone()],
+                assignments: vec![initial_asgn],
+            })
+            .is_some());
+        // Setting identical patch returns None (no spurious delta)
+        assert!(store
+            .set_patch(PatchSnapshot {
+                devices: vec![dev],
+                assignments: vec![initial_asgn],
+            })
+            .is_none());
+
+        // Overwrite: unassign old + assign new
+        let op = MixerOp::ApplyPatchChanges {
+            unassign: vec![initial_asgn],
+            assign: vec![replacement_asgn],
+        };
+        let (_, patches) = store.apply_op(&op).expect("apply patch changes");
+        assert_eq!(patches.len(), 1);
+        match &patches[0] {
+            StatePatch::PatchUpdated { patch } => {
+                assert_eq!(patch.devices.len(), 1);
+                assert_eq!(patch.assignments, vec![replacement_asgn]);
+            }
+            other => panic!("unexpected patch variant: {other:?}"),
+        }
+
+        // Updating flags on existing assignment does not duplicate it
+        let updated_flags = PatchAssignment {
+            flags: 1,
+            ..replacement_asgn
+        };
+        store
+            .apply_op(&MixerOp::ApplyPatchChanges {
+                unassign: vec![],
+                assign: vec![updated_flags],
+            })
+            .expect("update flags");
+        assert_eq!(store.patch().assignments, vec![updated_flags]);
+        assert_eq!(store.full_snapshot().patch.assignments, vec![updated_flags]);
     }
 }

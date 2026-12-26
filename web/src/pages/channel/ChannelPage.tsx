@@ -27,10 +27,16 @@ import {
   type AuxBusInfo,
   type MeterExtReading,
   type MixerOp,
+  type PatchSnapshot,
   type RouteTargets,
   type StripState,
   type TrackId,
 } from '../../types';
+import {
+  EMPTY_PATCH_SNAPSHOT,
+  type PatchChangeRequest,
+  type PatchTabId,
+} from '../../patch';
 import {
   usePluginParams,
   useWmsdBatch,
@@ -81,6 +87,9 @@ export interface ChannelPageProps {
   requestedPlugin?: { track: TrackId; slot: number; seq: number } | null;
   /** Notify parent route state whenever the active inline plugin slot changes */
   onPluginSlotChange?: (slot: number | null) => void;
+  patch?: PatchSnapshot;
+  onRequestPatchChange?: (req: PatchChangeRequest) => void;
+  onOpenPatchTab?: (tab: PatchTabId) => void;
 }
 
 
@@ -127,7 +136,11 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
   onSubscribeExtMeters,
   requestedPlugin,
   onPluginSlotChange,
+  patch,
+  onRequestPatchChange,
+  onOpenPatchTab,
 }) => {
+  const effectivePatch = patch ?? EMPTY_PATCH_SNAPSHOT;
   const zipVersion = useZipAssetsVersion();
   const wmsdVersion = useWmsdStoreVersion(wmsdStore);
   const isMobile = useIsMobileViewport();
@@ -709,6 +722,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     },
     allStrips: strips,
     activeRouteKeys,
+    patch: effectivePatch,
     rackSlots,
     selectedPluginSlot,
     dsp: dspState,
@@ -721,6 +735,8 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     onToggleRackDisable: handleToggleRackDisable,
     onSelectTrack,
     onOp,
+    onRequestPatchChange,
+    onOpenPatchTab,
   });
 
   if (strip) {
@@ -728,6 +744,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
       strip,
       allStrips: strips,
       activeRouteKeys,
+      patch: effectivePatch,
       rackSlots,
       selectedPluginSlot,
       dsp: dspState,
@@ -740,6 +757,8 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
       onToggleRackDisable: handleToggleRackDisable,
       onSelectTrack,
       onOp,
+      onRequestPatchChange,
+      onOpenPatchTab,
     };
   }
 
@@ -750,6 +769,8 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     void wmsdVersion;
     return createChannelGuiTreeBinding({
       strip,
+      allStrips: strips,
+      patch: effectivePatch,
       wmsdStore,
       wmsdMap,
       auxBuses,
@@ -772,6 +793,8 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     });
   }, [
     strip,
+    strips,
+    effectivePatch,
     wmsdStore,
     wmsdMap,
     wmsdVersion,

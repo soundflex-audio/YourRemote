@@ -14,6 +14,14 @@ import {
 } from './lv1Skin';
 import { AllPage } from './pages/all';
 import { ChannelPage } from './pages/channel';
+import { PatchPage } from './pages/patch';
+import {
+  EMPTY_PATCH_SNAPSHOT,
+  PatchOverwriteModal,
+  type PatchChangeRequest,
+  type PatchOverwriteRequest,
+  type PatchTabId,
+} from './patch';
 import {
   ChFocusBay,
   OverviewLeftSidebar,
@@ -54,6 +62,7 @@ import {
   type MeterReading,
   type MixerOp,
   type MixerViewId,
+  type PatchSnapshot,
   type RouteTargets,
   type ScenesState,
   type SpillGroup,
@@ -148,12 +157,19 @@ export function App() {
   const [spillGroups, setSpillGroups] = useState<SpillGroup[]>([]);
   const [auxBuses, setAuxBuses] = useState<AuxBusInfo[]>([]);
   const [routes, setRoutes] = useState<InternalRoute[]>([]);
+  const [patchSnapshot, setPatchSnapshot] = useState<PatchSnapshot>(EMPTY_PATCH_SNAPSHOT);
   const [wmsdStore, setWmsdStore] = useState<WmsdClientStore | null>(null);
 
   // Parse startup route state strictly from URL (no localStorage/sessionStorage)
   const initialRoute = useMemo(() => readRouteFromLocation(), []);
 
   const [activePage, setActivePage] = useState<ConsolePageId>(initialRoute.page);
+  const [activePatchTab, setActivePatchTab] = useState<PatchTabId>(initialRoute.patchTab);
+  const [patchTopDevs, setPatchTopDevs] = useState<number[]>(initialRoute.patchTopDevs);
+  const [patchLeftDevs, setPatchLeftDevs] = useState<number[]>(initialRoute.patchLeftDevs);
+  const [patchOverwriteWarning, setPatchOverwriteWarning] = useState<boolean>(true);
+  const [pendingPatchOverwrite, setPendingPatchOverwrite] =
+    useState<PatchOverwriteRequest | null>(null);
   const [lastMixerView, setLastMixerView] = useState<MixerViewId>(
     initialRoute.page === 'mixer2' ? 1 : 0,
   );
@@ -381,6 +397,9 @@ export function App() {
           if (msg.routes) {
             setRoutes(msg.routes);
           }
+          if (msg.patch) {
+            setPatchSnapshot(msg.patch);
+          }
         } else if (msg.type === 'delta') {
           const patch = msg.patch;
           if (patch.kind === 'strip_updated') {
@@ -413,6 +432,8 @@ export function App() {
             setAuxBuses(patch.aux_buses);
           } else if (patch.kind === 'routes_updated') {
             setRoutes(patch.routes);
+          } else if (patch.kind === 'patch_updated') {
+            setPatchSnapshot(patch.patch);
           }
         } else if (msg.type === 'ack') {
           const tk = pendingCmdMap.current.get(msg.cmd_id);
@@ -859,6 +880,9 @@ export function App() {
       page: activePage,
       track: selectedStrip?.id ?? null,
       pluginSlot: activePage === 'channel' ? activeChannelPluginSlot : null,
+      patchTab: activePatchTab,
+      patchTopDevs: activePage === 'patch' ? patchTopDevs : [],
+      patchLeftDevs: activePage === 'patch' ? patchLeftDevs : [],
       layer: activeLayerId,
       mode: currentView.bankMode,
       bayConfig: currentView.bayConfig,
@@ -868,6 +892,9 @@ export function App() {
   }, [
     allStrips.length,
     activePage,
+    activePatchTab,
+    patchTopDevs,
+    patchLeftDevs,
     selectedStrip?.id.track_type,
     selectedStrip?.id.index,
     activeChannelPluginSlot,
@@ -927,6 +954,10 @@ export function App() {
             : [];
       for (const t of targets) add(t, 16);
       return { ext: true, json: JSON.stringify(ids) };
+    }
+
+    if (activePage === 'patch') {
+      return { ext: false, json: '[]' };
     }
 
     if (activePage === 'all') {
@@ -1059,6 +1090,30 @@ export function App() {
       return;
     }
     if (op.op === 'apply_patch_changes') {
+      setPatchSnapshot((prev) => {
+        const eqEp = (a: typeof op.assign[number]['src'], b: typeof op.assign[number]['src']) =>
+          a.track_type === b.track_type &&
+          a.track_idx === b.track_idx &&
+          a.group === b.group &&
+          a.sec_type === b.sec_type &&
+          a.sec_idx === b.sec_idx &&
+          a.cid === b.cid &&
+          a.extra === b.extra;
+        const nextAssignments = prev.assignments.filter(
+          (a) => !op.unassign.some((rm) => eqEp(a.src, rm.src) && eqEp(a.dst, rm.dst)),
+        );
+        for (const add of op.assign) {
+          const idx = nextAssignments.findIndex(
+            (a) => eqEp(a.src, add.src) && eqEp(a.dst, add.dst),
+          );
+          if (idx >= 0) {
+            nextAssignments[idx] = add;
+          } else {
+            nextAssignments.push(add);
+          }
+        }
+        return { ...prev, assignments: nextAssignments };
+      });
       return;
     }
 
@@ -1156,9 +1211,56 @@ export function App() {
     });
   }, []);
 
+  const handleRequestPatchChange = useCallback(
+    (req: PatchChangeRequest) => {
+      if (req.unassign.length === 0 && req.assign.length === 0) return;
+      if (patchOverwriteWarning && req.conflicts && req.conflicts.length > 0) {
+        setPendingPatchOverwrite({
+          title: req.title ?? 'Confirm Patch Reassignment',
+          conflicts: req.conflicts,
+          unassign: req.unassign,
+          assign: req.assign,
+        });
+        return;
+      }
+      handleOp({
+        op: 'apply_patch_changes',
+        unassign: req.unassign,
+        assign: req.assign,
+      });
+    },
+    [patchOverwriteWarning, handleOp],
+  );
+
+  const handleConfirmPatchOverwrite = useCallback(
+    (req: PatchOverwriteRequest) => {
+      setPendingPatchOverwrite(null);
+      handleOp({
+        op: 'apply_patch_changes',
+        unassign: req.unassign,
+        assign: req.assign,
+      });
+    },
+    [handleOp],
+  );
+
+  const handleOpenPatchTab = useCallback((tab: PatchTabId) => {
+    setActivePatchTab(tab);
+    setActivePage('patch');
+  }, []);
+
+  const handlePatchDeviceSelectionChange = useCallback((top: number[], left: number[]) => {
+    setPatchTopDevs((prev) =>
+      prev.length === top.length && prev.every((v, i) => v === top[i]) ? prev : top,
+    );
+    setPatchLeftDevs((prev) =>
+      prev.length === left.length && prev.every((v, i) => v === left[i]) ? prev : left,
+    );
+  }, []);
+
   const stepSelectedStrip = (delta: -1 | 1) => {
     const navigable =
-      activePage === 'channel' || activePage === 'all'
+      activePage === 'channel' || activePage === 'all' || activePage === 'patch'
         ? allStrips
         : masterStrip
           ? [...visibleStrips, masterStrip]
@@ -1422,6 +1524,15 @@ export function App() {
           >
             Channel
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activePage === 'patch'}
+            className={`lv1-mixer-tab ${activePage === 'patch' ? 'active' : ''}`}
+            onClick={() => selectConsolePage('patch')}
+          >
+            Patch
+          </button>
         </div>
 
         <div className="lv1-topbar-spacer" />
@@ -1550,6 +1661,21 @@ export function App() {
             onOpenChannel={handleOpenChannel}
             registerMeter={registerStripMeter}
           />
+        ) : activePage === 'patch' ? (
+          <PatchPage
+            strips={allStrips}
+            patch={patchSnapshot}
+            selectedTrack={selectedStrip?.id ?? null}
+            onSelectTrack={handleSelectTrackId}
+            activeTab={activePatchTab}
+            onSelectTab={setActivePatchTab}
+            initialTopDevs={patchTopDevs}
+            initialLeftDevs={patchLeftDevs}
+            onDeviceSelectionChange={handlePatchDeviceSelectionChange}
+            overwriteWarning={patchOverwriteWarning}
+            onToggleOverwriteWarning={setPatchOverwriteWarning}
+            onRequestPatchChange={handleRequestPatchChange}
+          />
         ) : activePage === 'channel' ? (
           <ChannelPage
             strips={allStrips}
@@ -1568,6 +1694,9 @@ export function App() {
             onSubscribeExtMeters={handleChannelSubscribeExtMeters}
             requestedPlugin={channelPluginTarget}
             onPluginSlotChange={setActiveChannelPluginSlot}
+            patch={patchSnapshot}
+            onRequestPatchChange={handleRequestPatchChange}
+            onOpenPatchTab={handleOpenPatchTab}
           />
         ) : (
           <>
@@ -1661,6 +1790,9 @@ export function App() {
                               onOp={handleOp}
                               onOpenPlugin={handleOpenPlugin}
                               onOpenChannel={handleOpenChannel}
+                              patch={patchSnapshot}
+                              onRequestPatchChange={handleRequestPatchChange}
+                              onOpenPatchTab={handleOpenPatchTab}
                               registerMeter={registerStripMeter}
                             />
                           );
@@ -1721,6 +1853,9 @@ export function App() {
                           onOp={handleOp}
                           onOpenPlugin={handleOpenPlugin}
                           onOpenChannel={handleOpenChannel}
+                          patch={patchSnapshot}
+                          onRequestPatchChange={handleRequestPatchChange}
+                          onOpenPatchTab={handleOpenPatchTab}
                           registerMeter={registerStripMeter}
                         />
                       </section>
@@ -1827,6 +1962,11 @@ export function App() {
       )}
 
       <HostDialogModal store={wmsdStore} />
+      <PatchOverwriteModal
+        request={pendingPatchOverwrite}
+        onCancel={() => setPendingPatchOverwrite(null)}
+        onConfirm={handleConfirmPatchOverwrite}
+      />
     </div>
   );
 }

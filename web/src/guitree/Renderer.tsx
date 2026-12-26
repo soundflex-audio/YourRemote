@@ -1281,7 +1281,13 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
           bindBy === 'param' && ctrl.primaryParam ? ctrl.primaryParam : ctrl.name;
         const key = `${ctrl.zIndex}_${ctrl.name}`;
 
-        if (ctrl.primaryParam && ctrl.rect.w > 0 && ctrl.rect.h > 0) {
+        const matchedCustomWidget =
+          customWidgets?.[`${bundle}::${ctrl.name}`] ??
+          customWidgets?.[`${bundle}::${ctrl.classType}`] ??
+          customWidgets?.[ctrl.name] ??
+          customWidgets?.[ctrl.classType];
+
+        if (!matchedCustomWidget && ctrl.primaryParam && ctrl.rect.w > 0 && ctrl.rect.h > 0) {
           const slotKey = `${ctrl.primitive}:${ctrl.rect.l},${ctrl.rect.t},${ctrl.rect.w},${ctrl.rect.h}`;
           const winner = overlapWinnerBySlot.get(slotKey);
           if (winner && winner !== key) {
@@ -1300,12 +1306,6 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
         const param = ctrl.primaryParam
           ? activeParams?.byName.get(ctrl.primaryParam)
           : undefined;
-
-        const matchedCustomWidget =
-          customWidgets?.[`${bundle}::${ctrl.name}`] ??
-          customWidgets?.[`${bundle}::${ctrl.classType}`] ??
-          customWidgets?.[ctrl.name] ??
-          customWidgets?.[ctrl.classType];
         const WidgetComp = matchedCustomWidget ?? STANDARD_WIDGETS[ctrl.primitive];
 
         const isFocused = focusedCtrlKey === key;

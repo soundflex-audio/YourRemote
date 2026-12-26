@@ -8,20 +8,33 @@ import {
   type OverviewBayConfig,
   type OverviewBayMode,
 } from './pages/overview/modes';
+import type { PatchTabId } from './patch/contract';
 import type { BankMode, TrackId } from './types';
 
-export type ConsolePageId = 'mixer1' | 'mixer2' | 'all' | 'channel';
+export type ConsolePageId = 'mixer1' | 'mixer2' | 'all' | 'channel' | 'patch';
 
 export interface ConsoleRouteState {
   page: ConsolePageId;
   track: TrackId | null;
   pluginSlot: number | null;
+  patchTab: PatchTabId;
+  patchTopDevs: number[];
+  patchLeftDevs: number[];
   layer: string;
   mode: BankMode;
   bayConfig: OverviewBayConfig | null;
   sof: number | null;
   mixBuss: boolean;
 }
+
+const VALID_PATCH_TABS = new Set<PatchTabId>([
+  'inputA',
+  'inputB',
+  'output',
+  'd2d',
+  'internal',
+  'delayLatency',
+]);
 
 const VALID_PRESETS = new Set<ModePresetId>([
   'home',
@@ -46,6 +59,28 @@ export function parseTrackQuery(raw: string | null): TrackId | null {
 
 export function formatTrackQuery(track: TrackId): string {
   return `${track.track_type}:${track.index}`;
+}
+
+/** Parse 1-based LV1 device slot numbers (e.g. `1,6,7`) into unique 0-based `assign_idx` values. */
+function parseDeviceSlotList(raw: string | null): number[] {
+  if (!raw) return [];
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const part of raw.split(',')) {
+    const slot = Number.parseInt(part.trim(), 10);
+    if (!Number.isInteger(slot) || slot < 1 || slot > 128) continue;
+    const idx = slot - 1;
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      out.push(idx);
+    }
+  }
+  return out;
+}
+
+/** Format 0-based `assign_idx` values as 1-based LV1 device slot numbers (e.g. `1,6,7`). */
+function formatDeviceSlotList(devs: readonly number[]): string {
+  return devs.map((idx) => String(idx + 1)).join(',');
 }
 
 function decodeBayQuery(
@@ -100,6 +135,9 @@ export function readRouteFromLocation(): ConsoleRouteState {
   let page: ConsolePageId = 'mixer1';
   let track: TrackId | null = null;
   let pluginSlot: number | null = null;
+  let patchTab: PatchTabId = 'inputA';
+  let patchTopDevs: number[] = [];
+  let patchLeftDevs: number[] = [];
   let layer = '';
   let mode: BankMode = 'factory';
   let bayConfig: OverviewBayConfig | null = null;
@@ -113,7 +151,8 @@ export function readRouteFromLocation(): ConsoleRouteState {
       rawPage === 'mixer1' ||
       rawPage === 'mixer2' ||
       rawPage === 'all' ||
-      rawPage === 'channel'
+      rawPage === 'channel' ||
+      rawPage === 'patch'
     ) {
       page = rawPage;
     } else if (qs.get('mixer') === '2') {
@@ -147,12 +186,32 @@ export function readRouteFromLocation(): ConsoleRouteState {
       }
     }
 
+    const rawPatchTab = qs.get('patchTab')?.trim() as PatchTabId | undefined;
+    if (rawPatchTab && VALID_PATCH_TABS.has(rawPatchTab)) {
+      patchTab = rawPatchTab;
+    }
+
+    patchTopDevs = parseDeviceSlotList(qs.get('patchTop'));
+    patchLeftDevs = parseDeviceSlotList(qs.get('patchLeft'));
+
     mixBuss = qs.get('mixbuss') === '1';
   } catch {
     // Ignore malformed search query strings
   }
 
-  return { page, track, pluginSlot, layer, mode, bayConfig, sof, mixBuss };
+  return {
+    page,
+    track,
+    pluginSlot,
+    patchTab,
+    patchTopDevs,
+    patchLeftDevs,
+    layer,
+    mode,
+    bayConfig,
+    sof,
+    mixBuss,
+  };
 }
 
 /**
@@ -173,6 +232,16 @@ export function replaceRouteInLocation(route: ConsoleRouteState): void {
   if (route.page === 'channel') {
     if (route.pluginSlot !== null && route.pluginSlot >= 0 && route.pluginSlot < 8) {
       qs.set('plugin', String(route.pluginSlot));
+    }
+  } else if (route.page === 'patch') {
+    if (route.patchTab && route.patchTab !== 'inputA') {
+      qs.set('patchTab', route.patchTab);
+    }
+    if (route.patchTopDevs.length > 0) {
+      qs.set('patchTop', formatDeviceSlotList(route.patchTopDevs));
+    }
+    if (route.patchLeftDevs.length > 0) {
+      qs.set('patchLeft', formatDeviceSlotList(route.patchLeftDevs));
     }
   } else if (route.page === 'mixer1' || route.page === 'mixer2') {
     if (route.mode !== 'factory') {

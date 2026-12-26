@@ -401,6 +401,7 @@ pub extern "C" fn WMSD_MixerParamWasChanged(
                 0x1b7a => rt.bridge.on_meters_batch(pm),
                 1 => rt.bridge.on_cur_scene_param(pm),
                 0 | 0xbbe => rt.bridge.mark_scenes_dirty(),
+                0x2329 | 0x232b => rt.bridge.mark_patch_dirty(true),
                 _ => {}
             }
         }
@@ -463,6 +464,7 @@ pub extern "C" fn WMSD_MixerAssignmentsChanged(
         if total <= 5 {
             log_line(&format!("WMSD_MixerAssignmentsChanged #{total}"));
         }
+        rt.bridge.mark_patch_dirty(false);
         rt.bridge.request_resync();
         0
     })

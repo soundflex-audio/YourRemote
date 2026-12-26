@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getContrastText, getLv1PaletteColor } from '../faderCurve';
+import type { CustomWidgetRegistry, GuiWidgetComponent } from '../guitree';
 import type { Lv1SkinManifest } from '../lv1Skin';
+import {
+  EMPTY_PATCH_SNAPSHOT,
+  IoPatchMenu,
+  formatStripInputCapLabel,
+  type PatchChangeRequest,
+  type PatchTabId,
+} from '../patch';
 import {
   DuganIemBay,
   DynEqBay,
@@ -20,6 +29,7 @@ import {
   type InternalRoute,
   type MeterReading,
   type MixerOp,
+  type PatchSnapshot,
   type RouteTargets,
   type StripState,
   type TopBayMode,
@@ -54,6 +64,9 @@ export interface ChannelStripProps {
   onOp: (op: MixerOp) => void;
   onOpenPlugin?: (track: TrackId, slot: number) => void;
   onOpenChannel?: (track: TrackId) => void;
+  patch?: PatchSnapshot;
+  onRequestPatchChange?: (req: PatchChangeRequest) => void;
+  onOpenPatchTab?: (tab: PatchTabId) => void;
   registerMeter: (key: string, fn: ((m: MeterReading) => void) | null) => void;
 }
 
@@ -105,6 +118,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
   flippedAux,
   mixBussFlipOverride,
   routeSet,
+  stripsMap,
   routeTargets,
   rotated90 = false,
   stale,
@@ -113,6 +127,9 @@ export const ChannelStrip = React.memo(function ChannelStrip({
   onOp,
   onOpenPlugin,
   onOpenChannel,
+  patch,
+  onRequestPatchChange,
+  onOpenPatchTab,
   registerMeter,
 }: ChannelStripProps) {
   const version = useWmsdStoreVersion(wmsdStore);
@@ -189,6 +206,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
         mixBussActive,
         routeTargets,
         activeRouteKeys: routeSet,
+        patch,
         subscribeStripMeter,
         matrixViewTab,
         onMatrixViewTabChange: setMatrixViewTab,
@@ -204,6 +222,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
       mixBussActive,
       routeTargets,
       routeSet,
+      patch,
       subscribeStripMeter,
       matrixViewTab,
       onOp,
@@ -214,6 +233,88 @@ export const ChannelStrip = React.memo(function ChannelStrip({
   );
 
   const baseBinding = useMemo(() => makeBinding(auxBayBuses), [makeBinding, auxBayBuses]);
+
+  // Interactive OVVInputIO cap selectors (InSrc L / InSrc R) opening IoPatchMenu
+  const inputIoDepsRef = useRef({
+    strip,
+    patch: patch ?? EMPTY_PATCH_SNAPSHOT,
+    stripsMap,
+    onSelect,
+    onRequestPatchChange,
+    onOpenPatchTab,
+  });
+  inputIoDepsRef.current = {
+    strip,
+    patch: patch ?? EMPTY_PATCH_SNAPSHOT,
+    stripsMap,
+    onSelect,
+    onRequestPatchChange,
+    onOpenPatchTab,
+  };
+
+  const inputIoCustomWidgets = useMemo<CustomWidgetRegistry>(() => {
+    const makeInSrcWidget = (leg: 0 | 1): GuiWidgetComponent => {
+      const InSrcWidget: GuiWidgetComponent = ({ controller }) => {
+        const deps = inputIoDepsRef.current;
+        const st = deps.strip;
+        const isStereo = st.channels >= 2;
+        const activeBank: 0 | 1 = st.input?.bank === 1 ? 1 : 0;
+        const hasHwInput = st.id.track_type === 0 || st.id.track_type === 8;
+        if (!hasHwInput) return null;
+        if (leg === 1 && !isStereo) return null;
+
+        const stripColor = getLv1PaletteColor(st.color_index);
+        const textColor = getContrastText(stripColor);
+        const label = formatStripInputCapLabel(deps.patch, st.id, activeBank, leg);
+        const allStrips = Array.from(deps.stripsMap.values());
+        const topPx = leg === 0 ? 2 : 22;
+        const heightPx = 20;
+
+        return (
+          <IoPatchMenu
+            mode="input"
+            snapshot={deps.patch}
+            strips={allStrips}
+            track={st.id}
+            trackChannels={st.channels}
+            bank={activeBank}
+            leg={leg}
+            onRequestPatchChange={deps.onRequestPatchChange}
+            onOpenPatchTab={deps.onOpenPatchTab}
+            side="bottom"
+            align="start"
+          >
+            <button
+              type="button"
+              className="yr-ovv-insrc-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                deps.onSelect(trackKey(st.id));
+              }}
+              style={{
+                left: 0,
+                top: `${topPx}px`,
+                width: `${controller.rect.w || 94}px`,
+                height: `${heightPx}px`,
+                zIndex: controller.zIndex + 2,
+                color: textColor,
+                fontSize: '12px',
+              }}
+            >
+              <span className="yr-ovv-insrc-text">{label}</span>
+              <span className="yr-ovv-insrc-caret" aria-hidden="true">▾</span>
+            </button>
+          </IoPatchMenu>
+        );
+      };
+      return InSrcWidget;
+    };
+
+    return {
+      'OVVInputIO::InSrc L': makeInSrcWidget(0),
+      'OVVInputIO::InSrc R': makeInSrcWidget(1),
+    };
+  }, []);
 
   const makeAuxWidgetsRef = useRef<OverviewCustomWidgetDeps>({
     strip,
@@ -378,6 +479,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
               bundle="OVVInputIO"
               subComp="ovII"
               binding={baseBinding}
+              customWidgets={inputIoCustomWidgets}
               scaleMode="native"
               scale={1}
             />

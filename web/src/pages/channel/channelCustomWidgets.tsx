@@ -13,8 +13,28 @@ import {
   trackKey,
   type MeterExtReading,
   type MixerOp,
+  type PatchAssignment,
+  type PatchSnapshot,
   type StripState,
 } from '../../types';
+import {
+  IoPatchMenu,
+  PATCH_TAP_META,
+  PATCH_TRACK_TYPE,
+  buildPatchChangeWithConflicts,
+  findHardwareOutputsForTrack,
+  findInputSourceForTrack,
+  findSideChainSource,
+  formatCompactEndpointLabel,
+  formatInputShortLabel,
+  formatSideChainLabel,
+  makePatchAssignment,
+  makeTrackOutputSrcEndpoint,
+  nextTapPoint,
+  srcFieldsToTapPoint,
+  type PatchChangeRequest,
+  type PatchTabId,
+} from '../../patch';
 import type { ParsedTrackDspState } from '../overview/DynEqBay';
 import type { RackSlotSummary } from './channelGuiTreeBinding';
 import { meterDbToRatio } from '../../faderCurve';
@@ -51,6 +71,7 @@ export interface ChannelCustomWidgetDeps {
   strip: StripState;
   allStrips: ReadonlyArray<StripState>;
   activeRouteKeys: ReadonlySet<string>;
+  patch: PatchSnapshot;
   rackSlots: ReadonlyArray<RackSlotSummary>;
   selectedPluginSlot: number | null;
   dsp: ParsedTrackDspState;
@@ -63,6 +84,8 @@ export interface ChannelCustomWidgetDeps {
   onToggleRackDisable: (slot: number, currentlyDisabled: boolean) => void;
   onSelectTrack: (track: StripState['id']) => void;
   onOp: (op: MixerOp) => void;
+  onRequestPatchChange?: (req: PatchChangeRequest) => void;
+  onOpenPatchTab?: (tab: PatchTabId) => void;
 }
 
 /**
@@ -952,7 +975,157 @@ export function createChannelCustomWidgets(
     );
   };
 
-  // 7. WCIOListGraph (Input / Output live routing list)
+  // 7. Input Local Left / Input Local Right (48px hardware input patch selector slot)
+  const makeInputLocalWidget = (leg: 0 | 1): GuiWidgetComponent => {
+    const InputLocalWidget: GuiWidgetComponent = ({ controller }) => {
+      const deps = depsRef.current;
+      const isStereo = deps.strip.channels >= 2;
+      if (leg === 1 && !isStereo) return null;
+
+      const bank: 0 | 1 = deps.strip.input?.bank === 1 ? 1 : 0;
+      const asgn = findInputSourceForTrack(deps.patch, deps.strip.id, bank, leg);
+      const isConnected = asgn !== null;
+      const label = isConnected
+        ? formatInputShortLabel(deps.patch, deps.strip.id, bank, leg)
+        : '';
+
+      const topPx = isStereo ? controller.rect.t + (leg === 0 ? 0 : 25) : controller.rect.t;
+      const heightPx = isStereo ? 23 : controller.rect.h;
+
+      return (
+        <IoPatchMenu
+          mode="input"
+          snapshot={deps.patch}
+          strips={deps.allStrips}
+          track={deps.strip.id}
+          trackChannels={deps.strip.channels}
+          bank={bank}
+          leg={leg}
+          onRequestPatchChange={deps.onRequestPatchChange}
+          onOpenPatchTab={deps.onOpenPatchTab}
+          side="bottom"
+          align="start"
+        >
+          <button
+            type="button"
+            className={`yr-emo-in-local-btn${isConnected ? ' is-connected' : ''}${isStereo ? ' is-stereo' : ''}`}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: 'absolute',
+              left: `${controller.rect.l}px`,
+              top: `${topPx}px`,
+              width: `${controller.rect.w}px`,
+              height: `${heightPx}px`,
+              zIndex: controller.zIndex + 2,
+            }}
+          >
+            <span className="yr-emo-in-local-badge">
+              {bank === 1 ? 'B' : 'A'}
+              {isStereo ? (leg === 0 ? ' L' : ' R') : ''}
+            </span>
+            <span className="yr-emo-in-local-label">{label}</span>
+            <span className="yr-emo-in-local-caret">▾</span>
+          </button>
+        </IoPatchMenu>
+      );
+    };
+    return InputLocalWidget;
+  };
+
+  // 8. SideChainPopup (top-center plugin view key source selector, writes dst_extra=1)
+  const SideChainPopupWidget: GuiWidgetComponent = ({ controller, resolveSprite }) => {
+    const deps = depsRef.current;
+    const slot = deps.selectedPluginSlot ?? 0;
+    const asgn = findSideChainSource(deps.patch, deps.strip.id, slot);
+    const sourceLabel = formatSideChainLabel(deps.patch, deps.allStrips, deps.strip.id, slot);
+    const isConnected = asgn !== null;
+    const bgSrc = resolveSprite('760');
+
+    return (
+      <IoPatchMenu
+        mode="sidechain"
+        snapshot={deps.patch}
+        strips={deps.allStrips}
+        track={deps.strip.id}
+        slot={slot}
+        onRequestPatchChange={deps.onRequestPatchChange}
+        onOpenPatchTab={deps.onOpenPatchTab}
+        side="bottom"
+        align="center"
+      >
+        <button
+          type="button"
+          className={`yr-emo-sc-btn${isConnected ? ' is-connected' : ''}`}
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            position: 'absolute',
+            left: `${controller.rect.l}px`,
+            top: `${controller.rect.t}px`,
+            width: `${controller.rect.w}px`,
+            height: `${controller.rect.h}px`,
+            zIndex: controller.zIndex + 10,
+          }}
+        >
+          {bgSrc && (
+            <img
+              src={bgSrc}
+              alt=""
+              draggable={false}
+              style={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: 'fill',
+                pointerEvents: 'none',
+                opacity: 0.9,
+              }}
+            />
+          )}
+          <span className="yr-emo-sc-inner">
+            <span className="yr-emo-sc-val">{sourceLabel}</span>
+            <span className="yr-emo-sc-caret">▾</span>
+          </span>
+        </button>
+      </IoPatchMenu>
+    );
+  };
+
+  // 9. Output List Add button in Output drawer header
+  const OutputListAddWidget: GuiWidgetComponent = ({ controller }) => {
+    const deps = depsRef.current;
+    return (
+      <IoPatchMenu
+        mode="output"
+        snapshot={deps.patch}
+        strips={deps.allStrips}
+        track={deps.strip.id}
+        trackChannels={deps.strip.channels}
+        onRequestPatchChange={deps.onRequestPatchChange}
+        onOpenPatchTab={deps.onOpenPatchTab}
+        side="left"
+        align="start"
+      >
+        <button
+          type="button"
+          className="yr-emo-out-add-btn"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            position: 'absolute',
+            left: `${controller.rect.l}px`,
+            top: `${controller.rect.t}px`,
+            width: `${controller.rect.w}px`,
+            height: `${controller.rect.h}px`,
+            zIndex: controller.zIndex + 2,
+          }}
+        >
+          + Add
+        </button>
+      </IoPatchMenu>
+    );
+  };
+
+  // 10. WCIOListGraph (Input / Output live routing list + Hardware Direct Out / Outputs)
   const WcIoListGraphWidget: GuiWidgetComponent = ({
     controller,
     resolveSprite,
@@ -961,6 +1134,13 @@ export function createChannelCustomWidgets(
     const isInputList = controller.name.toLowerCase().includes('input');
     const bgId = controller.backgroundImages[0] ?? '69';
     const bgSrc = resolveSprite(bgId);
+    const isChannelDirectOut = deps.strip.id.track_type === PATCH_TRACK_TYPE.CH;
+    const isStereo = deps.strip.channels >= 2;
+
+    const hwOutputs = useMemo<PatchAssignment[]>(() => {
+      if (isInputList) return [];
+      return findHardwareOutputsForTrack(deps.patch, deps.strip.id);
+    }, [deps.patch, deps.strip.id, isInputList]);
 
     const rows = useMemo(() => {
       const me = deps.strip.id;
@@ -978,6 +1158,35 @@ export function createChannelCustomWidgets(
       }
       return list;
     }, [deps.strip.id, deps.allStrips, deps.activeRouteKeys, isInputList]);
+
+    const handleCycleDirectOutTap = (asgn: PatchAssignment) => {
+      const curTap = srcFieldsToTapPoint(asgn.src) ?? 'PST';
+      const nextTap = nextTapPoint(curTap);
+      const leg = asgn.src.sec_idx >= 0 ? asgn.src.sec_idx : 0;
+      const updated = makePatchAssignment(
+        makeTrackOutputSrcEndpoint(deps.strip.id, nextTap, leg),
+        asgn.dst,
+        asgn.flags,
+      );
+      deps.onRequestPatchChange?.(
+        buildPatchChangeWithConflicts(
+          deps.patch,
+          deps.allStrips,
+          [asgn],
+          [updated],
+          `Update Direct Out Tap (${nextTap})`,
+        ),
+      );
+    };
+
+    const handleRemoveHwOutput = (asgn: PatchAssignment) => {
+      deps.onRequestPatchChange?.({
+        title: 'Disconnect Hardware Output',
+        unassign: [asgn],
+        assign: [],
+        conflicts: [],
+      });
+    };
 
     return (
       <div
@@ -1010,44 +1219,124 @@ export function createChannelCustomWidgets(
             }}
           />
         )}
-        <div style={{ position: 'relative', zIndex: 1, display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <div className="yr-emo-io-head">
-            {isInputList ? 'Assigned Inputs' : 'Assigned Outputs'} ({rows.length})
-          </div>
-          {rows.length === 0 ? (
-            <div className="yr-emo-io-empty">
-              {isInputList ? 'No internal inputs' : 'No internal outputs'}
+        <div style={{ position: 'relative', zIndex: 1, display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          {!isInputList && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              <div className="yr-emo-io-section-head">
+                <span className="yr-emo-io-head">
+                  {isChannelDirectOut ? 'Direct Out' : 'Hardware Out'} ({hwOutputs.length})
+                </span>
+                <IoPatchMenu
+                  mode="output"
+                  snapshot={deps.patch}
+                  strips={deps.allStrips}
+                  track={deps.strip.id}
+                  trackChannels={deps.strip.channels}
+                  onRequestPatchChange={deps.onRequestPatchChange}
+                  onOpenPatchTab={deps.onOpenPatchTab}
+                  side="left"
+                  align="start"
+                >
+                  <button
+                    type="button"
+                    className="yr-emo-io-add-btn"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    + Add Output
+                  </button>
+                </IoPatchMenu>
+              </div>
+              {hwOutputs.length === 0 ? (
+                <div className="yr-emo-io-empty">
+                  {isChannelDirectOut ? 'No Direct Out assigned' : 'No hardware outputs'}
+                </div>
+              ) : (
+                hwOutputs.map((asgn, idx) => {
+                  const dstLabel = formatCompactEndpointLabel(asgn.dst, deps.patch, deps.allStrips);
+                  const tap = srcFieldsToTapPoint(asgn.src) ?? 'PST';
+                  const tapMeta = PATCH_TAP_META[tap];
+                  const leg = asgn.src.sec_idx === 1 ? 'R' : 'L';
+                  return (
+                    <div
+                      key={`hw_${asgn.dst.track_idx}_${asgn.dst.sec_idx}_${idx}`}
+                      className="yr-emo-io-row"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {isStereo && <span className="yr-emo-io-leg-badge">{leg}</span>}
+                      <span className="yr-emo-io-name">{dstLabel}</span>
+                      {isChannelDirectOut && (
+                        <button
+                          type="button"
+                          className="yr-emo-io-tap-badge"
+                          style={{
+                            color: tapMeta.color,
+                            borderColor: tapMeta.color,
+                            background: tapMeta.bgColor,
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCycleDirectOutTap(asgn);
+                          }}
+                        >
+                          {tapMeta.label}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="yr-emo-io-rm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRemoveHwOutput(asgn);
+                        }}
+                      >
+                        X
+                      </button>
+                    </div>
+                  );
+                })
+              )}
             </div>
-          ) : (
-            rows.map(({ strip: target }) => (
-              <div
-                key={trackKey(target.id)}
-                className="yr-emo-io-row"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  deps.onSelectTrack(target.id);
-                }}
-              >
-                <span className="yr-emo-io-num">{stripShortNumber(target.id)}</span>
-                <span className="yr-emo-io-name">{target.name}</span>
-                <button
-                  type="button"
-                  className="yr-emo-io-rm"
+          )}
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <div className="yr-emo-io-head">
+              {isInputList ? 'Assigned Inputs' : 'Internal Routes'} ({rows.length})
+            </div>
+            {rows.length === 0 ? (
+              <div className="yr-emo-io-empty">
+                {isInputList ? 'No internal inputs' : 'No internal routes'}
+              </div>
+            ) : (
+              rows.map(({ strip: target }) => (
+                <div
+                  key={trackKey(target.id)}
+                  className="yr-emo-io-row"
                   onClick={(e) => {
                     e.stopPropagation();
-                    deps.onOp({
-                      op: 'set_internal_route',
-                      src: isInputList ? target.id : deps.strip.id,
-                      dst: isInputList ? deps.strip.id : target.id,
-                      assigned: false,
-                    });
+                    deps.onSelectTrack(target.id);
                   }}
                 >
-                  X
-                </button>
-              </div>
-            ))
-          )}
+                  <span className="yr-emo-io-num">{stripShortNumber(target.id)}</span>
+                  <span className="yr-emo-io-name">{target.name}</span>
+                  <button
+                    type="button"
+                    className="yr-emo-io-rm"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      deps.onOp({
+                        op: 'set_internal_route',
+                        src: isInputList ? target.id : deps.strip.id,
+                        dst: isInputList ? deps.strip.id : target.id,
+                        assigned: false,
+                      });
+                    }}
+                  >
+                    X
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       </div>
     );
@@ -1056,6 +1345,10 @@ export function createChannelCustomWidgets(
   return {
     NonAlignedSlotsContainer: NonAlignedSlotsContainerWidget,
     'Slots Container': NonAlignedSlotsContainerWidget,
+    'Input Local Left': makeInputLocalWidget(0),
+    'Input Local Right': makeInputLocalWidget(1),
+    SideChainPopup: SideChainPopupWidget,
+    'Output List Add': OutputListAddWidget,
     WCIOListGraph: WcIoListGraphWidget,
     'EQ Graph': ChannelEqGraphWidget,
     'DYN Graph': ChannelDynGraphWidget,

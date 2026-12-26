@@ -12,12 +12,15 @@ import {
   type AuxBusInfo,
   type MeterExtReading,
   type MixerOp,
+  type PatchSnapshot,
   type RouteTargets,
   type StripState,
   type TrackId,
   type WmsdAddr,
   type WmsdQueryItem,
 } from '../../types';
+import { EMPTY_PATCH_SNAPSHOT } from '../../patch/contract';
+import { formatInputShortLabel, formatSideChainLabel } from '../../patch/patchModel';
 import type { WmsdCachedValue, WmsdClientStore } from '../../wmsdClient';
 import { getDynEqWmsdItems } from '../overview/modes';
 
@@ -164,6 +167,8 @@ export function buildChannelWmsdQueryItems(
 
 export interface ChannelGuiTreeBindingContext {
   strip: StripState;
+  allStrips?: ReadonlyArray<StripState>;
+  patch?: PatchSnapshot;
   wmsdStore: WmsdClientStore | null;
   wmsdMap: ReadonlyMap<string, WmsdCachedValue>;
   auxBuses: ReadonlyArray<AuxBusInfo>;
@@ -198,6 +203,8 @@ export function createChannelGuiTreeBinding(
 ): GuiTreeBinding {
   const {
     strip,
+    allStrips = [],
+    patch = EMPTY_PATCH_SNAPSHOT,
     wmsdStore,
     wmsdMap,
     eligibleAuxBuses,
@@ -950,9 +957,24 @@ export function createChannelGuiTreeBinding(
       case 'Pan Arc':
         return formatPanText(strip.pan);
       case 'Output Show List':
-        return outputListOpen ? 'Close' : 'List';
+        return outputListOpen ? 'Close' : 'Direct';
       case 'Input Show List':
         return inputListOpen ? 'Close' : 'List';
+      case 'Input Local Left':
+      case 'PARAM_INPUT_LOCAL_LEFT': {
+        const bank: 0 | 1 = strip.input?.bank === 1 ? 1 : 0;
+        return formatInputShortLabel(patch, strip.id, bank, 0);
+      }
+      case 'Input Local Right':
+      case 'PARAM_INPUT_LOCAL_RIGHT': {
+        const bank: 0 | 1 = strip.input?.bank === 1 ? 1 : 0;
+        return formatInputShortLabel(patch, strip.id, bank, 1);
+      }
+      case 'SideChainPopup':
+      case 'PARAM_PLUGINS_SIDE_CHAIN': {
+        const slot = ctx.selectedPluginSlot ?? 0;
+        return `SideChain Key: ${formatSideChainLabel(patch, allStrips, strip.id, slot)}`;
+      }
       default:
         return '';
     }

@@ -13,7 +13,8 @@ use std::ffi::c_void;
 
 use yourremote_core::{
     default_strip_color, is_wmsd_write_allowed, AuxBusInfo, CustomLayerDef, InputSectionState,
-    InternalRoute, MatrixInputState, SceneInfo, SendState, StripState, TrackId, WmsdAddr,
+    InternalRoute, MatrixInputState, PatchAssignment, PatchChannelInfo, PatchDeviceGender,
+    PatchDeviceInfo, PatchEndpoint, SceneInfo, SendState, StripState, TrackId, WmsdAddr,
     WmsdPropsEntry, WmsdValueEntry,
 };
 
@@ -50,6 +51,28 @@ pub(super) const LAYOUT_REC_BYTES: usize = 388;
 pub(super) const CUSTOM_LAYER_COUNT: usize = 8;
 pub(super) const ROUTE_SIZE: usize = 0xb0;
 pub(super) const ROUTE_ENTRY_STRIDE: usize = 0x61;
+
+// Patch ABI constants (`MixerCoreSG.dll`)
+pub(super) const SG_INVENTORY_PARAM_ID: u32 = 0x2329; // 9001 = eMixerParamType_AssignedInventory
+pub(super) const SG_INVENTORY_SIZE: usize = 0x71A54; // 465,492 bytes
+pub(super) const SG_DEVICE_STRIDE: usize = 2424; // 0x978 bytes
+pub(super) const SG_INVENTORY_IO_COUNT_OFF: usize = 53;
+pub(super) const SG_INVENTORY_IO_DATA_OFF: usize = 57;
+pub(super) const SG_INVENTORY_IO_MAX: usize = 64;
+pub(super) const SG_INVENTORY_DRV_COUNT_OFF: usize = 155_193; // 53 + 155140
+pub(super) const SG_INVENTORY_DRV_DATA_OFF: usize = 155_197;
+pub(super) const SG_INVENTORY_DRV_MAX: usize = 32;
+pub(super) const SG_INVENTORY_TRAILER_OFF: usize = 465_491;
+
+pub(super) const DEV_CH_INFO_PARAM_ID: u32 = 0x232B; // 9003 = eMixerParamType_DeviceChannelsInfo
+pub(super) const DEV_CH_INFO_SIZE: usize = 0x1BE6D; // 114,285 bytes
+pub(super) const DEV_CH_REC_STRIDE: usize = 221;
+pub(super) const DEV_CH_MAX_CHANNELS: usize = 256;
+pub(super) const DEV_CH_IN_OFFSET: usize = 1133;
+pub(super) const DEV_CH_OUT_OFFSET: usize = 57_709; // 1133 + 256 * 221
+
+pub(super) const PATCH_ENDPOINT_SIZE: u32 = 0x24; // 36 bytes
+pub(super) const PATCH_MAX_ASSIGNMENTS: usize = 16_384;
 
 pub(super) type HostFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> isize;
 
@@ -1244,6 +1267,619 @@ pub(super) fn call_route_set(
         std::ptr::write_unaligned(p.add(0xac) as *mut i32, -1);
     }
     call_host_ptr(core, api_set_asgn, r.as_mut_ptr())
+}
+
+// ---------------------------------------------------------------------------
+// Pure WMSD v6 Full Patch System (api[5] Inventory/Channels & api[2]/api[3] Assignments)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn read_i32_le(buf: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn write_i32_le(buf: &mut [u8], off: usize, v: i32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_i64_le(buf: &mut [u8], off: usize, v: i64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AssignedInventoryDevice {
+    pub gender: PatchDeviceGender,
+    pub assign_idx: i32,
+    pub mac: String,
+    pub name: String,
+    pub model: String,
+    pub host_name: String,
+    pub online: bool,
+    pub num_inputs: i32,
+    pub num_outputs: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeviceChannelsInfo {
+    pub in_track_type: i32,
+    pub in_abs_assign_idx: i32,
+    pub out_track_type: i32,
+    pub out_abs_assign_idx: i32,
+    pub num_inputs: i32,
+    pub num_outputs: i32,
+    pub in_channels: Vec<PatchChannelInfo>,
+    pub out_channels: Vec<PatchChannelInfo>,
+}
+
+/// Initialize the `0x71A54`-byte `WSMixerParamSoundGridInventory` (`0x2329 = 9001`) header.
+pub(super) fn init_inventory_param_buf(buf: &mut [u8]) {
+    debug_assert!(buf.len() >= SG_INVENTORY_SIZE);
+    buf[..SG_INVENTORY_SIZE].fill(0);
+    write_u32_le(buf, 0, 0);
+    write_u64_le(buf, 4, 2); // struct type 2 = WSMixerParam
+    write_u32_le(buf, 40, SG_INVENTORY_PARAM_ID);
+    write_i32_le(buf, 44, -1);
+    write_u32_le(buf, 48, 0);
+    buf[52] = 1;
+    buf[SG_INVENTORY_TRAILER_OFF] = 1;
+}
+
+fn parse_sg_device_record(rec: &[u8], expected_gender: PatchDeviceGender) -> Option<AssignedInventoryDevice> {
+    if rec.len() < SG_DEVICE_STRIDE {
+        return None;
+    }
+    let assign_idx = read_i32_le(rec, 4);
+    // WSSGDevice layout (2424 bytes):
+    // +20..85 (65B): user-visible friendly display name (e.g. "SG4000-2", "DAW-1", "DN32-WSG-1")
+    // +110..135 (25B): model
+    // +135..153 (18B): MAC
+    // +153..281 (128B): unique device id ("<mac>#<gender>")
+    let display_name = read_cstr_bounded_slice(&rec[20..85]);
+    let model = read_cstr_bounded_slice(&rec[110..135]);
+    let mac = read_cstr_bounded_slice(&rec[135..153]);
+    let uid_name = read_cstr_bounded_slice(&rec[153..281]);
+    let online = rec[537] != 0;
+    let host_name = read_cstr_bounded_slice(&rec[705..769]);
+    let name = if !display_name.is_empty() {
+        display_name
+    } else if !host_name.is_empty() {
+        host_name.clone()
+    } else if !model.is_empty() {
+        model.clone()
+    } else {
+        uid_name
+    };
+    let num_inputs = read_i32_le(rec, 1832).clamp(0, 128);
+    let num_outputs = read_i32_le(rec, 1836).clamp(0, 128);
+    if mac.is_empty() && name.is_empty() && model.is_empty() {
+        return None;
+    }
+    Some(AssignedInventoryDevice {
+        gender: expected_gender,
+        assign_idx,
+        mac,
+        name,
+        model,
+        host_name,
+        online,
+        num_inputs,
+        num_outputs,
+    })
+}
+
+/// Parse IOBoxes (`gender=0`, `+53/+57`, max 64) and SG Drivers/DAWs (`gender=1`, `+155193/+155197`, max 32)
+/// from a `0x71A54`-byte `WSMixerParamSoundGridInventory` response buffer.
+pub(super) fn parse_assigned_inventory(buf: &[u8]) -> Vec<AssignedInventoryDevice> {
+    if buf.len() < SG_INVENTORY_SIZE {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+
+    let io_count = (read_u32_le(buf, SG_INVENTORY_IO_COUNT_OFF) as usize).min(SG_INVENTORY_IO_MAX);
+    for i in 0..io_count {
+        let start = SG_INVENTORY_IO_DATA_OFF + i * SG_DEVICE_STRIDE;
+        if start + SG_DEVICE_STRIDE > buf.len() {
+            break;
+        }
+        if let Some(dev) =
+            parse_sg_device_record(&buf[start..start + SG_DEVICE_STRIDE], PatchDeviceGender::Io)
+        {
+            out.push(dev);
+        }
+    }
+
+    let drv_count =
+        (read_u32_le(buf, SG_INVENTORY_DRV_COUNT_OFF) as usize).min(SG_INVENTORY_DRV_MAX);
+    for i in 0..drv_count {
+        let start = SG_INVENTORY_DRV_DATA_OFF + i * SG_DEVICE_STRIDE;
+        if start + SG_DEVICE_STRIDE > buf.len() {
+            break;
+        }
+        if let Some(dev) = parse_sg_device_record(
+            &buf[start..start + SG_DEVICE_STRIDE],
+            PatchDeviceGender::Driver,
+        ) {
+            out.push(dev);
+        }
+    }
+
+    out
+}
+
+/// Call `api[5]` (`GetMixerParam`, `param_id = 0x2329 = 9001`) to read assigned SoundGrid IOBoxes & Drivers.
+pub(super) fn read_assigned_inventory(
+    core: usize,
+    api_get_param: usize,
+) -> Option<Vec<AssignedInventoryDevice>> {
+    if core == 0 || api_get_param == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; SG_INVENTORY_SIZE].into_boxed_slice();
+    init_inventory_param_buf(&mut buf);
+    let rc = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
+    if rc != 0 {
+        return None;
+    }
+    Some(parse_assigned_inventory(&buf))
+}
+
+/// Initialize a pinned `0x1BE6D`-byte `WSMixerParamDeviceChannelsInfo` (`0x232B = 9003`) buffer.
+///
+/// The buffer's address MUST remain fixed after this call because `+53` and `+69` store raw pointers
+/// into `&buf[77..]` (`WCFixedString`).
+pub(super) fn init_device_channels_param_buf(buf: &mut [u8], gender: i32, mac: &str) {
+    debug_assert!(buf.len() >= DEV_CH_INFO_SIZE);
+    buf[..DEV_CH_INFO_SIZE].fill(0);
+    write_u32_le(buf, 0, 0);
+    write_u64_le(buf, 4, 2); // struct type 2 = WSMixerParam
+    write_u32_le(buf, 40, DEV_CH_INFO_PARAM_ID);
+    write_i32_le(buf, 44, gender);
+    write_u32_le(buf, 48, 0);
+    buf[52] = 1;
+
+    let mac_bytes = mac.as_bytes();
+    let mac_len = mac_bytes.len().min(1023);
+    buf[77..77 + mac_len].copy_from_slice(&mac_bytes[..mac_len]);
+    buf[77 + mac_len] = 0;
+
+    let base_addr = buf.as_ptr() as u64;
+    write_u64_le(buf, 53, base_addr + 77);
+    write_u64_le(buf, 61, 1023);
+    write_u64_le(buf, 69, base_addr + 77 + mac_len as u64);
+
+    write_i32_le(buf, 1101, -1);
+    write_i32_le(buf, 1105, -1);
+    write_i32_le(buf, 1109, -1);
+    write_i32_le(buf, 1113, -1);
+    write_i32_le(buf, 1117, 0);
+    write_i32_le(buf, 1121, 0);
+    write_i32_le(buf, 1125, 0);
+    write_i32_le(buf, 1129, 0);
+}
+
+fn abbreviate_connector(connector: &str, domain: &str) -> String {
+    let c = connector.trim();
+    if c.eq_ignore_ascii_case("Mic/Line") {
+        return "ML".into();
+    }
+    if c.eq_ignore_ascii_case("Line") {
+        return "LN".into();
+    }
+    if c.eq_ignore_ascii_case("Phones") {
+        return "PH".into();
+    }
+    if !c.is_empty() {
+        return c.to_string();
+    }
+    let d = domain.trim();
+    if d.eq_ignore_ascii_case("Analog") {
+        return "AN".into();
+    }
+    if d.eq_ignore_ascii_case("Digital") {
+        return "DG".into();
+    }
+    String::new()
+}
+
+fn parse_device_channel_records(
+    buf: &[u8],
+    base_off: usize,
+    count: i32,
+    fallback_prefix: &str,
+) -> Vec<PatchChannelInfo> {
+    let n = count.clamp(0, DEV_CH_MAX_CHANNELS as i32) as usize;
+    let mut channels = Vec::with_capacity(n);
+    for i in 0..n {
+        let start = base_off + i * DEV_CH_REC_STRIDE;
+        if start + DEV_CH_REC_STRIDE > buf.len() {
+            break;
+        }
+        let rec = &buf[start..start + DEV_CH_REC_STRIDE];
+        let ch_id = read_i32_le(rec, 0);
+        if ch_id < 0 || ch_id > u16::MAX as i32 {
+            continue;
+        }
+        let index = ch_id as u16;
+        // WSDeviceChannelInfo layout (221 bytes):
+        // +117 (25B): domain ("Analog" / "Digital")
+        // +142 (25B): connector ("Mic/Line" / "Line" / "ASIO" / "AES" / "Phones")
+        // +167 (49B): label ("1", "2", ..., "32")
+        let domain = read_cstr_bounded_slice(&rec[117..142]);
+        let connector = read_cstr_bounded_slice(&rec[142..167]);
+        let raw_label = read_cstr_bounded_slice(&rec[167..216]);
+        let label = if !raw_label.is_empty() {
+            raw_label
+        } else {
+            (index + 1).to_string()
+        };
+        let abbr = abbreviate_connector(&connector, &domain);
+        let short_name = if !abbr.is_empty() {
+            format!("{abbr} {label}")
+        } else {
+            format!("{fallback_prefix} {label}")
+        };
+        let friendly_name = if !connector.is_empty() {
+            format!("{connector} {label}")
+        } else if !domain.is_empty() {
+            format!("{domain} {label}")
+        } else {
+            short_name.clone()
+        };
+        channels.push(PatchChannelInfo {
+            index,
+            short_name,
+            friendly_name,
+            domain,
+            connector,
+            label,
+        });
+    }
+    channels
+}
+
+/// Parse a `0x1BE6D`-byte `WSMixerParamDeviceChannelsInfo` response buffer.
+pub(super) fn parse_device_channels_info(buf: &[u8]) -> Option<DeviceChannelsInfo> {
+    if buf.len() < DEV_CH_INFO_SIZE {
+        return None;
+    }
+    let in_track_type = read_i32_le(buf, 1101);
+    let in_abs_assign_idx = read_i32_le(buf, 1105);
+    let out_track_type = read_i32_le(buf, 1109);
+    let out_abs_assign_idx = read_i32_le(buf, 1113);
+    let num_inputs = read_i32_le(buf, 1117).clamp(0, DEV_CH_MAX_CHANNELS as i32);
+    let num_outputs = read_i32_le(buf, 1121).clamp(0, DEV_CH_MAX_CHANNELS as i32);
+
+    let in_channels = parse_device_channel_records(buf, DEV_CH_IN_OFFSET, num_inputs, "In");
+    let out_channels = parse_device_channel_records(buf, DEV_CH_OUT_OFFSET, num_outputs, "Out");
+
+    Some(DeviceChannelsInfo {
+        in_track_type,
+        in_abs_assign_idx,
+        out_track_type,
+        out_abs_assign_idx,
+        num_inputs,
+        num_outputs,
+        in_channels,
+        out_channels,
+    })
+}
+
+/// Call `api[5]` (`GetMixerParam`, `param_id = 0x232B = 9003`) to read a device's exact
+/// `in_abs_assign_idx`, `out_abs_assign_idx`, and per-channel names.
+pub(super) fn read_device_channels_info(
+    core: usize,
+    api_get_param: usize,
+    gender: i32,
+    mac: &str,
+) -> Option<DeviceChannelsInfo> {
+    if core == 0 || api_get_param == 0 || mac.is_empty() {
+        return None;
+    }
+    let mut buf = vec![0u8; DEV_CH_INFO_SIZE].into_boxed_slice();
+    init_device_channels_param_buf(&mut buf, gender, mac);
+    let rc = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
+    if rc != 0 {
+        return None;
+    }
+    parse_device_channels_info(&buf)
+}
+
+/// Read all assigned SoundGrid IOBoxes and SG Drivers/DAWs with their full channel lists.
+pub(super) fn read_patch_devices(core: usize, api_get_param: usize) -> Option<Vec<PatchDeviceInfo>> {
+    let inventory = read_assigned_inventory(core, api_get_param)?;
+    let mut devices = Vec::with_capacity(inventory.len());
+
+    for inv in inventory {
+        let gender_i32 = match inv.gender {
+            PatchDeviceGender::Io => 0,
+            PatchDeviceGender::Driver => 1,
+        };
+        let ch_info = if !inv.mac.is_empty() {
+            read_device_channels_info(core, api_get_param, gender_i32, &inv.mac)
+        } else {
+            None
+        };
+        let assign_idx = if let Some(ref ch) = ch_info {
+            if ch.in_abs_assign_idx >= 0 {
+                ch.in_abs_assign_idx
+            } else if ch.out_abs_assign_idx >= 0 {
+                ch.out_abs_assign_idx
+            } else {
+                inv.assign_idx
+            }
+        } else {
+            inv.assign_idx
+        };
+        if assign_idx < 0 {
+            continue;
+        }
+        let name = if !inv.name.is_empty() {
+            inv.name
+        } else if !inv.host_name.is_empty() {
+            inv.host_name
+        } else if !inv.model.is_empty() {
+            inv.model.clone()
+        } else {
+            inv.mac.clone()
+        };
+        let (in_channels, out_channels) = if let Some(ch) = ch_info {
+            (ch.in_channels, ch.out_channels)
+        } else {
+            let synth = |count: i32, prefix: &str| -> Vec<PatchChannelInfo> {
+                (0..count.clamp(0, 128) as u16)
+                    .map(|index| {
+                        let num = (index + 1).to_string();
+                        PatchChannelInfo {
+                            index,
+                            short_name: format!("{prefix} {num}"),
+                            friendly_name: format!("{prefix} {num}"),
+                            domain: String::new(),
+                            connector: prefix.to_string(),
+                            label: num,
+                        }
+                    })
+                    .collect()
+            };
+            (
+                synth(inv.num_inputs, "In"),
+                synth(inv.num_outputs, "Out"),
+            )
+        };
+        devices.push(PatchDeviceInfo {
+            gender: inv.gender,
+            assign_idx,
+            mac: inv.mac,
+            name,
+            model: inv.model,
+            online: inv.online,
+            in_channels,
+            out_channels,
+        });
+    }
+
+    devices.sort_by(|a, b| {
+        (a.assign_idx, a.gender, a.mac.as_str()).cmp(&(b.assign_idx, b.gender, b.mac.as_str()))
+    });
+    Some(devices)
+}
+
+const WILDCARD_ENDPOINT: PatchEndpoint = PatchEndpoint {
+    track_type: -1,
+    track_idx: -1,
+    group: -1,
+    sec_type: -1,
+    sec_idx: -1,
+    cid: -1,
+    extra: -1,
+};
+
+/// Encode one 36-byte `WSMixerEndpoint` into `buf[0..36]`.
+pub(super) fn encode_patch_endpoint(ep: &PatchEndpoint, buf: &mut [u8]) {
+    debug_assert!(buf.len() >= PATCH_ENDPOINT_SIZE as usize);
+    write_u32_le(buf, 0x00, PATCH_ENDPOINT_SIZE);
+    write_u32_le(buf, 0x04, 2);
+    write_i32_le(buf, 0x08, ep.track_type);
+    write_i32_le(buf, 0x0c, ep.track_idx);
+    write_i32_le(buf, 0x10, ep.group);
+    write_i32_le(buf, 0x14, ep.sec_type);
+    write_i32_le(buf, 0x18, ep.sec_idx);
+    write_i32_le(buf, 0x1c, ep.cid);
+    write_i32_le(buf, 0x20, ep.extra);
+}
+
+/// Decode one 36-byte `WSMixerEndpoint` from `buf[0..36]`.
+pub(super) fn decode_patch_endpoint(buf: &[u8]) -> PatchEndpoint {
+    debug_assert!(buf.len() >= PATCH_ENDPOINT_SIZE as usize);
+    PatchEndpoint {
+        track_type: read_i32_le(buf, 0x08),
+        track_idx: read_i32_le(buf, 0x0c),
+        group: read_i32_le(buf, 0x10),
+        sec_type: read_i32_le(buf, 0x14),
+        sec_idx: read_i32_le(buf, 0x18),
+        cid: read_i32_le(buf, 0x1c),
+        extra: read_i32_le(buf, 0x20),
+    }
+}
+
+/// Encode one 97-byte `WSMixerAssignment` into `buf[0..0x61]`.
+pub(super) fn encode_patch_assignment(asgn: &PatchAssignment, buf: &mut [u8]) {
+    debug_assert!(buf.len() >= ROUTE_ENTRY_STRIDE);
+    buf[..ROUTE_ENTRY_STRIDE].fill(0);
+    encode_patch_endpoint(&asgn.src, &mut buf[0x00..0x24]);
+    encode_patch_endpoint(&asgn.dst, &mut buf[0x24..0x48]);
+    write_u32_le(buf, 0x48, asgn.flags);
+    buf[0x4c] = 1; // active_entry
+    write_i64_le(buf, 0x4d, -1);
+}
+
+/// Decode one 97-byte `WSMixerAssignment` from `buf[0..0x61]`.
+pub(super) fn decode_patch_assignment(buf: &[u8]) -> PatchAssignment {
+    debug_assert!(buf.len() >= ROUTE_ENTRY_STRIDE);
+    PatchAssignment {
+        src: decode_patch_endpoint(&buf[0x00..0x24]),
+        dst: decode_patch_endpoint(&buf[0x24..0x48]),
+        flags: read_u32_le(buf, 0x48),
+    }
+}
+
+/// Initialize a `0xB0`-byte `WSMixerAssignmentsBatch` with wildcard filter (`-1` across all fields).
+pub(super) fn init_patch_batch_buf(
+    buf: &mut [u8],
+    m_b_assign: bool,
+    entries_ptr: *mut u8,
+    count: u32,
+    cap: u32,
+) {
+    debug_assert!(buf.len() >= ROUTE_SIZE);
+    buf[..ROUTE_SIZE].fill(0);
+    write_u32_le(buf, 0x00, ROUTE_SIZE as u32);
+    write_u64_le(buf, 0x04, 1); // struct type = assignment batch
+    buf[0x20] = u8::from(m_b_assign);
+    write_i32_le(buf, 0x22, 0); // asgnType = 0 (NoOrdr)
+    write_i32_le(buf, 0x26, 0); // valType = 0 (Absolute)
+    encode_patch_endpoint(&WILDCARD_ENDPOINT, &mut buf[0x2a..0x4e]);
+    encode_patch_endpoint(&WILDCARD_ENDPOINT, &mut buf[0x4e..0x72]);
+    write_u32_le(buf, 0x72, 0); // filter flags
+    buf[0x76] = 0; // filter active_entry
+    write_i64_le(buf, 0x77, -1);
+    write_i32_le(buf, 0x8b, 1); // 1 = active assignments (not allowed matrix)
+    write_i32_le(buf, 0x90, -1);
+    write_u64_le(buf, 0x94, entries_ptr as usize as u64);
+    write_u32_le(buf, 0x9c, count);
+    write_u32_le(buf, 0xa0, cap);
+    write_i64_le(buf, 0xa4, -1);
+    write_i32_le(buf, 0xac, -1);
+}
+
+fn init_wildcard_assignment_slot(slot: &mut [u8]) {
+    slot[..ROUTE_ENTRY_STRIDE].fill(0);
+    encode_patch_endpoint(&WILDCARD_ENDPOINT, &mut slot[0x00..0x24]);
+    encode_patch_endpoint(&WILDCARD_ENDPOINT, &mut slot[0x24..0x48]);
+    slot[0x4c] = 0;
+    write_i64_le(slot, 0x4d, -1);
+}
+
+/// Wildcard query all active LV1 Patch assignments (`api[3]` with `batch+0x8b = 1` and all `-1` filter).
+///
+/// Two-step allocation: first call with `cap = 0` reads exact count at `+0x9c`, then allocates
+/// `(count + 64).min(16384)` 97-byte entries to retrieve every active connection across all 6 views.
+pub(super) fn read_all_patch_assignments(
+    core: usize,
+    api_get_asgn: usize,
+) -> Option<Vec<PatchAssignment>> {
+    if core == 0 || api_get_asgn == 0 {
+        return None;
+    }
+
+    // Step 1: cap = 0 probe to obtain exact count at +0x9c.
+    let mut probe_batch = [0u8; ROUTE_SIZE];
+    init_patch_batch_buf(&mut probe_batch, false, std::ptr::null_mut(), 0, 0);
+    let rc_probe = call_host_ptr(core, api_get_asgn, probe_batch.as_mut_ptr());
+    let probe_ptr =
+        unsafe { std::ptr::read_unaligned(probe_batch.as_ptr().add(0x94) as *const *mut u8) };
+    if !probe_ptr.is_null() {
+        ucrt_free(probe_ptr as *mut c_void);
+    }
+    if rc_probe != 0 {
+        return None;
+    }
+    let exact_count = read_i32_le(&probe_batch, 0x9c);
+    if exact_count <= 0 {
+        return Some(Vec::new());
+    }
+
+    // Step 2: allocate (count + 64) capped safely at 16384 and read all active entries.
+    let cap = (exact_count as usize)
+        .saturating_add(64)
+        .min(PATCH_MAX_ASSIGNMENTS);
+    let mut entries_buf = vec![0u8; cap * ROUTE_ENTRY_STRIDE];
+    for chunk in entries_buf.chunks_exact_mut(ROUTE_ENTRY_STRIDE) {
+        init_wildcard_assignment_slot(chunk);
+    }
+    let orig_ptr = entries_buf.as_mut_ptr();
+
+    let mut batch = [0u8; ROUTE_SIZE];
+    init_patch_batch_buf(&mut batch, false, orig_ptr, 0, cap as u32);
+    let rc = call_host_ptr(core, api_get_asgn, batch.as_mut_ptr());
+    let arr_ptr = unsafe { std::ptr::read_unaligned(batch.as_ptr().add(0x94) as *const *mut u8) };
+    let out_count = read_i32_le(&batch, 0x9c);
+
+    let mut result = if rc == 0 { Some(Vec::new()) } else { None };
+    if let Some(ref mut list) = result {
+        if !arr_ptr.is_null() && out_count > 0 {
+            let n = (out_count as usize).min(PATCH_MAX_ASSIGNMENTS);
+            let total_bytes = n * ROUTE_ENTRY_STRIDE;
+            if win_safe::is_readable(arr_ptr, total_bytes) {
+                let raw = unsafe { std::slice::from_raw_parts(arr_ptr, total_bytes) };
+                list.reserve(n);
+                for chunk in raw.chunks_exact(ROUTE_ENTRY_STRIDE) {
+                    let asgn = decode_patch_assignment(chunk);
+                    if asgn.src.track_type >= 0 && asgn.dst.track_type >= 0 {
+                        list.push(asgn);
+                    }
+                }
+                list.sort();
+                list.dedup();
+            }
+        }
+    }
+
+    if !arr_ptr.is_null() && arr_ptr != orig_ptr {
+        ucrt_free(arr_ptr as *mut c_void);
+    }
+    result
+}
+
+/// Batch assign (`assign = true`) or unassign (`assign = false`) 97-byte `WSMixerAssignment` entries
+/// via `api[2]` (`SetMixerAssignmentsWrapper`) with `asgnType = 0 (NoOrdr)`, `valType = 0 (Absolute)`,
+/// `batch+0x8b = 1`.
+pub(super) fn call_patch_assignments_batch(
+    core: usize,
+    api_set_asgn: usize,
+    assign: bool,
+    entries: &[PatchAssignment],
+) -> isize {
+    if entries.is_empty() {
+        return 0;
+    }
+    if core == 0 || api_set_asgn == 0 {
+        return -1;
+    }
+    let count = entries.len().min(PATCH_MAX_ASSIGNMENTS);
+    let mut entries_buf = vec![0u8; count * ROUTE_ENTRY_STRIDE];
+    for (entry, slot) in entries[..count]
+        .iter()
+        .zip(entries_buf.chunks_exact_mut(ROUTE_ENTRY_STRIDE))
+    {
+        encode_patch_assignment(entry, slot);
+    }
+    let orig_ptr = entries_buf.as_mut_ptr();
+
+    let mut batch = [0u8; ROUTE_SIZE];
+    init_patch_batch_buf(&mut batch, assign, orig_ptr, count as u32, count as u32);
+    let rc = call_host_ptr(core, api_set_asgn, batch.as_mut_ptr());
+    let arr_ptr = unsafe { std::ptr::read_unaligned(batch.as_ptr().add(0x94) as *const *mut u8) };
+    if !arr_ptr.is_null() && arr_ptr != orig_ptr {
+        ucrt_free(arr_ptr as *mut c_void);
+    }
+    rc
 }
 
 // ---------------------------------------------------------------------------

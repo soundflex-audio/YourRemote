@@ -1,0 +1,1011 @@
+/* ============================================================================
+ * YourRemote Native LV1 Patch View Styles
+ * Flat dark LV1 V17 aesthetic: 5 main views + multi-select device cards +
+ * left sub-view panel + HiDPI Canvas matrix.
+ * ========================================================================== */
+
+.lv1-patch-root {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #0d0d0f;
+  color: #e4e6eb;
+  user-select: none;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+}
+
+/* --------------------------------------------------------------------------
+ * Top Bar: Select Patch View (5 buttons) + Device Multi-Select Cards Strip
+ * ------------------------------------------------------------------------ */
+
+.lv1-patch-topbar {
+  flex: 0 0 106px;
+  height: 106px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 6px 8px;
+  background: #141518;
+  border-bottom: 1px solid #2b2d32;
+}
+
+.lv1-patch-view-selector {
+  flex: 0 0 auto;
+  height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 8px 6px;
+  background: #0e0f11;
+  border: 1px solid #2c2e34;
+  border-radius: 5px;
+}
+
+.lv1-patch-view-selector-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: #e6e8ee;
+  text-align: center;
+  letter-spacing: 0.01em;
+}
+
+.lv1-patch-main-btns {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.lv1-patch-main-btn {
+  min-width: 78px;
+  height: 48px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid #6b707a;
+  background: #111215;
+  color: #f0f2f6;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.15;
+  white-space: pre-line;
+  text-align: center;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.1s ease, border-color 0.1s ease, color 0.1s ease;
+}
+
+.lv1-patch-main-btn:hover {
+  background: #1c1e24;
+  border-color: #7d8390;
+}
+
+.lv1-patch-main-btn.is-active {
+  background: #33b5f0;
+  border-color: #66ceff;
+  color: #07131c;
+  font-weight: 700;
+}
+
+/* Right area of topbar: Device Cards Strip or Internal Sub-buttons */
+.lv1-patch-top-right {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  background: #0e0f11;
+  border: 1px solid #2c2e34;
+  border-radius: 5px;
+}
+
+.lv1-patch-cards-strip {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 0;
+  scrollbar-width: thin;
+  scrollbar-color: #3d4048 #0e0f11;
+}
+
+.lv1-patch-cards-strip::-webkit-scrollbar {
+  height: 6px;
+}
+
+.lv1-patch-cards-strip::-webkit-scrollbar-thumb {
+  background: #3d4048;
+  border-radius: 3px;
+}
+
+.lv1-patch-dev-card {
+  flex: 0 0 88px;
+  width: 88px;
+  height: 78px;
+  padding: 0;
+  border: 2px solid #2b2d33;
+  border-radius: 2px;
+  background: #0a0b0d;
+  color: #e4e6eb;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  text-align: left;
+  transition: border-color 0.1s ease;
+}
+
+.lv1-patch-dev-card:hover {
+  border-color: #6b7280;
+}
+
+/* Native LV1 cyan selection border (#38C9FF) */
+.lv1-patch-dev-card.is-selected {
+  border-color: #38c9ff;
+  box-shadow: 0 0 0 1px #38c9ff;
+}
+
+.lv1-patch-dev-card.is-vertical {
+  flex: 0 0 auto;
+  width: 88px;
+  height: 78px;
+  align-self: center;
+}
+
+.lv1-patch-dev-card-hdr {
+  height: 20px;
+  padding: 0 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 20px;
+  color: #111111;
+  background: #448aff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lv1-patch-dev-card-hdr.is-rack-a {
+  background: #448aff;
+  color: #111111;
+}
+
+.lv1-patch-dev-card-hdr.is-rack-b {
+  background: #00e676;
+  color: #111111;
+}
+
+.lv1-patch-dev-card-body {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 3px 5px 5px;
+  background: #0a0b0d;
+}
+
+.lv1-patch-dev-card-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1;
+}
+
+.lv1-patch-dev-card-status .status-on {
+  color: #2ee655;
+}
+
+.lv1-patch-dev-card-status .status-na {
+  color: #9ea4b0;
+}
+
+.lv1-patch-dev-card-art {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-top: 2px;
+}
+
+.lv1-patch-dev-art-daw {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 56px;
+}
+
+.lv1-patch-dev-art-daw-screen {
+  width: 48px;
+  height: 30px;
+  border: 2px solid #565961;
+  border-radius: 2px 2px 0 0;
+  background: #141518;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+}
+
+.lv1-patch-dev-art-daw-screen .daw-top {
+  font-size: 9px;
+  font-weight: 800;
+  color: #e4e7ee;
+  line-height: 1;
+}
+
+.lv1-patch-dev-art-daw-screen .daw-wsg {
+  font-size: 8.5px;
+  font-weight: 900;
+  color: #0d0e10;
+  background: #e6e8ee;
+  padding: 0 4px;
+  border-radius: 1px;
+  line-height: 1.25;
+}
+
+.lv1-patch-dev-art-daw-base {
+  width: 58px;
+  height: 4px;
+  background: #6c7079;
+  border-radius: 0 0 2px 2px;
+}
+
+.lv1-patch-dev-art-io {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  height: 26px;
+  padding: 0 3px;
+}
+
+.lv1-patch-dev-art-io .io-wsg {
+  font-size: 9.5px;
+  font-weight: 900;
+  color: #0b0c0e;
+  background: #e6e8ee;
+  padding: 1px 4px;
+  border-radius: 2px;
+  line-height: 1.2;
+}
+
+.lv1-patch-dev-art-io .io-sub {
+  font-size: 10px;
+  font-weight: 700;
+  color: #dfe2ea;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lv1-patch-sub-top-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lv1-patch-top-hint {
+  font-size: 12px;
+  color: #9ba1ad;
+  padding-left: 6px;
+}
+
+.lv1-patch-top-controls {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 4px;
+  padding-left: 8px;
+  border-left: 1px solid #272930;
+}
+
+.lv1-patch-footer-controls {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lv1-patch-warn-btn {
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 3px;
+  border: 1px solid #444852;
+  background: #1b1d22;
+  color: #9da4b0;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lv1-patch-warn-btn.is-active {
+  border-color: #b45309;
+  background: rgba(217, 119, 6, 0.18);
+  color: #fbbf24;
+}
+
+.lv1-patch-clear-view-btn {
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 3px;
+  border: 1px solid #454852;
+  background: #1b1d22;
+  color: #c2c6cf;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lv1-patch-clear-view-btn:hover:not(:disabled) {
+  border-color: #ef4444;
+  color: #fca5a5;
+}
+
+.lv1-patch-clear-view-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* --------------------------------------------------------------------------
+ * Workspace Body: Left Selector Panel + Main Matrix Grid
+ * ------------------------------------------------------------------------ */
+
+.lv1-patch-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  padding: 6px 8px 6px 8px;
+  gap: 6px;
+}
+
+.lv1-patch-left-panel {
+  flex: 0 0 104px;
+  width: 104px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 6px;
+  background: #121316;
+  border: 1px solid #2b2d33;
+  border-radius: 5px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.lv1-patch-left-section-title {
+  font-size: 10px;
+  font-weight: 700;
+  color: #8f95a1;
+  text-align: center;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.lv1-patch-side-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 6px;
+  border-radius: 6px;
+  border: 1px solid #555962;
+  background: #101114;
+  color: #e6e8ed;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.15;
+  white-space: pre-line;
+  text-align: center;
+  cursor: pointer;
+}
+
+.lv1-patch-side-btn:hover {
+  background: #1d2026;
+  border-color: #808694;
+}
+
+.lv1-patch-side-btn.is-active {
+  background: #33b5f0;
+  border-color: #66ceff;
+  color: #07131c;
+  font-weight: 700;
+}
+
+.lv1-patch-jump-btn {
+  width: 100%;
+  height: 30px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid #353840;
+  background: #181a1f;
+  color: #c7ccd6;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+}
+
+.lv1-patch-jump-btn:hover {
+  border-color: #33b5f0;
+  color: #ffffff;
+}
+
+/* --------------------------------------------------------------------------
+ * Matrix Container (Sticky Corner + Sticky Headers + Single Sticky Canvas)
+ * ------------------------------------------------------------------------ */
+
+.lv1-patch-matrix-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #0a0a0c;
+  border: 1px solid #2d3036;
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.lv1-patch-scroll-root {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #09090a;
+}
+
+.lv1-patch-scroll {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: #09090a;
+}
+
+.lv1-patch-scroll-root.has-vbar .lv1-patch-scroll {
+  right: 28px;
+}
+
+.lv1-patch-scroll-root.has-hbar .lv1-patch-scroll {
+  bottom: 28px;
+}
+
+/* Override Radix Viewport's internal display:table wrapper so position:sticky headers work
+ * while keeping intrinsic width so Radix ResizeObserver computes horizontal thumb size */
+.lv1-patch-scroll > div {
+  display: block !important;
+  width: max-content !important;
+  min-width: 100%;
+}
+
+/* Native LV1 28px wide touch-friendly scrollbar tracks + light rounded thumbs */
+.lv1-patch-scrollbar {
+  display: flex;
+  user-select: none;
+  touch-action: none;
+  background: #6c6d70;
+  border-radius: 7px;
+  transition: background 0.1s ease;
+  z-index: 40;
+}
+
+.lv1-patch-scrollbar[data-orientation='vertical'] {
+  width: 22px;
+  top: 3px !important;
+  right: 3px !important;
+  bottom: 3px !important;
+}
+
+.lv1-patch-scroll-root.has-hbar .lv1-patch-scrollbar[data-orientation='vertical'] {
+  bottom: 31px !important;
+}
+
+.lv1-patch-scrollbar[data-orientation='horizontal'] {
+  flex-direction: column;
+  height: 22px;
+  left: 3px !important;
+  right: 3px !important;
+  bottom: 3px !important;
+}
+
+.lv1-patch-scroll-root.has-vbar .lv1-patch-scrollbar[data-orientation='horizontal'] {
+  right: 31px !important;
+}
+
+.lv1-patch-scrollbar-thumb {
+  flex: 1;
+  background: #e5e6e8;
+  border-radius: 7px;
+  position: relative;
+  cursor: pointer;
+}
+
+.lv1-patch-scrollbar[data-orientation='vertical'] .lv1-patch-scrollbar-thumb {
+  min-height: 44px;
+}
+
+.lv1-patch-scrollbar[data-orientation='horizontal'] .lv1-patch-scrollbar-thumb {
+  min-width: 44px;
+}
+
+.lv1-patch-scrollbar-thumb:hover {
+  background: #f2f3f5;
+}
+
+.lv1-patch-scrollbar-thumb:active {
+  background: #ffffff;
+}
+
+/* Expand touch hit target to full 28px gutter without changing visual pill */
+.lv1-patch-scrollbar-thumb::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 100%;
+  height: 100%;
+  min-width: 28px;
+  min-height: 28px;
+}
+
+.lv1-patch-scrollbar-corner {
+  background: #09090a;
+}
+
+.lv1-patch-scroll.is-delete-mode .lv1-patch-canvas {
+  cursor: not-allowed;
+}
+
+.lv1-patch-sizer {
+  position: relative;
+  display: grid;
+}
+
+/* Sticky Top-Left Corner */
+.lv1-patch-corner {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 30;
+  background: #111215;
+  border-right: 1px solid #3a3d45;
+  border-bottom: 1px solid #3a3d45;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  box-sizing: border-box;
+}
+
+.lv1-patch-corner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 2px;
+}
+
+.lv1-patch-zoom-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.lv1-patch-icon-btn {
+  width: 24px;
+  height: 20px;
+  border-radius: 3px;
+  border: 1px solid #525660;
+  background: #191b20;
+  color: #e4e6eb;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lv1-patch-icon-btn:hover:not(:disabled) {
+  border-color: #8c92a0;
+  background: #242730;
+}
+
+.lv1-patch-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.lv1-patch-delete-btn {
+  height: 20px;
+  padding: 0 9px;
+  border-radius: 3px;
+  border: 1px solid #6b6f7a;
+  background: #17191e;
+  color: #e4e6eb;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lv1-patch-delete-btn:hover {
+  border-color: #f87171;
+  color: #fecaca;
+}
+
+.lv1-patch-delete-btn.is-active {
+  background: #b91c1c;
+  border-color: #f87171;
+  color: #ffffff;
+}
+
+.lv1-patch-corner-mid {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  flex: 1 1 auto;
+}
+
+.lv1-patch-corner-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.lv1-patch-corner-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #f1f3f7;
+  line-height: 1.15;
+}
+
+.lv1-patch-corner-sub {
+  font-size: 10px;
+  color: #b4bac6;
+}
+
+.lv1-patch-corner-arrow {
+  font-size: 20px;
+  line-height: 1;
+  color: #cfd4de;
+}
+
+.lv1-patch-corner-cols {
+  height: 26px;
+  display: flex;
+  align-items: center;
+  background: #121316;
+  border-top: 1px solid #222327;
+  font-size: 12px;
+  font-weight: 700;
+  color: #e6e8ee;
+}
+
+.lv1-patch-corner-col-color {
+  flex: 0 0 20px;
+}
+
+.lv1-patch-corner-col-name {
+  flex: 1 1 auto;
+  padding-left: 8px;
+}
+
+.lv1-patch-corner-col-tap {
+  flex: 0 0 66px;
+  text-align: center;
+}
+
+.lv1-patch-corner-col-ms {
+  flex: 0 0 54px;
+  text-align: center;
+}
+
+/* Sticky Top Column Headers */
+.lv1-patch-col-headers {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: #333438;
+  border-bottom: 1px solid #1f2023;
+  box-sizing: border-box;
+  margin-top: 0;
+  pointer-events: none;
+}
+
+.lv1-patch-hdr-row {
+  position: relative;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.lv1-patch-hdr-row.tier-1 {
+  height: 28px;
+  background: #3d3e42;
+  border-bottom: 1px solid #232427;
+}
+
+.lv1-patch-hdr-row.tier-2 {
+  height: 26px;
+  background: #343539;
+  border-bottom: 1px solid #232427;
+}
+
+.lv1-patch-hdr-row.tier-3 {
+  height: 26px;
+  background: #343539;
+  border-bottom: 1px solid #232427;
+}
+
+.lv1-patch-hdr-row.leaf-row {
+  height: 28px;
+  background: #2b2c30;
+}
+
+.lv1-patch-hdr-row.leaf-row.is-tall-leaf {
+  height: 28px;
+}
+
+.lv1-patch-hdr-span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  box-sizing: border-box;
+  border-right: 1px solid #484b54;
+  padding: 0 6px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+}
+
+.lv1-patch-hdr-span.tier-1 {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f0f2f6;
+}
+
+.lv1-patch-hdr-span.tier-1.is-offline {
+  color: #f0f2f6;
+}
+
+.lv1-patch-hdr-span.tier-1.is-colored-group {
+  justify-content: center;
+  padding: 0 2px;
+  font-size: 11px;
+  color: #ffffff;
+  border-right: 1px solid #1b1c1f;
+}
+
+.lv1-patch-hdr-span.tier-2,
+.lv1-patch-hdr-span.tier-3 {
+  font-size: 11px;
+  font-weight: 600;
+  color: #d0d5df;
+}
+
+.lv1-patch-hdr-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lv1-patch-col-leaf {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  box-sizing: border-box;
+  border-right: 1px solid #222327;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #eef0f4;
+  overflow: hidden;
+}
+
+.lv1-patch-col-leaf.is-group-start {
+  border-left: 1px solid #585b64;
+}
+
+.lv1-patch-col-leaf.is-filler {
+  border-right: 1px solid #222327;
+  background: #2b2c30;
+}
+
+/* Sticky Left Row Headers */
+.lv1-patch-row-headers {
+  position: sticky;
+  left: 0;
+  z-index: 15;
+  background: #2c2d31;
+  border-right: 1px solid #232428;
+  box-sizing: border-box;
+}
+
+.lv1-patch-row-hdr {
+  position: absolute;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  background: #333438;
+  border-bottom: 1px solid #1e1f22;
+  font-size: 12.5px;
+  color: #eef0f4;
+}
+
+.lv1-patch-row-hdr.is-selectable {
+  cursor: pointer;
+}
+
+.lv1-patch-row-hdr.is-active {
+  background: #7a7014;
+  color: #ffffff;
+}
+
+.lv1-patch-row-color {
+  flex: 0 0 20px;
+  height: 100%;
+  border-right: 1px solid rgba(0, 0, 0, 0.45);
+}
+
+.lv1-patch-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+.lv1-patch-row-dev-dom {
+  flex: 0 0 28px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: #e4e6ec;
+}
+
+.lv1-patch-row-dev-conn {
+  flex: 0 0 48px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: #e4e6ec;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.lv1-patch-row-dev-num {
+  flex: 0 0 32px;
+  padding-right: 10px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 600;
+  color: #f0f2f6;
+}
+
+.lv1-patch-row-tap-btn {
+  flex: 0 0 66px;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-left: 1px solid #1e1f22;
+  border-radius: 0;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lv1-patch-row-tap-btn:hover {
+  filter: brightness(1.12);
+}
+
+.lv1-patch-row-ms {
+  flex: 0 0 54px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-left: 1px solid #1e1f22;
+  background: rgba(34, 35, 39, 0.82);
+  font-size: 12px;
+  font-weight: 700;
+  color: #eceef2;
+}
+
+/* Single Sticky Viewport Canvas Layer */
+.lv1-patch-canvas-layer {
+  position: relative;
+  z-index: 5;
+  pointer-events: auto;
+}
+
+.lv1-patch-canvas {
+  position: sticky;
+  display: block;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+/* Bottom zero-re-render status bar */
+.lv1-patch-status-bar {
+  flex: 0 0 24px;
+  height: 24px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: #14161a;
+  border-top: 1px solid #2b2d33;
+  font-size: 11px;
+}
+
+.lv1-patch-status-main {
+  color: #e4e6eb;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lv1-patch-status-detail {
+  color: #9ba2ae;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lv1-patch-empty {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: #0a0a0c;
+  border: 1px solid #2b2d33;
+  border-radius: 5px;
+  color: #cfd3dc;
+}
+
+.lv1-patch-empty-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.lv1-patch-empty-sub {
+  font-size: 12px;
+  color: #8f96a3;
+}

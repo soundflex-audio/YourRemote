@@ -17,11 +17,13 @@ import {
   type MeterExtReading,
   type MeterReading,
   type MixerOp,
+  type PatchSnapshot,
   type RouteTargets,
   type StripState,
   type TrackId,
   type WmsdAddr,
 } from '../../types';
+import { formatInputShortLabel } from '../../patch/patchModel';
 import type { WmsdCachedValue, WmsdClientStore } from '../../wmsdClient';
 
 const MIN_FREQ_HZ = 16;
@@ -84,6 +86,7 @@ export interface OverviewBindingContext {
   mixBussActive?: boolean;
   routeTargets?: RouteTargets;
   activeRouteKeys?: ReadonlySet<string>;
+  patch?: PatchSnapshot;
   muteGroups?: ReadonlyArray<boolean>;
   meterSnap?: MeterExtReading | null;
   /** Fan-out local subscription to 33 Hz live MeterReading updates (zero React re-renders). */
@@ -116,6 +119,7 @@ export function createOverviewGuiTreeBinding(ctx: OverviewBindingContext): GuiTr
     mixBussActive = false,
     routeTargets,
     activeRouteKeys,
+    patch,
     meterSnap,
     subscribeStripMeter,
     matrixViewTab = 0,
@@ -131,6 +135,7 @@ export function createOverviewGuiTreeBinding(ctx: OverviewBindingContext): GuiTr
   const isStereo = strip.channels >= 2;
   const isMaster = tt === 3 || tt === 4 || tt === 5;
   const isDca = tt === 8;
+  const hasHardwareInput = tt === 0 || tt === 8;
   const hasPreampL = strip.input?.preamp_gain_l !== undefined && strip.input?.preamp_gain_l !== null;
   const hasPreampR = strip.input?.preamp_gain_r !== undefined && strip.input?.preamp_gain_r !== null;
   const activeBank = strip.input?.bank === 1 ? 1 : 0;
@@ -450,9 +455,15 @@ export function createOverviewGuiTreeBinding(ctx: OverviewBindingContext): GuiTr
       case 'Name':
         return strip.name;
       case 'InSrc L':
-        return strip.input ? (activeBank === 1 ? 'IN B' : 'IN A') : '';
+        if (!hasHardwareInput) return '';
+        return patch
+          ? formatInputShortLabel(patch, strip.id, activeBank, 0)
+          : activeBank === 1
+            ? 'IN B'
+            : 'IN A';
       case 'InSrc R':
-        return '';
+        if (!hasHardwareInput || !isStereo) return '';
+        return patch ? formatInputShortLabel(patch, strip.id, activeBank, 1) : 'None';
       case 'Meter L':
       case 'Meter M':
         return formatPeakDb(Math.max(meterSnap?.dbL ?? -144, meterSnap?.dbR ?? -144));
@@ -751,9 +762,9 @@ export function createOverviewGuiTreeBinding(ctx: OverviewBindingContext): GuiTr
       }
     }
 
-    // Hide InSrc R when no separate R physical source label is available (prevents ParamXML "On"/"Off" fallback)
-    if (key === 'InSrc R') return false;
-    if (key === 'InSrc L' && !strip.input) return false;
+    // Show InSrc L on input-capable tracks; show InSrc R on stereo input-capable tracks
+    if (key === 'InSrc R') return isStereo && hasHardwareInput;
+    if (key === 'InSrc L' && !hasHardwareInput) return false;
 
     // Hide OVVStripPanel secondary indicator sprites unless active (prevents stacked icon clutter)
     if (

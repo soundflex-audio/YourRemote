@@ -1,0 +1,427 @@
+/* Shared LV1 V17 flat dark styling for Patch Overwrite Modal, Cascading I/O Menus, and Strip Patch Caps */
+
+/* ==========================================================================
+   Native LV1 Overwrite Confirmation Modal (WCOutputReassignmentDialog_Patch)
+   ========================================================================== */
+
+.yr-patch-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.64);
+}
+
+.yr-patch-modal-card {
+  width: min(560px, 100%);
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  background: #2b2b2b;
+  border: 1px solid #969696;
+  border-radius: 2px;
+  color: #f0f0f0;
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.72);
+  font-family: 'Montserrat', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  overflow: hidden;
+}
+
+.yr-patch-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  background: #1f1f1f;
+  border-bottom: 1px solid #4a4a4a;
+}
+
+.yr-patch-modal-warn-icon {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  color: #f59e0b;
+}
+
+.yr-patch-modal-title-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.yr-patch-modal-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #f5f5f5;
+  line-height: 1.25;
+}
+
+.yr-patch-modal-subtitle {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #b8b8b8;
+  line-height: 1.3;
+}
+
+.yr-patch-modal-count-badge {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 2px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  color: #fbbf24;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.yr-patch-modal-body {
+  padding: 12px 16px;
+  overflow-y: auto;
+  max-height: 300px;
+}
+
+.yr-patch-modal-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.yr-patch-modal-table th {
+  text-align: left;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #a3a3a3;
+  padding: 6px 8px;
+  background: #222222;
+  border-bottom: 1px solid #525252;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.yr-patch-modal-table td {
+  padding: 7px 8px;
+  border-bottom: 1px solid #3c3c3c;
+  vertical-align: middle;
+  line-height: 1.3;
+}
+
+.yr-patch-modal-table tr:last-child td {
+  border-bottom: none;
+}
+
+.yr-patch-modal-target {
+  font-weight: 700;
+  color: #f2f2f2;
+  white-space: nowrap;
+}
+
+.yr-patch-modal-change {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.yr-patch-modal-prev {
+  color: #fca5a5;
+  font-weight: 600;
+  text-decoration: line-through;
+  text-decoration-color: rgba(252, 165, 165, 0.55);
+}
+
+.yr-patch-modal-arrow {
+  color: #8a8a8a;
+  font-weight: 700;
+}
+
+.yr-patch-modal-next {
+  color: #38c9ff;
+  font-weight: 700;
+}
+
+.yr-patch-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  background: #232323;
+  border-top: 1px solid #4a4a4a;
+}
+
+.yr-patch-modal-btn {
+  min-width: 86px;
+  height: 29px;
+  padding: 0 14px;
+  border-radius: 3px;
+  border: 1px solid #9e9e9e;
+  background: #141414;
+  color: #f2f2f2;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.yr-patch-modal-btn:hover {
+  background: #202020;
+  border-color: #dcdcdc;
+}
+
+.yr-patch-modal-btn:focus-visible {
+  outline: 2px solid #38c9ff;
+  outline-offset: 1px;
+}
+
+.yr-patch-modal-btn.is-confirm {
+  background: #164e63;
+  border-color: #38c9ff;
+  color: #e0f7ff;
+}
+
+.yr-patch-modal-btn.is-confirm:hover {
+  background: #38c9ff;
+  border-color: #38c9ff;
+  color: #090909;
+}
+
+/* ==========================================================================
+   Cascading I/O Patch Menu (Radix DropdownMenu extensions)
+   ========================================================================== */
+
+.yr-io-menu-content {
+  min-width: 196px;
+  max-width: 300px;
+  max-height: 420px;
+  overflow-y: auto;
+  z-index: 10050;
+}
+
+.yr-io-menu-subcontent {
+  min-width: 210px;
+  max-width: 310px;
+  max-height: 460px;
+  overflow-y: auto;
+  z-index: 10060;
+}
+
+.yr-io-menu-header {
+  padding: 5px 12px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: #9ca3af;
+  background: #222222;
+  border-bottom: 1px solid #4a4a4a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.yr-io-menu-sep {
+  height: 1px;
+  background: #4a4a4a;
+  margin: 2px 0;
+}
+
+.yr-io-menu-empty {
+  padding: 8px 12px;
+  font-size: 11.5px;
+  color: #9ca3af;
+}
+
+.yr-io-menu-item-danger {
+  color: #ff9a9a;
+}
+
+.yr-io-menu-item-action {
+  color: #7ee3ff;
+}
+
+.lv1-menu-item.yr-io-menu-item-down {
+  color: #ff3b3b;
+}
+
+.lv1-menu-item.yr-io-menu-item-down[data-highlighted],
+.lv1-menu-item.yr-io-menu-item-down[data-state='open'] {
+  color: #cc1111;
+}
+
+.lv1-menu-item.yr-io-menu-item-muted {
+  color: #8b8b8b;
+}
+
+.lv1-menu-item.yr-io-menu-item-muted[data-highlighted] {
+  color: #111111;
+}
+
+.yr-io-menu-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 800;
+  margin-right: -4px;
+}
+
+.yr-io-menu-mode-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  background: #202020;
+  border-bottom: 1px solid #4a4a4a;
+}
+
+.yr-io-menu-mode-btn {
+  flex: 1 1 0;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 2px;
+  border: 1px solid #555555;
+  background: #141414;
+  color: #cbd5e1;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.yr-io-menu-mode-btn:hover {
+  border-color: #9a9a9a;
+  color: #ffffff;
+}
+
+.yr-io-menu-mode-btn.is-active {
+  background: #38c9ff;
+  border-color: #38c9ff;
+  color: #090909;
+  font-weight: 800;
+}
+
+.yr-io-menu-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  line-height: 1.3;
+}
+
+.yr-io-menu-tag.is-offline {
+  background: rgba(239, 68, 68, 0.18);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+}
+
+.yr-io-menu-tag.is-occupied {
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+  max-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.yr-io-menu-tag.is-assigned {
+  background: rgba(56, 201, 255, 0.18);
+  border: 1px solid rgba(56, 201, 255, 0.55);
+  color: #7ee3ff;
+}
+
+.yr-io-menu-tap-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  background: #202020;
+  border-bottom: 1px solid #4a4a4a;
+}
+
+.yr-io-menu-tap-label {
+  font-size: 10px;
+  font-weight: 700;
+  color: #9ca3af;
+  text-transform: uppercase;
+  margin-right: 2px;
+}
+
+.yr-io-menu-tap-btn {
+  flex: 1 1 0;
+  height: 21px;
+  padding: 0 4px;
+  border-radius: 2px;
+  border: 1px solid #555555;
+  background: #141414;
+  color: #cbd5e1;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.yr-io-menu-tap-btn:hover {
+  border-color: #9a9a9a;
+  color: #ffffff;
+}
+
+.yr-io-menu-tap-btn.is-active {
+  color: #090909;
+  font-weight: 800;
+}
+
+/* ==========================================================================
+   Overview Top Cap (`OVVInputIO`) Patch Button
+   ========================================================================== */
+
+.yr-ovv-insrc-btn {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  padding: 0 6px 0 8px;
+  margin: 0;
+  border: none;
+  background: transparent;
+  font-family: 'Montserrat', sans-serif;
+  font-weight: 700;
+  cursor: pointer;
+  box-sizing: border-box;
+  overflow: hidden;
+  user-select: none;
+}
+
+.yr-ovv-insrc-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.yr-ovv-insrc-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.1;
+}
+
+.yr-ovv-insrc-caret {
+  flex: 0 0 auto;
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0.82;
+}

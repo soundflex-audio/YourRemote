@@ -4,8 +4,10 @@ use std::time::{Duration, Instant};
 
 use yourremote_core::{
     AuxBusInfo, CustomLayerDef, CustomLayoutsState, InputSectionState, InternalRoute,
-    MatrixInputState, MeterExtSample, MixerStore, ProbeState, SceneInfo, ScenesState, SendState,
-    StoreOnlyBackend, StripState, TrackGroupInfo, TrackId, WmsdAddr, WmsdPropsEntry,
+    MatrixInputState, MeterExtSample, MixerStore, PatchAssignment, PatchChannelInfo,
+    PatchDeviceGender, PatchDeviceInfo, PatchEndpoint, PatchSnapshot, ProbeState, SceneInfo,
+    ScenesState, SendState, StoreOnlyBackend, StripState, TrackGroupInfo, TrackId, WmsdAddr,
+    WmsdPropsEntry,
 };
 use yourremote_server::YourRemoteServerHandle;
 
@@ -74,6 +76,405 @@ fn seed_plugin_param(
         flags: 0,
         num_steps,
     });
+}
+
+fn build_sim_patch_snapshot() -> PatchSnapshot {
+    // 1. StageGrid 4000 I/O Box: 32 Mic/Line In + 8 ADAT In, 16 Line Out + 8 ADAT Out
+    let mut sg4000_in = Vec::with_capacity(40);
+    for i in 0..32u16 {
+        let num = (i + 1).to_string();
+        sg4000_in.push(PatchChannelInfo {
+            index: i,
+            short_name: format!("ML {num}"),
+            friendly_name: format!("Mic/Line {num}"),
+            domain: "Analog".into(),
+            connector: "Mic/Line".into(),
+            label: num,
+        });
+    }
+    for i in 0..8u16 {
+        let num = (i + 1).to_string();
+        sg4000_in.push(PatchChannelInfo {
+            index: 32 + i,
+            short_name: format!("AES {num}"),
+            friendly_name: format!("AES {num}"),
+            domain: "Digital".into(),
+            connector: "AES".into(),
+            label: num,
+        });
+    }
+    let mut sg4000_out = Vec::with_capacity(24);
+    for i in 0..16u16 {
+        let num = (i + 1).to_string();
+        sg4000_out.push(PatchChannelInfo {
+            index: i,
+            short_name: format!("LN {num}"),
+            friendly_name: format!("Line {num}"),
+            domain: "Analog".into(),
+            connector: "Line".into(),
+            label: num,
+        });
+    }
+    for i in 0..8u16 {
+        let num = (i + 1).to_string();
+        sg4000_out.push(PatchChannelInfo {
+            index: 16 + i,
+            short_name: format!("AES {num}"),
+            friendly_name: format!("AES {num}"),
+            domain: "Digital".into(),
+            connector: "AES".into(),
+            label: num,
+        });
+    }
+
+    // 2. Waves SG Driver (DAW): 64 In / 64 Out
+    let daw_in: Vec<PatchChannelInfo> = (0..64u16)
+        .map(|i| {
+            let num = (i + 1).to_string();
+            PatchChannelInfo {
+                index: i,
+                short_name: format!("ASIO {num}"),
+                friendly_name: format!("ASIO {num}"),
+                domain: "Digital".into(),
+                connector: "ASIO".into(),
+                label: num,
+            }
+        })
+        .collect();
+    let daw_out: Vec<PatchChannelInfo> = (0..64u16)
+        .map(|i| {
+            let num = (i + 1).to_string();
+            PatchChannelInfo {
+                index: i,
+                short_name: format!("ASIO {num}"),
+                friendly_name: format!("ASIO {num}"),
+                domain: "Digital".into(),
+                connector: "ASIO".into(),
+                label: num,
+            }
+        })
+        .collect();
+
+    let devices = vec![
+        PatchDeviceInfo {
+            gender: PatchDeviceGender::Io,
+            assign_idx: 0,
+            mac: "00:1a:2b:3c:4d:01".into(),
+            name: "StageGrid 4000".into(),
+            model: "StageGrid 4000".into(),
+            online: true,
+            in_channels: sg4000_in,
+            out_channels: sg4000_out,
+        },
+        PatchDeviceInfo {
+            gender: PatchDeviceGender::Driver,
+            assign_idx: 1,
+            mac: "00:1a:2b:3c:4d:02".into(),
+            name: "Waves SG Driver".into(),
+            model: "SG Driver".into(),
+            online: true,
+            in_channels: daw_in,
+            out_channels: daw_out,
+        },
+    ];
+
+    let hw_in = |dev_idx: i32, ch: i32| PatchEndpoint {
+        track_type: 10,
+        track_idx: dev_idx,
+        group: 0,
+        sec_type: -1,
+        sec_idx: ch,
+        cid: -1,
+        extra: 0,
+    };
+    let hw_out = |dev_idx: i32, ch: i32| PatchEndpoint {
+        track_type: 11,
+        track_idx: dev_idx,
+        group: 0,
+        sec_type: -1,
+        sec_idx: ch,
+        cid: -1,
+        extra: 0,
+    };
+    let ch_in = |tt: i32, idx: i32, bank: i32, leg: i32| PatchEndpoint {
+        track_type: tt,
+        track_idx: idx,
+        group: 0,
+        sec_type: bank,
+        sec_idx: leg,
+        cid: -1,
+        extra: 0,
+    };
+    let tap_src = |tt: i32, idx: i32, leg: i32, tap: &str| -> PatchEndpoint {
+        let (group, cid, extra) = match tap {
+            "INP" => (0, 8, 1),
+            "PRE" => (7, 0, 0),
+            "PST" => (7, 0, 1),
+            "PSP" => (7, 2, 0),
+            _ => (7, 0, 1),
+        };
+        PatchEndpoint {
+            track_type: tt,
+            track_idx: idx,
+            group,
+            sec_type: -1,
+            sec_idx: leg,
+            cid,
+            extra,
+        }
+    };
+
+    let mut assignments = Vec::new();
+
+    // --- Input A (bank=0, active: flags=0): StageGrid 4000 Mic/Line -> Channels 1..16 + Talkback ---
+    // Stereo Ch 1 (idx 0) & Ch 2 (idx 1)
+    assignments.push(PatchAssignment { src: hw_in(0, 0), dst: ch_in(0, 0, 0, 0), flags: 0 });
+    assignments.push(PatchAssignment { src: hw_in(0, 1), dst: ch_in(0, 0, 0, 1), flags: 0 });
+    assignments.push(PatchAssignment { src: hw_in(0, 2), dst: ch_in(0, 1, 0, 0), flags: 0 });
+    assignments.push(PatchAssignment { src: hw_in(0, 3), dst: ch_in(0, 1, 0, 1), flags: 0 });
+    // Mono Ch 3..16 (idx 2..15)
+    for ch in 2..16i32 {
+        assignments.push(PatchAssignment {
+            src: hw_in(0, ch + 2),
+            dst: ch_in(0, ch, 0, 0),
+            flags: 0,
+        });
+    }
+    // Talkback (tt=8, idx=0) Input A <- ML 32
+    assignments.push(PatchAssignment { src: hw_in(0, 31), dst: ch_in(8, 0, 0, 0), flags: 0 });
+
+    // --- Input B (bank=1, inactive virtual soundcheck: flags=1): SG Driver DAW -> Channels 1..16 ---
+    assignments.push(PatchAssignment { src: hw_in(1, 0), dst: ch_in(0, 0, 1, 0), flags: 1 });
+    assignments.push(PatchAssignment { src: hw_in(1, 1), dst: ch_in(0, 0, 1, 1), flags: 1 });
+    assignments.push(PatchAssignment { src: hw_in(1, 2), dst: ch_in(0, 1, 1, 0), flags: 1 });
+    assignments.push(PatchAssignment { src: hw_in(1, 3), dst: ch_in(0, 1, 1, 1), flags: 1 });
+    for ch in 2..16i32 {
+        assignments.push(PatchAssignment {
+            src: hw_in(1, ch + 2),
+            dst: ch_in(0, ch, 1, 0),
+            flags: 1,
+        });
+    }
+
+    // --- Output / Direct Out (dst tt=11, extra=0) ---
+    // LR Main (tt=3, idx=0) -> StageGrid 4000 Line Out 1/2
+    assignments.push(PatchAssignment { src: tap_src(3, 0, 0, "PST"), dst: hw_out(0, 0), flags: 0 });
+    assignments.push(PatchAssignment { src: tap_src(3, 0, 1, "PST"), dst: hw_out(0, 1), flags: 0 });
+    // Matrix 1 (tt=6, idx=0) -> StageGrid 4000 Line Out 3/4
+    assignments.push(PatchAssignment { src: tap_src(6, 0, 0, "PST"), dst: hw_out(0, 2), flags: 0 });
+    assignments.push(PatchAssignment { src: tap_src(6, 0, 1, "PST"), dst: hw_out(0, 3), flags: 0 });
+    // Cue (tt=7, idx=0) -> StageGrid 4000 Line Out 15/16
+    assignments.push(PatchAssignment { src: tap_src(7, 0, 0, "PST"), dst: hw_out(0, 14), flags: 0 });
+    assignments.push(PatchAssignment { src: tap_src(7, 0, 1, "PST"), dst: hw_out(0, 15), flags: 0 });
+    // Channels 1..16 Direct Out -> Waves SG Driver DAW Out 1..18 (covering INP/PRE/PST/PSP taps)
+    assignments.push(PatchAssignment { src: tap_src(0, 0, 0, "INP"), dst: hw_out(1, 0), flags: 0 });
+    assignments.push(PatchAssignment { src: tap_src(0, 0, 1, "INP"), dst: hw_out(1, 1), flags: 0 });
+    assignments.push(PatchAssignment { src: tap_src(0, 1, 0, "INP"), dst: hw_out(1, 2), flags: 0 });
+    assignments.push(PatchAssignment { src: tap_src(0, 1, 1, "INP"), dst: hw_out(1, 3), flags: 0 });
+    for ch in 2..16i32 {
+        let tap = match ch {
+            2..=7 => "INP",
+            8..=11 => "PRE",
+            12..=13 => "PST",
+            _ => "PSP",
+        };
+        assignments.push(PatchAssignment {
+            src: tap_src(0, ch, 0, tap),
+            dst: hw_out(1, ch + 2),
+            flags: 0,
+        });
+    }
+
+    // --- Device to Device (src tt=10 -> dst tt=11) ---
+    // StageGrid 4000 ADAT In 1..4 -> DAW Out 57..60
+    for i in 0..4i32 {
+        assignments.push(PatchAssignment {
+            src: hw_in(0, 32 + i),
+            dst: hw_out(1, 56 + i),
+            flags: 0,
+        });
+    }
+    // DAW In 63..64 -> StageGrid 4000 Line Out 13..14
+    assignments.push(PatchAssignment { src: hw_in(1, 62), dst: hw_out(0, 12), flags: 0 });
+    assignments.push(PatchAssignment { src: hw_in(1, 63), dst: hw_out(0, 13), flags: 0 });
+
+    // --- Internal (LR, Matrix, DCA/Link, MuteGp, SideChain Key) ---
+    // Channels 1..16 -> LR (tt=3, idx=0)
+    for ch in 0..16i32 {
+        assignments.push(PatchAssignment {
+            src: PatchEndpoint {
+                track_type: 0,
+                track_idx: ch,
+                group: 7,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: 2,
+                extra: 1,
+            },
+            dst: PatchEndpoint {
+                track_type: 3,
+                track_idx: 0,
+                group: 0,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: -1,
+                extra: 0,
+            },
+            flags: 0,
+        });
+    }
+    // LR -> Matrix 1 slot 0 (PST tap)
+    assignments.push(PatchAssignment {
+        src: tap_src(3, 0, -1, "PST"),
+        dst: PatchEndpoint {
+            track_type: 6,
+            track_idx: 0,
+            group: 0,
+            sec_type: 0,
+            sec_idx: -1,
+            cid: -1,
+            extra: 0,
+        },
+        flags: 0,
+    });
+    // Channels 1..3 -> Link 1 (tt=12, idx=0, dst.extra=2) & Channels 4..5 -> Link 2 (idx=1)
+    for (ch, dca) in [(0, 0), (1, 0), (2, 0), (3, 1), (4, 1)] {
+        assignments.push(PatchAssignment {
+            src: PatchEndpoint {
+                track_type: 0,
+                track_idx: ch,
+                group: -1,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: -1,
+                extra: -1,
+            },
+            dst: PatchEndpoint {
+                track_type: 12,
+                track_idx: dca,
+                group: 0,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: -1,
+                extra: 2,
+            },
+            flags: 0,
+        });
+    }
+    // Channels 1..4 -> Mute Group 1 (tt=13, idx=0, dst.extra=2)
+    for ch in 0..4i32 {
+        assignments.push(PatchAssignment {
+            src: PatchEndpoint {
+                track_type: 0,
+                track_idx: ch,
+                group: -1,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: -1,
+                extra: -1,
+            },
+            dst: PatchEndpoint {
+                track_type: 13,
+                track_idx: 0,
+                group: 0,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: -1,
+                extra: 2,
+            },
+            flags: 0,
+        });
+    }
+    // SideChain Key: Channel 3 (PRE) -> Channel 1 Plugin Slot 1 (EMO-D5, dst.extra=1)
+    assignments.push(PatchAssignment {
+        src: tap_src(0, 2, -1, "PRE"),
+        dst: PatchEndpoint {
+            track_type: 0,
+            track_idx: 0,
+            group: 4,
+            sec_type: 1,
+            sec_idx: -1,
+            cid: -1,
+            extra: 1,
+        },
+        flags: 0,
+    });
+
+    // --- Delay / Latency Groups (tt=17 DelayGps, tt=21 LatencyGps, dst.extra=2) ---
+    for ch in 0..4i32 {
+        assignments.push(PatchAssignment {
+            src: PatchEndpoint {
+                track_type: 0,
+                track_idx: ch,
+                group: 0,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: 8,
+                extra: 1,
+            },
+            dst: PatchEndpoint {
+                track_type: 17,
+                track_idx: 0,
+                group: 0,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: -1,
+                extra: 2,
+            },
+            flags: 0,
+        });
+    }
+    for ch in 4..8i32 {
+        assignments.push(PatchAssignment {
+            src: PatchEndpoint {
+                track_type: 0,
+                track_idx: ch,
+                group: 0,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: 8,
+                extra: 1,
+            },
+            dst: PatchEndpoint {
+                track_type: 17,
+                track_idx: 1,
+                group: 0,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: -1,
+                extra: 2,
+            },
+            flags: 0,
+        });
+    }
+    for ch in 0..8i32 {
+        assignments.push(PatchAssignment {
+            src: PatchEndpoint {
+                track_type: 0,
+                track_idx: ch,
+                group: 0,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: 8,
+                extra: 1,
+            },
+            dst: PatchEndpoint {
+                track_type: 21,
+                track_idx: 0,
+                group: 0,
+                sec_type: -1,
+                sec_idx: -1,
+                cid: -1,
+                extra: 2,
+            },
+            flags: 0,
+        });
+    }
+
+    PatchSnapshot {
+        devices,
+        assignments,
+    }
 }
 
 fn seed_track_dsp_and_rack(store: &MixerStore, track: TrackId, include_f6: bool) {
@@ -521,6 +922,7 @@ fn main() {
         tap_point: Some(3),
     });
     store.set_routes(sim_routes);
+    store.set_patch(build_sim_patch_snapshot());
 
     let backend = Arc::new(StoreOnlyBackend::new(Arc::clone(&store)));
     let server = YourRemoteServerHandle::start(

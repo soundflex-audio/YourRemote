@@ -22,10 +22,11 @@ use std::time::{Duration, Instant};
 use yourremote_core::{
     is_wmsd_write_allowed, parse_display_db, AvailablePluginItem, AuxBusInfo, CustomLayoutsState,
     GlobalControlsState, InternalRoute, MatrixInputState, MeterExtSample, MixerBackend, MixerOp,
-    MixerStore, PluginAlgStateSnapshot, PluginGraphFrame, PluginNativeGraphData, PluginParamEntry,
-    PluginPresetAction, PluginPresetState, ScenesState, SendState, SpillGroup, StatePatch,
-    StripState, TrackGroupInfo, TrackId, WmsdAddr, WmsdPluginParamsSnapshot, WmsdPropsEntry,
-    WmsdQueryItem, WmsdSubscription, WmsdValueEntry, MAX_WMSD_BATCH, MUTE_GROUP_COUNT,
+    MixerStore, PatchSnapshot, PluginAlgStateSnapshot, PluginGraphFrame, PluginNativeGraphData,
+    PluginParamEntry, PluginPresetAction, PluginPresetState, ScenesState, SendState, SpillGroup,
+    StatePatch, StripState, TrackGroupInfo, TrackId, WmsdAddr, WmsdPluginParamsSnapshot,
+    WmsdPropsEntry, WmsdQueryItem, WmsdSubscription, WmsdValueEntry, MAX_WMSD_BATCH,
+    MUTE_GROUP_COUNT,
 };
 use yourremote_server::StatePublisher;
 
@@ -39,13 +40,14 @@ use native_abi::{
 use protocol::{
     call_ctl_get, call_ctl_get_ex, call_ctl_get_name_debug, call_ctl_get_props_entry,
     call_ctl_get_props_range, call_ctl_get_value_entry, call_ctl_set_ex, call_ctl_set_text,
-    call_meters_register, call_query_channels, call_route_set, detect_aux_buses, exec_wmsd_set,
-    extract_ctl_text, find_meter_entry, is_scene_locked, is_valid_plugin_param,
-    parse_ws_layers_block, read_all_routes, read_cur_scene_index, read_full_strip,
-    read_gr_meter_slot, read_meter_slot, read_scene_list, read_single_send, read_strip_sends,
-    send_ask_custom_layers, send_recall_scene, send_store_snapshot, strip_supports_sends, CTL_SIZE,
-    CUE_TRACK, CUSTOM_LAYER_COUNT, LAYOUT_REC_BYTES, METER_EXT_MASK, METER_TABLE_INDEX_OFFSET,
-    MUTE_ALL_TRACK, MUTE_GROUP_TT, TALK_TRACK,
+    call_meters_register, call_patch_assignments_batch, call_query_channels, call_route_set,
+    detect_aux_buses, exec_wmsd_set, extract_ctl_text, find_meter_entry, is_scene_locked,
+    is_valid_plugin_param, parse_ws_layers_block, read_all_patch_assignments, read_all_routes,
+    read_cur_scene_index, read_full_strip, read_gr_meter_slot, read_meter_slot, read_patch_devices,
+    read_scene_list, read_single_send, read_strip_sends, send_ask_custom_layers, send_recall_scene,
+    send_store_snapshot, strip_supports_sends, CTL_SIZE, CUE_TRACK, CUSTOM_LAYER_COUNT,
+    LAYOUT_REC_BYTES, METER_EXT_MASK, METER_TABLE_INDEX_OFFSET, MUTE_ALL_TRACK, MUTE_GROUP_TT,
+    TALK_TRACK,
 };
 
 const METER_SEND_INTERVAL: Duration = Duration::from_millis(30); // ~33 Hz
@@ -163,6 +165,8 @@ struct BridgeQueues {
     sends_sync_queue: VecDeque<TrackId>,
     scenes_dirty: bool,
     spill_dirty: bool,
+    patch_dirty: bool,
+    patch_devices_dirty: bool,
     custom_dirty_mask: u8,
     last_custom_req: Instant,
     logged_im_msgs: u32,
@@ -221,6 +225,8 @@ impl Lv1Bridge {
                 sends_sync_queue: VecDeque::new(),
                 scenes_dirty: false,
                 spill_dirty: false,
+                patch_dirty: false,
+                patch_devices_dirty: false,
                 custom_dirty_mask: 0,
                 last_custom_req: Instant::now() - Duration::from_secs(10),
                 logged_im_msgs: 0,
@@ -321,6 +327,8 @@ impl Lv1Bridge {
             q.sends_sync_queue.clear();
             q.scenes_dirty = false;
             q.spill_dirty = false;
+            q.patch_dirty = false;
+            q.patch_devices_dirty = false;
             q.custom_dirty_mask = 0;
             q.logged_im_msgs = 0;
             q.registered_meters.clear();
@@ -420,6 +428,8 @@ impl Lv1Bridge {
                 q.custom_dirty_mask = 0b11;
                 q.scenes_dirty = true;
                 q.spill_dirty = true;
+                q.patch_dirty = true;
+                q.patch_devices_dirty = true;
             }
             if q.sync_in_progress {
                 q.resync_pending = true;
@@ -463,6 +473,17 @@ impl Lv1Bridge {
         if let Ok(mut q) = self.queues.lock() {
             q.scenes_dirty = true;
         }
+    }
+
+    pub fn mark_patch_dirty(&self, refresh_devices: bool) {
+        if let Ok(mut q) = self.queues.lock() {
+            q.patch_dirty = true;
+            q.spill_dirty = true;
+            if refresh_devices {
+                q.patch_devices_dirty = true;
+            }
+        }
+        self.post_driver_wake();
     }
 
     pub fn on_cur_scene_param(&self, pm: *const u8) {
@@ -795,12 +816,14 @@ impl Lv1Bridge {
             }
         }
 
-        // 3c. Handle incremental refreshes for Scenes, Spill Groups, and Mixer 1/2 Custom Layers.
+        // 3c. Handle incremental refreshes for Scenes, Spill Groups, Patch, and Mixer 1/2 Custom Layers.
         if initialized {
-            let (need_scenes, need_spill, custom_mask) = {
+            let (need_scenes, need_spill, need_patch, need_patch_devices, custom_mask) = {
                 let Ok(mut q) = self.queues.lock() else { return };
                 let ns = std::mem::take(&mut q.scenes_dirty);
                 let nsp = std::mem::take(&mut q.spill_dirty);
+                let np = std::mem::take(&mut q.patch_dirty);
+                let npd = std::mem::take(&mut q.patch_devices_dirty);
                 let cm = if q.custom_dirty_mask != 0
                     && q.last_custom_req.elapsed() >= CUSTOM_LAYERS_REQ_INTERVAL
                 {
@@ -809,13 +832,16 @@ impl Lv1Bridge {
                 } else {
                     0
                 };
-                (ns, nsp, cm)
+                (ns, nsp, np, npd, cm)
             };
             if need_scenes {
                 self.refresh_scenes(core, api[5], true);
             }
             if need_spill {
                 self.refresh_spill_groups(core, api[3], true);
+            }
+            if need_patch {
+                self.refresh_patch(core, api[5], api[3], need_patch_devices, true);
             }
             if (custom_mask & 1) != 0 {
                 self.request_custom_layers(core, api[6], 0);
@@ -1028,6 +1054,7 @@ impl Lv1Bridge {
                 self.refresh_aux_buses(core, api_get, false);
                 self.refresh_scenes(core, api[5], false);
                 self.refresh_spill_groups(core, api[3], false);
+                self.refresh_patch(core, api[5], api[3], true, false);
                 self.request_custom_layers(core, api[6], 0);
                 self.request_custom_layers(core, api[6], 1);
 
@@ -1050,11 +1077,13 @@ impl Lv1Bridge {
                     }
                 }
                 (self.log)(&format!(
-                    "LV1 sync pass complete: {} strips, {} aux buses, {} routes ({} spill), {} scenes (cur={:?}), talk={} mute_all={} (rev={})",
+                    "LV1 sync pass complete: {} strips, {} aux buses, {} routes ({} spill), {} patch devs ({} asgns), {} scenes (cur={:?}), talk={} mute_all={} (rev={})",
                     snap.strips.len(),
                     snap.aux_buses.len(),
                     snap.routes.len(),
                     snap.spill_groups.len(),
+                    snap.patch.devices.len(),
+                    snap.patch.assignments.len(),
                     snap.scenes.list.len(),
                     snap.scenes.current,
                     snap.global.talk,
@@ -1160,6 +1189,41 @@ impl Lv1Bridge {
                 if let Some(spill) = maybe_spill {
                     self.emit_spill_groups_delta(rev, spill);
                 }
+            }
+        }
+    }
+
+    fn refresh_patch(
+        &self,
+        core: usize,
+        api_get_param: usize,
+        api_get_asgn: usize,
+        refresh_devices: bool,
+        emit: bool,
+    ) {
+        if api_get_asgn == 0 {
+            return;
+        }
+        let current = self.store.patch();
+        let devices = if (refresh_devices || current.devices.is_empty()) && api_get_param != 0 {
+            match read_patch_devices(core, api_get_param) {
+                Some(devs) => devs,
+                None => current.devices,
+            }
+        } else {
+            current.devices
+        };
+        let assignments = match read_all_patch_assignments(core, api_get_asgn) {
+            Some(list) => list,
+            None => current.assignments,
+        };
+        let next = PatchSnapshot {
+            devices,
+            assignments,
+        };
+        if let Some((rev, stored)) = self.store.set_patch(next) {
+            if emit {
+                self.emit_patch_delta(rev, stored);
             }
         }
     }
@@ -1288,6 +1352,7 @@ impl Lv1Bridge {
                 if let Ok(mut q) = self.queues.lock() {
                     q.scenes_dirty = true;
                     q.spill_dirty = true;
+                    q.patch_dirty = true;
                 }
                 self.enqueue_full_sync(false);
                 return Ok(patches);
@@ -1311,7 +1376,36 @@ impl Lv1Bridge {
                 let (_, patches) = self.store.apply_op(&MixerOp::RecallScene { index: cur })?;
                 return Ok(patches);
             }
-            MixerOp::ApplyPatchChanges { .. } => {
+            MixerOp::ApplyPatchChanges { unassign, assign } => {
+                if api[2] == 0 {
+                    return Err("LV1 SetMixerAssignments API unavailable".into());
+                }
+                if !unassign.is_empty() {
+                    let rc = call_patch_assignments_batch(core, api[2], false, unassign);
+                    if rc != 0 {
+                        return Err(format!(
+                            "LV1 ApplyPatchChanges unassign ({} entries) failed (rc={rc})",
+                            unassign.len()
+                        ));
+                    }
+                }
+                if !assign.is_empty() {
+                    let rc = call_patch_assignments_batch(core, api[2], true, assign);
+                    if rc != 0 {
+                        if let Ok(mut q) = self.queues.lock() {
+                            q.patch_dirty = true;
+                            q.spill_dirty = true;
+                        }
+                        return Err(format!(
+                            "LV1 ApplyPatchChanges assign ({} entries) failed (rc={rc})",
+                            assign.len()
+                        ));
+                    }
+                }
+                if let Ok(mut q) = self.queues.lock() {
+                    q.patch_dirty = true;
+                    q.spill_dirty = true;
+                }
                 let (_, patches) = self.store.apply_op(op)?;
                 return Ok(patches);
             }
@@ -1329,6 +1423,7 @@ impl Lv1Bridge {
                 let (_, patches) = self.store.apply_op(op)?;
                 if let Ok(mut q) = self.queues.lock() {
                     q.spill_dirty = true;
+                    q.patch_dirty = true;
                 }
                 return Ok(patches);
             }
@@ -2091,6 +2186,14 @@ impl Lv1Bridge {
         if let Ok(g) = self.publisher.lock() {
             if let Some(pub_h) = g.as_ref() {
                 pub_h.publish_routes_delta(rev, routes);
+            }
+        }
+    }
+
+    fn emit_patch_delta(&self, rev: u64, patch: PatchSnapshot) {
+        if let Ok(g) = self.publisher.lock() {
+            if let Some(pub_h) = g.as_ref() {
+                pub_h.publish_patch_delta(rev, patch);
             }
         }
     }
@@ -3015,6 +3118,215 @@ mod tests {
         assert_eq!(normalize_alg_param_state(1, 0, -1, Some(500.0)), Some(0.5));
         assert_eq!(normalize_alg_param_state(1, 0, -1, Some(1000.0)), Some(1.0));
         assert_eq!(normalize_alg_param_state(1, 0, -1, Some(f64::NAN)), None);
+    }
+
+    #[test]
+    fn patch_abi_struct_sizes_and_offsets_match_ida_spec() {
+        use super::protocol::{
+            DEV_CH_INFO_PARAM_ID, DEV_CH_INFO_SIZE, DEV_CH_IN_OFFSET, DEV_CH_MAX_CHANNELS,
+            DEV_CH_OUT_OFFSET, DEV_CH_REC_STRIDE, PATCH_ENDPOINT_SIZE, ROUTE_ENTRY_STRIDE,
+            ROUTE_SIZE, SG_DEVICE_STRIDE, SG_INVENTORY_DRV_COUNT_OFF, SG_INVENTORY_DRV_DATA_OFF,
+            SG_INVENTORY_IO_COUNT_OFF, SG_INVENTORY_IO_DATA_OFF, SG_INVENTORY_PARAM_ID,
+            SG_INVENTORY_SIZE, SG_INVENTORY_TRAILER_OFF,
+        };
+        assert_eq!(SG_INVENTORY_PARAM_ID, 0x2329);
+        assert_eq!(SG_INVENTORY_SIZE, 0x71A54);
+        assert_eq!(SG_INVENTORY_SIZE, 465_492);
+        assert_eq!(SG_DEVICE_STRIDE, 2424);
+        assert_eq!(SG_INVENTORY_IO_COUNT_OFF, 53);
+        assert_eq!(SG_INVENTORY_IO_DATA_OFF, 57);
+        assert_eq!(SG_INVENTORY_DRV_COUNT_OFF, 155_193);
+        assert_eq!(SG_INVENTORY_DRV_DATA_OFF, 155_197);
+        assert_eq!(SG_INVENTORY_TRAILER_OFF, 465_491);
+
+        assert_eq!(DEV_CH_INFO_PARAM_ID, 0x232B);
+        assert_eq!(DEV_CH_INFO_SIZE, 0x1BE6D);
+        assert_eq!(DEV_CH_INFO_SIZE, 114_285);
+        assert_eq!(DEV_CH_REC_STRIDE, 221);
+        assert_eq!(DEV_CH_MAX_CHANNELS, 256);
+        assert_eq!(DEV_CH_IN_OFFSET, 1133);
+        assert_eq!(DEV_CH_OUT_OFFSET, 57_709);
+        assert_eq!(DEV_CH_IN_OFFSET + DEV_CH_MAX_CHANNELS * DEV_CH_REC_STRIDE, DEV_CH_OUT_OFFSET);
+        assert_eq!(DEV_CH_OUT_OFFSET + DEV_CH_MAX_CHANNELS * DEV_CH_REC_STRIDE, DEV_CH_INFO_SIZE);
+
+        assert_eq!(ROUTE_SIZE, 0xB0);
+        assert_eq!(ROUTE_ENTRY_STRIDE, 0x61);
+        assert_eq!(PATCH_ENDPOINT_SIZE, 36);
+    }
+
+    #[test]
+    fn patch_assignment_and_batch_header_roundtrip() {
+        use super::protocol::{
+            decode_patch_assignment, encode_patch_assignment, init_patch_batch_buf,
+            ROUTE_ENTRY_STRIDE, ROUTE_SIZE,
+        };
+        use yourremote_core::{PatchAssignment, PatchEndpoint};
+
+        let sample = PatchAssignment {
+            src: PatchEndpoint {
+                track_type: 10,
+                track_idx: 0,
+                group: 0,
+                sec_type: -1,
+                sec_idx: 7,
+                cid: -1,
+                extra: 0,
+            },
+            dst: PatchEndpoint {
+                track_type: 0,
+                track_idx: 3,
+                group: 0,
+                sec_type: 1,
+                sec_idx: 0,
+                cid: -1,
+                extra: 0,
+            },
+            flags: 1,
+        };
+
+        let mut raw = [0u8; ROUTE_ENTRY_STRIDE];
+        encode_patch_assignment(&sample, &mut raw);
+        // Check header metadata and tail fields
+        assert_eq!(u32::from_le_bytes(raw[0x00..0x04].try_into().unwrap()), 36);
+        assert_eq!(u32::from_le_bytes(raw[0x04..0x08].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(raw[0x24..0x28].try_into().unwrap()), 36);
+        assert_eq!(u32::from_le_bytes(raw[0x28..0x2c].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(raw[0x48..0x4c].try_into().unwrap()), 1);
+        assert_eq!(raw[0x4c], 1);
+        assert_eq!(i64::from_le_bytes(raw[0x4d..0x55].try_into().unwrap()), -1);
+
+        let decoded = decode_patch_assignment(&raw);
+        assert_eq!(decoded, sample);
+
+        // Verify batch header layout for assign=true and wildcard filter
+        let mut batch = [0u8; ROUTE_SIZE];
+        init_patch_batch_buf(&mut batch, true, raw.as_mut_ptr(), 1, 1);
+        assert_eq!(u32::from_le_bytes(batch[0x00..0x04].try_into().unwrap()), 0xB0);
+        assert_eq!(u32::from_le_bytes(batch[0x04..0x08].try_into().unwrap()), 1);
+        assert_eq!(batch[0x20], 1); // m_bAssign = true
+        assert_eq!(i32::from_le_bytes(batch[0x22..0x26].try_into().unwrap()), 0); // NoOrdr
+        assert_eq!(i32::from_le_bytes(batch[0x26..0x2a].try_into().unwrap()), 0); // Absolute
+        // Wildcard filter src & dst must all be -1 (including dst group & extra)
+        for off in [
+            0x32, 0x36, 0x3a, 0x3e, 0x42, 0x46, 0x4a, 0x56, 0x5a, 0x5e, 0x62, 0x66, 0x6a, 0x6e,
+        ] {
+            assert_eq!(
+                i32::from_le_bytes(batch[off..off + 4].try_into().unwrap()),
+                -1,
+                "expected -1 wildcard at batch+0x{off:x}"
+            );
+        }
+        assert_eq!(i32::from_le_bytes(batch[0x8b..0x8f].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(batch[0x9c..0xa0].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(batch[0xa0..0xa4].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn patch_inventory_and_device_channels_parse_binary_buffers() {
+        use super::protocol::{
+            init_device_channels_param_buf, init_inventory_param_buf, parse_assigned_inventory,
+            parse_device_channels_info, DEV_CH_INFO_SIZE, DEV_CH_IN_OFFSET, DEV_CH_OUT_OFFSET,
+            DEV_CH_REC_STRIDE, SG_DEVICE_STRIDE, SG_INVENTORY_DRV_COUNT_OFF,
+            SG_INVENTORY_DRV_DATA_OFF, SG_INVENTORY_IO_COUNT_OFF, SG_INVENTORY_IO_DATA_OFF,
+            SG_INVENTORY_SIZE,
+        };
+        use yourremote_core::PatchDeviceGender;
+
+        // 1. Inventory buffer init + parse
+        let mut inv_buf = vec![0u8; SG_INVENTORY_SIZE].into_boxed_slice();
+        init_inventory_param_buf(&mut inv_buf);
+        assert_eq!(u32::from_le_bytes(inv_buf[40..44].try_into().unwrap()), 9001);
+        assert_eq!(inv_buf[52], 1);
+        assert_eq!(inv_buf[465_491], 1);
+
+        // Populate 1 IOBox and 1 SG Driver
+        inv_buf[SG_INVENTORY_IO_COUNT_OFF..SG_INVENTORY_IO_COUNT_OFF + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        let io0 = &mut inv_buf[SG_INVENTORY_IO_DATA_OFF..SG_INVENTORY_IO_DATA_OFF + SG_DEVICE_STRIDE];
+        io0[0..4].copy_from_slice(&0i32.to_le_bytes());
+        io0[4..8].copy_from_slice(&0i32.to_le_bytes());
+        io0[20..28].copy_from_slice(b"SG4000-2");
+        io0[110..124].copy_from_slice(b"StageGrid 4000");
+        io0[135..152].copy_from_slice(b"aa:bb:cc:dd:ee:01");
+        io0[153..172].copy_from_slice(b"aa:bb:cc:dd:ee:01#0");
+        io0[537] = 1;
+        io0[1832..1836].copy_from_slice(&32i32.to_le_bytes());
+        io0[1836..1840].copy_from_slice(&16i32.to_le_bytes());
+
+        inv_buf[SG_INVENTORY_DRV_COUNT_OFF..SG_INVENTORY_DRV_COUNT_OFF + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        let drv0 =
+            &mut inv_buf[SG_INVENTORY_DRV_DATA_OFF..SG_INVENTORY_DRV_DATA_OFF + SG_DEVICE_STRIDE];
+        drv0[0..4].copy_from_slice(&1i32.to_le_bytes());
+        drv0[4..8].copy_from_slice(&1i32.to_le_bytes());
+        drv0[20..27].copy_from_slice(b"Rec DAW");
+        drv0[110..119].copy_from_slice(b"SG Driver");
+        drv0[135..152].copy_from_slice(b"aa:bb:cc:dd:ee:02");
+        drv0[153..172].copy_from_slice(b"aa:bb:cc:dd:ee:02#1");
+        drv0[537] = 1;
+        drv0[1832..1836].copy_from_slice(&64i32.to_le_bytes());
+        drv0[1836..1840].copy_from_slice(&64i32.to_le_bytes());
+
+        let devs = parse_assigned_inventory(&inv_buf);
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].gender, PatchDeviceGender::Io);
+        assert_eq!(devs[0].mac, "aa:bb:cc:dd:ee:01");
+        assert_eq!(devs[0].name, "SG4000-2");
+        assert!(devs[0].online);
+        assert_eq!(devs[1].gender, PatchDeviceGender::Driver);
+        assert_eq!(devs[1].model, "SG Driver");
+        assert_eq!(devs[1].num_inputs, 64);
+
+        // 2. DeviceChannelsInfo buffer init (pinned internal pointers) + parse
+        let mut ch_buf = vec![0u8; DEV_CH_INFO_SIZE].into_boxed_slice();
+        let mac = "aa:bb:cc:dd:ee:01";
+        init_device_channels_param_buf(&mut ch_buf, 0, mac);
+        let base_ptr = ch_buf.as_ptr() as u64;
+        assert_eq!(u32::from_le_bytes(ch_buf[40..44].try_into().unwrap()), 9003);
+        assert_eq!(u64::from_le_bytes(ch_buf[53..61].try_into().unwrap()), base_ptr + 77);
+        assert_eq!(u64::from_le_bytes(ch_buf[61..69].try_into().unwrap()), 1023);
+        assert_eq!(
+            u64::from_le_bytes(ch_buf[69..77].try_into().unwrap()),
+            base_ptr + 77 + mac.len() as u64
+        );
+        assert_eq!(&ch_buf[77..77 + mac.len()], mac.as_bytes());
+        assert_eq!(ch_buf[77 + mac.len()], 0);
+
+        // Populate response fields and 1 input + 1 output channel record
+        ch_buf[1101..1105].copy_from_slice(&10i32.to_le_bytes());
+        ch_buf[1105..1109].copy_from_slice(&2i32.to_le_bytes());
+        ch_buf[1109..1113].copy_from_slice(&11i32.to_le_bytes());
+        ch_buf[1113..1117].copy_from_slice(&2i32.to_le_bytes());
+        ch_buf[1117..1121].copy_from_slice(&1i32.to_le_bytes());
+        ch_buf[1121..1125].copy_from_slice(&1i32.to_le_bytes());
+
+        let in0 = &mut ch_buf[DEV_CH_IN_OFFSET..DEV_CH_IN_OFFSET + DEV_CH_REC_STRIDE];
+        in0[0..4].copy_from_slice(&0i32.to_le_bytes());
+        in0[117..123].copy_from_slice(b"Analog");
+        in0[142..150].copy_from_slice(b"Mic/Line");
+        in0[167..168].copy_from_slice(b"1");
+
+        let out0 = &mut ch_buf[DEV_CH_OUT_OFFSET..DEV_CH_OUT_OFFSET + DEV_CH_REC_STRIDE];
+        out0[0..4].copy_from_slice(&0i32.to_le_bytes());
+        out0[117..123].copy_from_slice(b"Analog");
+        out0[142..146].copy_from_slice(b"Line");
+        out0[167..168].copy_from_slice(b"1");
+
+        let parsed = parse_device_channels_info(&ch_buf).expect("parsed channels info");
+        assert_eq!(parsed.in_abs_assign_idx, 2);
+        assert_eq!(parsed.out_abs_assign_idx, 2);
+        assert_eq!(parsed.in_channels.len(), 1);
+        assert_eq!(parsed.in_channels[0].domain, "Analog");
+        assert_eq!(parsed.in_channels[0].connector, "Mic/Line");
+        assert_eq!(parsed.in_channels[0].label, "1");
+        assert_eq!(parsed.in_channels[0].short_name, "ML 1");
+        assert_eq!(parsed.in_channels[0].friendly_name, "Mic/Line 1");
+        assert_eq!(parsed.out_channels.len(), 1);
+        assert_eq!(parsed.out_channels[0].domain, "Analog");
+        assert_eq!(parsed.out_channels[0].connector, "Line");
+        assert_eq!(parsed.out_channels[0].label, "1");
+        assert_eq!(parsed.out_channels[0].short_name, "LN 1");
+        assert_eq!(parsed.out_channels[0].friendly_name, "Line 1");
     }
 }
 

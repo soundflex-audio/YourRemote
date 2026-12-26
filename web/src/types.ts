@@ -186,6 +186,9 @@ export interface PatchChannelInfo {
   index: number;
   short_name: string;
   friendly_name: string;
+  domain?: string;
+  connector?: string;
+  label?: string;
 }
 
 export type PatchDeviceGender = 'io' | 'driver';
