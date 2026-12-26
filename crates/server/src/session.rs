@@ -462,6 +462,12 @@ impl AppState {
                 };
                 Vec::new()
             }
+            ClientReliableMsg::DialogReply { dialog_id, result } => {
+                // Deliver directly on the Tokio thread — never queue onto LV1's driver thread
+                // because LV1 is synchronously waiting inside the intercepted MessageBoxW hook.
+                let _ = self.backend.reply_dialog(dialog_id, result);
+                Vec::new()
+            }
         }
     }
 

@@ -802,6 +802,12 @@ pub trait MixerBackend: Send + Sync + 'static {
 
     /// Attach a callback invoked when the desk emits live WMSD control updates.
     fn set_wmsd_change_sink(&self, _sink: Arc<dyn Fn(Vec<WmsdValueEntry>) + Send + Sync>) {}
+
+    /// Deliver a user's button choice (`IDOK=1`, `IDCANCEL=2`, `IDYES=6`, `IDNO=7`) to an
+    /// active intercepted plugin modal dialog. Must never block on the LV1 driver queue.
+    fn reply_dialog(&self, _dialog_id: u64, _result: i32) -> bool {
+        false
+    }
 }
 
 /// Client -> Server reliable JSON message.
@@ -894,6 +900,12 @@ pub enum ClientReliableMsg {
         track: Option<TrackId>,
         #[serde(default)]
         slot: Option<u8>,
+    },
+    /// User's response to an intercepted host plugin confirmation dialog (`ServerReliableMsg::DialogPrompt`).
+    DialogReply {
+        dialog_id: u64,
+        /// Standard Win32 MessageBox return value (`IDOK=1`, `IDCANCEL=2`, `IDYES=6`, `IDNO=7`).
+        result: i32,
     },
 }
 
@@ -1021,6 +1033,18 @@ pub enum ServerReliableMsg {
         slot: u8,
         ok: bool,
         error: Option<String>,
+    },
+    /// Intercepted plugin confirmation alert (e.g. Feedback Hunter / TRACT Measure loud-noise warning).
+    DialogPrompt {
+        dialog_id: u64,
+        caption: String,
+        text: String,
+        /// Win32 MessageBox button style (`uType & 0x0F`: `0`=OK, `1`=OKCancel, `3`=YesNoCancel, `4`=YesNo).
+        style: u32,
+    },
+    /// Dismiss a previously broadcast `DialogPrompt` once resolved or timed out.
+    DialogDismiss {
+        dialog_id: u64,
     },
 }
 

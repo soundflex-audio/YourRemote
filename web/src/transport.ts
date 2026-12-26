@@ -334,6 +334,12 @@ export class YourRemoteTransport {
     return true;
   }
 
+  sendDialogReply(dialog_id: number, result: number): boolean {
+    if (!this.sendRaw) return false;
+    this.sendRaw({ type: 'dialog_reply', dialog_id, result });
+    return true;
+  }
+
   start(): void {
     this.destroyed = false;
     this.connect();

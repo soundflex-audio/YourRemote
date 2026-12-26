@@ -441,6 +441,40 @@ fn read_graph_sub_seq(param_ptr: usize, active_setup: u32) -> Option<i16> {
     None
 }
 
+/// Normalize a raw `WavesLib1` `sCONTROL_PARAM` state to `[0.0, 1.0]`.
+///
+/// `sCONTROL_PARAM` layout:
+/// - `param_type` (`*(u32*)(param_ptr + 224)`): `0` indicates a discrete parameter.
+/// - `num_states` (`*(u32*)(param_ptr + 864)`): discrete state count.
+/// - `state` (`*(f64*)(param_ptr + 160 + active_setup * 8)`):
+///   holds integer `0..=(num_states - 1)` for discrete params and `0.0..=1000.0` for continuous params.
+/// - `current_image_idx` (`*(i32*)(param_ptr + 1344)`):
+///   when `>= 0`, overrides the `AlgBitmap` frame index.
+pub(crate) fn normalize_alg_param_state(
+    param_type: u32,
+    num_states: u32,
+    current_image_idx: i32,
+    raw_state: Option<f64>,
+) -> Option<f64> {
+    if param_type == 0 {
+        let raw = if current_image_idx >= 0 {
+            Some(current_image_idx as f64)
+        } else {
+            raw_state.filter(|v| v.is_finite() && *v >= -0.01)
+        }?;
+        let denom = if num_states > 1 {
+            (num_states - 1) as f64
+        } else {
+            1.0
+        };
+        Some((raw / denom).clamp(0.0, 1.0))
+    } else {
+        raw_state
+            .filter(|v| v.is_finite() && *v >= -0.01 && *v <= 1000.01)
+            .map(|v| (v / 1000.0).clamp(0.0, 1.0))
+    }
+}
+
 pub(super) fn read_plugin_disabled_params(
     plugin_inst: usize,
 ) -> (bool, Vec<String>, BTreeMap<String, i16>, BTreeMap<String, f64>) {
@@ -491,8 +525,6 @@ pub(super) fn read_plugin_disabled_params(
     }
 
     let dis_off = 0x498 + (table.active_setup as usize) * 4;
-    // `sCONTROL_PARAM` state layout:
-    // normalized 0.0..=1000.0 state sits at `param_ptr + 160 + active_setup * 8`.
     let state_off = 160 + (table.active_setup as usize) * 8;
     let mut disabled = Vec::new();
     let mut sub_seq = BTreeMap::new();
@@ -503,9 +535,15 @@ pub(super) fn read_plugin_disabled_params(
             break;
         };
         let sub_val = read_graph_sub_seq(p, table.active_setup).filter(|&v| v > 0);
-        let state_norm = safe_read_f64(p + state_off)
-            .filter(|v| v.is_finite() && *v >= -0.01 && *v <= 1000.01)
-            .map(|v| (v / 1000.0).clamp(0.0, 1.0));
+        let param_type = safe_read_u32(p + 224).unwrap_or(1);
+        let num_states = safe_read_u32(p + 864).unwrap_or(0);
+        let current_img_idx = safe_read_u32(p + 1344).map(|u| u as i32).unwrap_or(-1);
+        let state_norm = normalize_alg_param_state(
+            param_type,
+            num_states,
+            current_img_idx,
+            safe_read_f64(p + state_off),
+        );
         if let Some(name) = read_wc_fixed_string_ascii(p + 8) {
             if mode != 0 {
                 disabled.push(name.clone());

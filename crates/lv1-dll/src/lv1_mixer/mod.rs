@@ -10,6 +10,7 @@
 //! `WMSD_MixerParamWasChanged` callback thread so we never race with LV1's internal mixer state
 //! from Tokio networking threads.
 
+mod dialog_hook;
 mod native_abi;
 mod protocol;
 
@@ -221,6 +222,13 @@ impl Lv1Bridge {
     }
 
     pub fn attach_publisher(&self, publisher: StatePublisher) {
+        let emit_pub = publisher.clone();
+        let clients_pub = publisher.clone();
+        dialog_hook::set_dialog_emitter(
+            Arc::new(move |msg| emit_pub.publish_reliable(msg)),
+            Arc::new(move || clients_pub.has_active_clients()),
+        );
+        dialog_hook::ensure_waveslib_iat_hooked(self.log);
         if let Ok(mut g) = self.publisher.lock() {
             *g = Some(publisher);
         }
@@ -288,6 +296,7 @@ impl Lv1Bridge {
     }
 
     pub fn detach_host(&self) {
+        dialog_hook::uninstall_all(self.log);
         if let Ok(mut h) = self.host.lock() {
             h.attached = false;
             h.initialized = false;
@@ -558,6 +567,8 @@ impl Lv1Bridge {
                     action,
                     reply,
                 } => {
+                    dialog_hook::ensure_waveslib_iat_hooked(self.log);
+                    dialog_hook::arm_remote_dialog_window(2000);
                     let res = exec_wmsd_plugin_preset_action(core, track, slot, &action);
                     let _ = reply.send(res);
                 }
@@ -600,6 +611,10 @@ impl Lv1Bridge {
                     text,
                     reply,
                 } => {
+                    if addr.group == 4 && addr.cid == 11 {
+                        dialog_hook::ensure_waveslib_iat_hooked(self.log);
+                        dialog_hook::arm_remote_dialog_window(2000);
+                    }
                     let res = exec_wmsd_set(core, api_set, api_get, &addr, mode, value, text.as_deref());
                     let _ = reply.send(res);
                 }
@@ -2330,8 +2345,27 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "timed out waiting for LV1 WMSD set".to_string())?
+        let start = Instant::now();
+        let idle_deadline = start + Duration::from_secs(2);
+        let max_dialog_deadline = start + Duration::from_secs(65);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(res) => return res,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("LV1 WMSD set channel disconnected".to_string());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let now = Instant::now();
+                    if dialog_hook::has_active_dialog() {
+                        if now >= max_dialog_deadline {
+                            return Err("timed out waiting for plugin dialog response".to_string());
+                        }
+                    } else if now >= idle_deadline {
+                        return Err("timed out waiting for LV1 WMSD set".to_string());
+                    }
+                }
+            }
+        }
     }
 
     fn set_wmsd_subscriptions(&self, subs: &[WmsdSubscription]) {
@@ -2356,6 +2390,10 @@ impl MixerBackend for Lv1Bridge {
         if let Ok(mut g) = self.wmsd_change_sink.lock() {
             *g = Some(sink);
         }
+    }
+
+    fn reply_dialog(&self, dialog_id: u64, result: i32) -> bool {
+        dialog_hook::reply_dialog(dialog_id, result)
     }
 }
 
@@ -2659,6 +2697,30 @@ mod tests {
         assert_eq!(p.rgba, [50, 200, 255, 128]);
         // Scale 200x100 -> 400x200 doubles every vertex coordinate
         assert_eq!(p.points, vec![(0.0, 100.0), (200.0, 50.0), (400.0, 100.0)]);
+    }
+
+    #[test]
+    fn normalize_alg_param_state_handles_discrete_3state_img_override_and_continuous() {
+        use super::native_abi::normalize_alg_param_state;
+
+        // 3-state discrete param (PARAM_FILTER_MODE_DISPLAY: Setup=0, Listen/Stop=1, Show=2)
+        assert_eq!(normalize_alg_param_state(0, 3, -1, Some(0.0)), Some(0.0));
+        assert_eq!(normalize_alg_param_state(0, 3, -1, Some(1.0)), Some(0.5));
+        assert_eq!(normalize_alg_param_state(0, 3, -1, Some(2.0)), Some(1.0));
+
+        // 2-state discrete param (PARAM_FILTER_MODE: 0 or 1)
+        assert_eq!(normalize_alg_param_state(0, 2, -1, Some(0.0)), Some(0.0));
+        assert_eq!(normalize_alg_param_state(0, 2, -1, Some(1.0)), Some(1.0));
+
+        // Explicit current_image_idx (>= 0) overrides raw state for discrete AlgBitmap
+        assert_eq!(normalize_alg_param_state(0, 3, 2, Some(0.0)), Some(1.0));
+        assert_eq!(normalize_alg_param_state(0, 3, 1, Some(0.0)), Some(0.5));
+
+        // Continuous param (param_type != 0): 0..=1000 normalized to 0..=1
+        assert_eq!(normalize_alg_param_state(1, 0, -1, Some(0.0)), Some(0.0));
+        assert_eq!(normalize_alg_param_state(1, 0, -1, Some(500.0)), Some(0.5));
+        assert_eq!(normalize_alg_param_state(1, 0, -1, Some(1000.0)), Some(1.0));
+        assert_eq!(normalize_alg_param_state(1, 0, -1, Some(f64::NAN)), None);
     }
 }
 

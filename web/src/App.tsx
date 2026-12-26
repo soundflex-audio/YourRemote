@@ -3,6 +3,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { runSessionAssetPreload, type PreloadProgress } from './assetPreloader';
 import { ChannelMenu } from './components/ChannelMenu';
 import { ChannelStrip, EmptyChannelSlot } from './components/ChannelStrip';
+import { HostDialogModal } from './components/HostDialogModal';
 import { LayerPanel } from './components/LayerPanel';
 import { getContrastText, getLv1PaletteColor } from './faderCurve';
 import {
@@ -1821,6 +1822,8 @@ export function App() {
           </div>
         </div>
       )}
+
+      <HostDialogModal store={wmsdStore} />
     </div>
   );
 }

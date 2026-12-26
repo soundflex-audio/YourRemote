@@ -100,6 +100,16 @@ impl StatePublisher {
             routes: snap.routes,
         });
     }
+
+    /// Broadcast an arbitrary reliable message to all connected clients, returning the receiver count.
+    pub fn publish_reliable(&self, msg: ServerReliableMsg) -> usize {
+        self.delta_tx.send(msg).unwrap_or(0)
+    }
+
+    /// Returns true if at least one remote web client is subscribed to the reliable stream.
+    pub fn has_active_clients(&self) -> bool {
+        self.delta_tx.receiver_count() > 0
+    }
 }
 
 /// Running HTTPS (TCP) + WebTransport (UDP) + WebSocket fallback server handle.

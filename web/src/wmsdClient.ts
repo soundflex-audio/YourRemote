@@ -8,6 +8,7 @@ import {
 import {
   trackKey,
   type AvailablePluginItem,
+  type HostDialogPrompt,
   type MeterExtReading,
   type PluginGraphFrame,
   type PluginParamEntry,
@@ -206,6 +207,7 @@ export class WmsdClientStore {
   private readonly activeGestureKeys = new Set<string>();
   private readonly pendingReconcileAddrs = new Map<string, WmsdNormalizedAddr>();
   private reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeDialog: HostDialogPrompt | null = null;
 
   private readonly subsByOwner = new Map<string, WmsdSubscription[]>();
   private lastMergedSubSig = '';
@@ -283,6 +285,27 @@ export class WmsdClientStore {
 
   getCachedPluginParams(track: TrackId, slot: number): CachedPluginParams | undefined {
     return this.pluginParams.get(pluginSlotKey(track, slot));
+  }
+
+  getActiveDialog(): HostDialogPrompt | null {
+    return this.activeDialog;
+  }
+
+  replyDialog(dialogId: number, result: number): void {
+    this.transport.sendDialogReply(dialogId, result);
+    if (this.activeDialog?.dialog_id === dialogId) {
+      this.activeDialog = null;
+      this.bumpVersion();
+    }
+    for (const flight of this.inFlightSetByKey.values()) {
+      if (flight.norm.group === 4 && flight.norm.cid === 11 && flight.norm.sec_type >= 0) {
+        this.scheduleDisabledParamsRefresh(
+          { track_type: flight.norm.tt, index: flight.norm.track },
+          flight.norm.sec_type,
+          120,
+        );
+      }
+    }
   }
 
   getCachedDisabledParams(track: TrackId, slot: number): ReadonlySet<string> | undefined {
@@ -987,6 +1010,10 @@ export class WmsdClientStore {
     }
     this.activeGestureKeys.clear();
     this.pendingReconcileAddrs.clear();
+    if (this.activeDialog !== null) {
+      this.activeDialog = null;
+      this.bumpVersion();
+    }
     if (this.reconcileTimer !== null) {
       clearTimeout(this.reconcileTimer);
       this.reconcileTimer = null;
@@ -1249,6 +1276,30 @@ export class WmsdClientStore {
           } else {
             p.reject(new Error(msg.error ?? 'rack plugin operation failed'));
           }
+        }
+        break;
+      }
+      case 'dialog_prompt': {
+        this.activeDialog = {
+          dialog_id: msg.dialog_id,
+          caption: msg.caption,
+          text: msg.text,
+          style: msg.style,
+        };
+        for (const flight of this.inFlightSetByKey.values()) {
+          clearTimeout(flight.timer);
+          const reqId = flight.reqId;
+          flight.timer = setTimeout(() => {
+            this.finishInFlightSet(reqId, false, null, `wmsd_set timed out (req_id=${reqId})`);
+          }, 65_000);
+        }
+        this.bumpVersion();
+        break;
+      }
+      case 'dialog_dismiss': {
+        if (this.activeDialog && this.activeDialog.dialog_id === msg.dialog_id) {
+          this.activeDialog = null;
+          this.bumpVersion();
         }
         break;
       }

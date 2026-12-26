@@ -303,7 +303,8 @@ export type ClientReliableMsg =
       plugin_name: string;
     }
   | { type: 'wmsd_remove_plugin'; req_id: number; track: TrackId; slot: number }
-  | { type: 'subscribe_plugin_graph'; track: TrackId | null; slot: number | null };
+  | { type: 'subscribe_plugin_graph'; track: TrackId | null; slot: number | null }
+  | { type: 'dialog_reply'; dialog_id: number; result: number };
 
 export type StatePatch =
   | { kind: 'strip_updated'; strip: StripState }
@@ -394,7 +395,26 @@ export type ServerReliableMsg =
       slot: number;
       ok: boolean;
       error: string | null;
+    }
+  | {
+      type: 'dialog_prompt';
+      dialog_id: number;
+      caption: string;
+      text: string;
+      /** Win32 MessageBox button style (uType & 0x0F: 0=OK, 1=OKCancel, 3=YesNoCancel, 4=YesNo). */
+      style: number;
+    }
+  | {
+      type: 'dialog_dismiss';
+      dialog_id: number;
     };
+
+export interface HostDialogPrompt {
+  dialog_id: number;
+  caption: string;
+  text: string;
+  style: number;
+}
 
 export interface TransportMeta {
   port: number;
