@@ -11,6 +11,8 @@
  *   node capture.mjs --limit 20           # Capture first 20 plugins
  *   node capture.mjs --filter "H-Delay"   # Capture matching plugins
  *   node capture.mjs --skip-existing      # Skip PNGs already written
+ *   node capture.mjs --live               # Auto-discover all plugins in running LV1 & capture live state
+ *   node capture.mjs --live --all-slots   # Capture every populated LV1 slot without deduplicating
  */
 
 import fs from 'node:fs';
@@ -25,6 +27,7 @@ const WEB_DIR = path.join(REPO_ROOT, 'web');
 const VST_CAPTURES_DIR = path.join(REPO_ROOT, 'tools/vst-capture/captures');
 const WAVES_PLUGINS_DIR = 'C:/Program Files (x86)/Waves/Plug-Ins V17';
 const OUT_DIR = path.join(__dirname, 'captures');
+const OUT_DIR_LIVE = path.join(__dirname, 'captures-live');
 const DEV_PORT = 19465;
 const BASE_URL = `http://localhost:${DEV_PORT}`;
 
@@ -393,16 +396,308 @@ async function launchBrowser(debugPort) {
   throw new Error('Headless browser CDP endpoint failed to start.');
 }
 
+function buildVstLookupBySubComp(vstMap, pxml) {
+  const bySubComp = new Map();
+  const byCompactName = new Map();
+  const compact = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  for (const [vstName, info] of vstMap.entries()) {
+    if (/\s+(5\.0|5\.1|Stereo\/5\.0|Stereo\/5\.1|Mono\/5\.0|Mono\/5\.1)$/.test(vstName)) {
+      continue;
+    }
+    const mapped = resolveVstNameFromProcessXml(vstName, pxml);
+    const entry = { vstName, ...info, mapped };
+    if (mapped?.subComp) {
+      const scKey = mapped.subComp.toUpperCase();
+      if (!bySubComp.has(scKey)) bySubComp.set(scKey, entry);
+    }
+    const cName = compact(vstName);
+    if (!byCompactName.has(cName)) byCompactName.set(cName, entry);
+  }
+  return { bySubComp, byCompactName, compact };
+}
+
+function matchLiveSlotToVst(slotInfo, lookup) {
+  const sc = (slotInfo.subcomp || '').trim().toUpperCase();
+  if (sc && lookup.bySubComp.has(sc)) {
+    return { ...lookup.bySubComp.get(sc), exactSubComp: true };
+  }
+  const name = (slotInfo.pluginName || '').trim();
+  if (!name) return null;
+  const c = lookup.compact(name);
+  const isMonoSc = sc.length === 4 && sc.endsWith('M');
+  if (isMonoSc) {
+    if (lookup.byCompactName.has(`${c}mono`)) {
+      return { ...lookup.byCompactName.get(`${c}mono`), exactSubComp: false };
+    }
+    if (lookup.byCompactName.has(c)) {
+      return { ...lookup.byCompactName.get(c), exactSubComp: false };
+    }
+    // Fallback to stereo baseline only for same-size panels (caller checks sizeDeltaW/H)
+    if (lookup.byCompactName.has(`${c}stereo`)) {
+      return { ...lookup.byCompactName.get(`${c}stereo`), exactSubComp: false, channelFallback: 'mono_vs_stereo' };
+    }
+    return null;
+  }
+  if (lookup.byCompactName.has(c)) return { ...lookup.byCompactName.get(c), exactSubComp: false };
+  if (lookup.byCompactName.has(`${c}stereo`)) return { ...lookup.byCompactName.get(`${c}stereo`), exactSubComp: false };
+  if (lookup.byCompactName.has(`${c}mono`)) return { ...lookup.byCompactName.get(`${c}mono`), exactSubComp: false };
+  return null;
+}
+
+async function runLiveCapture({ cdp, vstMap, pxml, filterSub, limit, allSlots }) {
+  fs.mkdirSync(OUT_DIR_LIVE, { recursive: true });
+  const vstLookup = buildVstLookupBySubComp(vstMap, pxml);
+
+  console.log('Navigating to live LV1 auto-discovery harness (/?preview&live=1&bare=1)...');
+  await cdp.send('Page.navigate', { url: `${BASE_URL}/?preview&live=1&bare=1` });
+
+  // Wait for live LV1 connection & full-console rack scan
+  const scanDeadline = Date.now() + 25000;
+  let liveState = null;
+  while (Date.now() < scanDeadline) {
+    liveState = await cdp.evalJson(
+      `({ status: window.__YR_LIVE_STATUS || 'booting', slots: window.__YR_LIVE_SLOTS || [], error: window.__YR_LIVE_ERROR || '' })`,
+    );
+    if (liveState && (liveState.status === 'ready' || liveState.status === 'error')) break;
+    await sleep(200);
+  }
+
+  if (!liveState || liveState.status !== 'ready') {
+    throw new Error(
+      `Live LV1 discovery failed (status=${liveState?.status ?? 'timeout'}): ${liveState?.error || 'Could not connect to LV1 or scan rack slots'}`,
+    );
+  }
+
+  const allDiscovered = Array.isArray(liveState.slots) ? liveState.slots : [];
+  console.log(`\nDiscovered ${allDiscovered.length} populated rack slot(s) across running LV1.`);
+
+  if (allDiscovered.length === 0) {
+    console.log('No populated plugin rack slots found in the running LV1 session.');
+    return;
+  }
+
+  // Deduplicate by (subcomp || pluginName) preferring active (non-disabled, non-bypassed) slots
+  let targetSlots = allDiscovered;
+  if (!allSlots) {
+    const chosen = new Map();
+    for (const s of allDiscovered) {
+      const dedupKey = (s.subcomp || '').trim().toUpperCase() || s.pluginName.trim().toLowerCase();
+      const prev = chosen.get(dedupKey);
+      if (!prev) {
+        chosen.set(dedupKey, s);
+      } else {
+        const prevScore = (prev.disabled ? 2 : 0) + (prev.bypassed ? 1 : 0);
+        const curScore = (s.disabled ? 2 : 0) + (s.bypassed ? 1 : 0);
+        if (curScore < prevScore) chosen.set(dedupKey, s);
+      }
+    }
+    targetSlots = Array.from(chosen.values());
+  }
+
+  targetSlots = targetSlots
+    .filter((s) => {
+      if (!filterSub) return true;
+      const hay = `${s.pluginName} ${s.subcomp} ${s.trackLabel}`.toLowerCase();
+      return hay.includes(filterSub);
+    })
+    .slice(0, limit);
+
+  console.log(`Selected ${targetSlots.length} unique plugin slot(s) to capture:`);
+  for (const s of targetSlots) {
+    const flags = [s.bypassed ? 'BYP' : '', s.disabled ? 'DIS' : ''].filter(Boolean).join(',');
+    console.log(
+      `  - ${s.trackLabel} S${s.slot}: ${s.pluginName}${s.subcomp ? ` [${s.subcomp}]` : ''}${flags ? ` (${flags})` : ''}`,
+    );
+  }
+  console.log('');
+
+  const results = [];
+  let okCount = 0;
+  let notFoundCount = 0;
+  let emptyCount = 0;
+  let failCount = 0;
+
+  for (let idx = 0; idx < targetSlots.length; idx++) {
+    const s = targetSlots[idx];
+    const vstMatch = matchLiveSlotToVst(s, vstLookup);
+    const scUpper = (s.subcomp || '').trim().toUpperCase();
+    const stemBase =
+      vstMatch && vstMatch.exactSubComp
+        ? vstMatch.stem
+        : sanitizeFilename(`${vstMatch ? vstMatch.stem : s.pluginName}${scUpper ? `_${scUpper}` : ''}`);
+    const safeStem = allSlots
+      ? `${stemBase}_t${s.track.track_type}_${s.track.index}_s${s.slot}`
+      : stemBase;
+    const outPng = path.join(OUT_DIR_LIVE, `${safeStem}.png`);
+    const slotTag = `${s.trackLabel} S${s.slot}`;
+
+    const t0 = Date.now();
+    try {
+      const token = await cdp.evalJson(
+        `window.__YR_SET_LIVE_SLOT(${s.track.track_type}, ${s.track.index}, ${s.slot})`,
+      );
+
+      let readyPayload = null;
+      const deadline = Date.now() + 18000;
+      while (Date.now() < deadline) {
+        readyPayload = await cdp.evalJson(
+          `window.__YR_PREVIEW_READY && window.__YR_PREVIEW_READY.token === ${token} ? window.__YR_PREVIEW_READY : null`,
+        );
+        if (readyPayload) break;
+        await sleep(50);
+      }
+
+      if (!readyPayload) {
+        failCount++;
+        console.log(`[timeout] (${idx + 1}/${targetSlots.length}) ${slotTag} | ${s.pluginName}`);
+        results.push({ slot: s, label: s.pluginName, status: 'timeout' });
+        continue;
+      }
+
+      if (readyPayload.status === 'not_found') {
+        notFoundCount++;
+        console.log(`[not_found] (${idx + 1}/${targetSlots.length}) ${slotTag} | ${s.pluginName} [${s.subcomp}]`);
+        results.push({ slot: s, label: s.pluginName, ...readyPayload });
+        continue;
+      }
+
+      if (readyPayload.status !== 'ok' || readyPayload.width <= 0 || readyPayload.height <= 0) {
+        emptyCount++;
+        console.log(
+          `[${readyPayload.status}] (${idx + 1}/${targetSlots.length}) ${slotTag} | ${s.pluginName}: ${readyPayload.error || ''}`,
+        );
+        results.push({ slot: s, label: s.pluginName, ...readyPayload });
+        continue;
+      }
+
+      const clipW = Math.max(1, Math.round(readyPayload.width));
+      const clipH = Math.max(1, Math.round(readyPayload.height));
+      if (clipW > 1600 || clipH > 1200) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: Math.max(1600, clipW + 32),
+          height: Math.max(1200, clipH + 32),
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+      }
+
+      const shot = await cdp.send('Page.captureScreenshot', {
+        format: 'png',
+        clip: { x: 0, y: 0, width: clipW, height: clipH, scale: 1 },
+      });
+      const webBuf = Buffer.from(shot.data, 'base64');
+      fs.writeFileSync(outPng, webBuf);
+
+      const rawDiff = vstMatch?.pngPath ? comparePngs(webBuf, fs.readFileSync(vstMatch.pngPath)) : null;
+      // Ignore bogus MAE when a Mono live slot fell back to a differently-sized Stereo VST3 baseline
+      const isChannelWidthMismatch =
+        Boolean(vstMatch?.channelFallback && rawDiff && (Math.abs(rawDiff.sizeDeltaW) > 12 || Math.abs(rawDiff.sizeDeltaH) > 12));
+      const diff = isChannelWidthMismatch ? null : rawDiff;
+      const offlinePng = vstMatch ? path.join(OUT_DIR, `${vstMatch.stem}.png`) : null;
+      const offlineDiff =
+        vstMatch?.pngPath && offlinePng && fs.existsSync(offlinePng)
+          ? comparePngs(fs.readFileSync(offlinePng), fs.readFileSync(vstMatch.pngPath))
+          : null;
+
+      okCount++;
+      const dt = Date.now() - t0;
+      const maeDelta =
+        diff && offlineDiff ? Number((diff.mae - offlineDiff.mae).toFixed(2)) : null;
+      const diffStr = diff
+        ? ` | liveMAE=${diff.mae} diff=${diff.diffPct}% dSize=(${diff.sizeDeltaW},${diff.sizeDeltaH})${
+            offlineDiff ? ` (offlineMAE=${offlineDiff.mae}, delta=${maeDelta >= 0 ? '+' : ''}${maeDelta})` : ''
+          }`
+        : isChannelWidthMismatch
+          ? ' | (mono slot, no mono VST3 baseline)'
+          : ' | (no VST3 baseline)';
+      const liveMetaStr = ` params=${readyPayload.liveParamCount ?? 0} disabled=${readyPayload.liveDisabledCount ?? 0}`;
+      console.log(
+        `[ok] (${idx + 1}/${targetSlots.length}) ${slotTag} | ${s.pluginName} -> ${readyPayload.bundle}[${readyPayload.subComp}] ${clipW}x${clipH}${diffStr}${liveMetaStr} (${dt}ms)`,
+      );
+      results.push({
+        slot: s,
+        label: vstMatch ? vstMatch.vstName : s.pluginName,
+        safeStem,
+        outPng,
+        vstName: vstMatch?.vstName ?? null,
+        ...readyPayload,
+        diff,
+        offlineDiff,
+        maeDelta,
+      });
+    } catch (err) {
+      failCount++;
+      console.log(`[err] (${idx + 1}/${targetSlots.length}) ${slotTag} | ${s.pluginName}: ${err.message}`);
+      results.push({ slot: s, label: s.pluginName, status: 'error', error: err.message });
+    }
+  }
+
+  const withDiff = results.filter((r) => r.diff).sort((a, b) => b.diff.mae - a.diff.mae);
+  const summary = {
+    mode: 'live',
+    generatedAt: new Date().toISOString(),
+    totalDiscovered: allDiscovered.length,
+    totalQueued: targetSlots.length,
+    okCount,
+    emptyCount,
+    notFoundCount,
+    failCount,
+    comparedWithVst: withDiff.length,
+    avgMae:
+      withDiff.length > 0
+        ? Number((withDiff.reduce((s, r) => s + r.diff.mae, 0) / withDiff.length).toFixed(2))
+        : null,
+    medianMae:
+      withDiff.length > 0 ? withDiff[Math.floor(withDiff.length / 2)].diff.mae : null,
+    results,
+  };
+
+  fs.writeFileSync(path.join(__dirname, 'report-live.json'), JSON.stringify(summary, null, 2));
+
+  const mdLines = [
+    `# Live LV1 Web vs VST3 Visual Capture Report`,
+    ``,
+    `- Discovered slots: **${allDiscovered.length}** | Captured: **${targetSlots.length}** | OK: **${okCount}** | Empty: **${emptyCount}** | Not found: **${notFoundCount}** | Failed: **${failCount}**`,
+    `- Paired with VST3 ground-truth: **${withDiff.length}** | Live Avg MAE: **${summary.avgMae}** | Live Median MAE: **${summary.medianMae}**`,
+    ``,
+    `| Track Slot | Plugin | Bundle [SubComp] | Size | Live MAE | Offline MAE | Delta | Disabled | Params |`,
+    `| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |`,
+    ...results.map((r) => {
+      const slotStr = `${r.slot.trackLabel} S${r.slot.slot}`;
+      const sizeStr = r.width && r.height ? `${r.width}x${r.height}` : '-';
+      const liveMae = r.diff ? String(r.diff.mae) : '-';
+      const offMae = r.offlineDiff ? String(r.offlineDiff.mae) : '-';
+      const dStr =
+        r.maeDelta !== null && r.maeDelta !== undefined
+          ? `${r.maeDelta >= 0 ? '+' : ''}${r.maeDelta}`
+          : '-';
+      return `| ${slotStr} | ${r.label} | ${r.bundle ?? ''} [${r.subComp ?? ''}] | ${sizeStr} | ${liveMae} | ${offMae} | ${dStr} | ${r.liveDisabledCount ?? 0} | ${r.liveParamCount ?? 0} |`;
+    }),
+  ];
+  fs.writeFileSync(path.join(__dirname, 'report-live.md'), mdLines.join('\n') + '\n');
+
+  console.log(
+    `\nLive capture done: ${okCount} OK, ${emptyCount} empty, ${notFoundCount} not_found, ${failCount} failed. Paired=${withDiff.length}, liveAvgMAE=${summary.avgMae}, liveMedianMAE=${summary.medianMae}.`,
+  );
+  console.log(`Live PNGs written to ${OUT_DIR_LIVE}`);
+  console.log(`Live report written to ${path.join(__dirname, 'report-live.md')}`);
+}
+
 async function main() {
   const args = process.argv.slice(2);
   let vstOnly = false;
   let skipExisting = false;
+  let liveMode = false;
+  let allSlots = false;
   let filterSub = '';
   let limit = Infinity;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--vst-only') vstOnly = true;
     else if (args[i] === '--skip-existing') skipExisting = true;
+    else if (args[i] === '--live') liveMode = true;
+    else if (args[i] === '--all-slots') allSlots = true;
     else if (args[i] === '--filter') filterSub = (args[++i] || '').toLowerCase();
     else if (args[i] === '--limit') limit = Number(args[++i] || Infinity);
   }
@@ -458,10 +753,15 @@ async function main() {
       mobile: false,
     });
 
+    const pxml = buildProcessXmlIndex();
+    if (liveMode) {
+      await runLiveCapture({ cdp, vstMap, pxml, filterSub, limit, allSlots });
+      return;
+    }
+
     // Build capture job list:
     // 1) All VST3 ground-truth captures (primary 1:1 diff pairs, deduplicated by Stereo/Mono)
     // 2) Plus any remaining installed GUIXML plugin bundles not covered by VST3 list
-    const pxml = buildProcessXmlIndex();
     const jobs = [];
     const seenBundles = new Set();
 

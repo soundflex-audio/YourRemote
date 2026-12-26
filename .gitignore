@@ -9,3 +9,6 @@ tools/web-capture/captures/
 tools/web-capture/.edge-profile/
 tools/web-capture/report.json
 tools/web-capture/report.md
+tools/web-capture/captures-live/
+tools/web-capture/report-live.json
+tools/web-capture/report-live.md
