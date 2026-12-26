@@ -737,7 +737,23 @@ export const ToggleWidget: GuiWidgetComponent = ({
             : 0;
       binding.setValue(bindKey, nextNorm);
     } else {
-      const multiSteps = hostSteps > 2 ? hostSteps : paramSteps > 2 ? paramSteps : frameCount;
+      const clickHostOpts = binding.getParamOptions?.(bindKey);
+      const clickHostSteps =
+        clickHostOpts && clickHostOpts.length > 0
+          ? clickHostOpts.length
+          : (binding.getStepCount?.(bindKey) ?? 0);
+      const clickParamSteps =
+        param && param.scaleType.toLowerCase() === 'toggle' && param.max > param.min
+          ? Math.round(param.max - param.min) + 1
+          : 0;
+      const multiSteps =
+        clickHostSteps > 1
+          ? clickHostSteps
+          : clickParamSteps > 1
+            ? clickParamSteps
+            : bmpBindKey === bindKey
+              ? frameCount
+              : 2;
       if (multiSteps > 2) {
         const curIdx = Math.max(
           0,

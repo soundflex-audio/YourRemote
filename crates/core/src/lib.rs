@@ -538,6 +538,9 @@ pub struct WmsdPluginParamsSnapshot {
     pub params: Vec<PluginParamEntry>,
     pub disabled_params: Vec<String>,
     pub param_sub_seq: BTreeMap<String, i16>,
+    /// Live normalized (`0.0..=1.0`) `cALGORITHM::GetParamState` values keyed by `ParamXML` name,
+    /// exposing non-automatable / `DisplayOnly` params (e.g. `PARAM_FILTER_MODE_DISPLAY`).
+    pub param_alg_states: BTreeMap<String, f64>,
 }
 
 /// One native plugin preset entry reported by LV1 (`Factory` or `User` section).
@@ -730,14 +733,15 @@ pub trait MixerBackend: Send + Sync + 'static {
         Ok(PluginPresetState::default())
     }
 
-    /// Query currently disabled `ParamXML` parameter names and active `CRotationKnob`
-    /// `SubSequence` indices (`sCONTROL_PARAM::GetGraph`) from a live Waves plugin's `cALGORITHM`.
+    /// Query currently disabled `ParamXML` parameter names, active `CRotationKnob`
+    /// `SubSequence` indices (`sCONTROL_PARAM::GetGraph`), and live normalized `cALGORITHM`
+    /// parameter states (`GetParamState / 1000.0`) from a live Waves plugin.
     fn wmsd_get_plugin_disabled_params(
         &self,
         _track: TrackId,
         _slot: u8,
-    ) -> Result<(bool, Vec<String>, BTreeMap<String, i16>), String> {
-        Ok((false, Vec::new(), BTreeMap::new()))
+    ) -> Result<(bool, Vec<String>, BTreeMap<String, i16>, BTreeMap<String, f64>), String> {
+        Ok((false, Vec::new(), BTreeMap::new(), BTreeMap::new()))
     }
 
     /// Execute a native LV1 plugin preset load, Setup A/B switch, or CopySetup action.
@@ -968,6 +972,8 @@ pub enum ServerReliableMsg {
         disabled_params: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         param_sub_seq: BTreeMap<String, i16>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        param_alg_states: BTreeMap<String, f64>,
     },
     WmsdPluginDisabledParams {
         req_id: u32,
@@ -977,6 +983,8 @@ pub enum ServerReliableMsg {
         disabled_params: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         param_sub_seq: BTreeMap<String, i16>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        param_alg_states: BTreeMap<String, f64>,
     },
     WmsdPluginPresets {
         req_id: u32,
@@ -2308,6 +2316,7 @@ impl MixerStore {
             params,
             disabled_params: Vec::new(),
             param_sub_seq: BTreeMap::new(),
+            param_alg_states: BTreeMap::new(),
         })
     }
 

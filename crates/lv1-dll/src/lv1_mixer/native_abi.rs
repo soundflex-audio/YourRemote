@@ -97,6 +97,14 @@ fn safe_read_i16(addr: usize) -> Option<i16> {
 }
 
 #[inline]
+fn safe_read_f64(addr: usize) -> Option<f64> {
+    if addr < 0x10000 || !win_safe::is_readable(addr as *const u8, std::mem::size_of::<f64>()) {
+        return None;
+    }
+    Some(unsafe { std::ptr::read_unaligned(addr as *const f64) })
+}
+
+#[inline]
 fn safe_read_u8(addr: usize) -> Option<u8> {
     if addr < 0x10000 || !win_safe::is_readable(addr as *const u8, 1) {
         return None;
@@ -435,11 +443,11 @@ fn read_graph_sub_seq(param_ptr: usize, active_setup: u32) -> Option<i16> {
 
 pub(super) fn read_plugin_disabled_params(
     plugin_inst: usize,
-) -> (bool, Vec<String>, BTreeMap<String, i16>) {
+) -> (bool, Vec<String>, BTreeMap<String, i16>, BTreeMap<String, f64>) {
     const PARAM_STRIDE: usize = 1536;
 
     let Some(proxy) = resolve_plugin_proxy(plugin_inst) else {
-        return (false, Vec::new(), BTreeMap::new());
+        return (false, Vec::new(), BTreeMap::new(), BTreeMap::new());
     };
     let handle = if let Some(fn_ptr) = safe_vtable_fn(proxy, 0x438) {
         let fn_get_handle: unsafe extern "C" fn(*mut c_void) -> usize =
@@ -448,15 +456,15 @@ pub(super) fn read_plugin_disabled_params(
     } else {
         match safe_read_usize(proxy.saturating_add(1000)) {
             Some(h) => h,
-            None => return (false, Vec::new(), BTreeMap::new()),
+            None => return (false, Vec::new(), BTreeMap::new(), BTreeMap::new()),
         }
     };
     if handle < 0x10000 {
-        return (false, Vec::new(), BTreeMap::new());
+        return (false, Vec::new(), BTreeMap::new(), BTreeMap::new());
     }
 
     let Some((alg, mut table)) = resolve_alg_from_handle(handle) else {
-        return (false, Vec::new(), BTreeMap::new());
+        return (false, Vec::new(), BTreeMap::new(), BTreeMap::new());
     };
 
     // Check whether any parameter has a pending display update (`*(param + 840) >= 1`).
@@ -483,26 +491,34 @@ pub(super) fn read_plugin_disabled_params(
     }
 
     let dis_off = 0x498 + (table.active_setup as usize) * 4;
+    // `sCONTROL_PARAM` state layout:
+    // normalized 0.0..=1000.0 state sits at `param_ptr + 160 + active_setup * 8`.
+    let state_off = 160 + (table.active_setup as usize) * 8;
     let mut disabled = Vec::new();
     let mut sub_seq = BTreeMap::new();
+    let mut alg_states = BTreeMap::new();
     for i in 0..table.count {
         let p = table.begin + i * PARAM_STRIDE;
         let Some(mode) = safe_read_u32(p + dis_off) else {
             break;
         };
         let sub_val = read_graph_sub_seq(p, table.active_setup).filter(|&v| v > 0);
-        if mode != 0 || sub_val.is_some() {
-            if let Some(name) = read_wc_fixed_string_ascii(p + 8) {
-                if mode != 0 {
-                    disabled.push(name.clone());
-                }
-                if let Some(v) = sub_val {
-                    sub_seq.insert(name, v);
-                }
+        let state_norm = safe_read_f64(p + state_off)
+            .filter(|v| v.is_finite() && *v >= -0.01 && *v <= 1000.01)
+            .map(|v| (v / 1000.0).clamp(0.0, 1.0));
+        if let Some(name) = read_wc_fixed_string_ascii(p + 8) {
+            if mode != 0 {
+                disabled.push(name.clone());
+            }
+            if let Some(v) = sub_val {
+                sub_seq.insert(name.clone(), v);
+            }
+            if let Some(st) = state_norm {
+                alg_states.insert(name, st);
             }
         }
     }
-    (true, disabled, sub_seq)
+    (true, disabled, sub_seq, alg_states)
 }
 
 fn read_plugin_active_setup(plugin_inst: usize) -> String {

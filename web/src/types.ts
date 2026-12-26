@@ -344,6 +344,7 @@ export type ServerReliableMsg =
       params: PluginParamEntry[];
       disabled_params?: string[];
       param_sub_seq?: Record<string, number>;
+      param_alg_states?: Record<string, number>;
     }
   | {
       type: 'wmsd_plugin_disabled_params';
@@ -353,6 +354,7 @@ export type ServerReliableMsg =
       supported: boolean;
       disabled_params: string[];
       param_sub_seq?: Record<string, number>;
+      param_alg_states?: Record<string, number>;
     }
   | {
       type: 'wmsd_plugin_presets';

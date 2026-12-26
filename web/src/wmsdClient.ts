@@ -186,6 +186,7 @@ export class WmsdClientStore {
   private readonly pluginParams = new Map<string, CachedPluginParams>();
   private readonly pluginDisabledParams = new Map<string, Set<string>>();
   private readonly pluginParamSubSeq = new Map<string, Map<string, number>>();
+  private readonly pluginParamAlgStates = new Map<string, Map<string, number>>();
   private readonly disabledRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Learned numeric format (suffix + decimals) per continuous WMSD key */
   private readonly displayFormats = new Map<string, GuiDisplayFormat>();
@@ -290,6 +291,10 @@ export class WmsdClientStore {
 
   getCachedParamSubSeq(track: TrackId, slot: number): ReadonlyMap<string, number> | undefined {
     return this.pluginParamSubSeq.get(pluginSlotKey(track, slot));
+  }
+
+  getCachedParamAlgStates(track: TrackId, slot: number): ReadonlyMap<string, number> | undefined {
+    return this.pluginParamAlgStates.get(pluginSlotKey(track, slot));
   }
 
   getPluginDisabledParams(track: TrackId, slot: number): Promise<string[]> {
@@ -533,6 +538,7 @@ export class WmsdClientStore {
     this.pluginParams.delete(sk);
     this.pluginDisabledParams.delete(sk);
     this.pluginParamSubSeq.delete(sk);
+    this.pluginParamAlgStates.delete(sk);
     const metaItems: WmsdQueryItem[] = [0, 1, 3, 4, 6].map((cid) => ({
       tt: track.track_type,
       track: track.index,
@@ -1088,6 +1094,9 @@ export class WmsdClientStore {
         const subSeqMap = new Map<string, number>(
           Object.entries(msg.param_sub_seq ?? {}),
         );
+        const algStatesMap = new Map<string, number>(
+          Object.entries(msg.param_alg_states ?? {}),
+        );
         const slotKey = pluginSlotKey(msg.track, msg.slot);
         const snap: CachedPluginParams = {
           track: msg.track,
@@ -1102,6 +1111,7 @@ export class WmsdClientStore {
         this.pluginParams.set(slotKey, snap);
         this.pluginDisabledParams.set(slotKey, disabledSet);
         this.pluginParamSubSeq.set(slotKey, subSeqMap);
+        this.pluginParamAlgStates.set(slotKey, algStatesMap);
         for (const param of msg.params) {
           const addr: WmsdNormalizedAddr = {
             tt: msg.track.track_type,
@@ -1160,8 +1170,26 @@ export class WmsdClientStore {
               }
             }
           }
+          const nextAlgStates = new Map<string, number>(
+            Object.entries(msg.param_alg_states ?? {}),
+          );
+          const prevAlgStates = this.pluginParamAlgStates.get(slotKey);
+          if (!changed) {
+            if (!prevAlgStates || prevAlgStates.size !== nextAlgStates.size) {
+              changed = true;
+            } else {
+              for (const [k, v] of nextAlgStates) {
+                const pv = prevAlgStates.get(k);
+                if (pv === undefined || Math.abs(pv - v) > 1e-4) {
+                  changed = true;
+                  break;
+                }
+              }
+            }
+          }
           this.pluginDisabledParams.set(slotKey, nextSet);
           this.pluginParamSubSeq.set(slotKey, nextSubSeq);
+          this.pluginParamAlgStates.set(slotKey, nextAlgStates);
           const cached = this.pluginParams.get(slotKey);
           if (cached) {
             cached.disabledParams = nextSet;
@@ -1521,14 +1549,34 @@ export function createPluginGuiTreeBinding(
     cid: 11,
   });
 
+  const algStates = store.getCachedParamAlgStates(track, slot);
+  const resolveAlgState = (name: string): number | undefined => {
+    if (!algStates || algStates.size === 0) return undefined;
+    const direct = algStates.get(name);
+    if (direct !== undefined) return direct;
+    const trimmed = name.trim();
+    if (trimmed !== name) {
+      const td = algStates.get(trimmed);
+      if (td !== undefined) return td;
+    }
+    const low = trimmed.toLowerCase();
+    for (const [k, v] of algStates) {
+      if (k.toLowerCase() === low) return v;
+    }
+    return undefined;
+  };
+
   return {
     hasParam(name: string): boolean {
-      return Boolean(resolveParam(name));
+      return Boolean(resolveParam(name)) || resolveAlgState(name) !== undefined;
     },
 
     getValue(name: string): number {
       const p = resolveParam(name);
-      if (!p) return 0;
+      if (!p) {
+        const algVal = resolveAlgState(name);
+        return algVal !== undefined ? clamp01(algVal) : 0;
+      }
       const cached = store.getCachedValue(paramAddr(p));
       const raw = cached?.ok ? cached.value : p.value;
       if (p.options && p.options.length > 1) {

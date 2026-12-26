@@ -92,7 +92,9 @@ enum PendingWmsdReq {
     GetPluginDisabledParams {
         track: TrackId,
         slot: u8,
-        reply: mpsc::SyncSender<Result<(bool, Vec<String>, BTreeMap<String, i16>), String>>,
+        reply: mpsc::SyncSender<
+            Result<(bool, Vec<String>, BTreeMap<String, i16>, BTreeMap<String, f64>), String>,
+        >,
     },
     PluginPresetAction {
         track: TrackId,
@@ -547,7 +549,7 @@ impl Lv1Bridge {
                 PendingWmsdReq::GetPluginDisabledParams { track, slot, reply } => {
                     let res = resolve_plugin_instance(core, track, slot)
                         .map(read_plugin_disabled_params)
-                        .unwrap_or((false, Vec::new(), BTreeMap::new()));
+                        .unwrap_or((false, Vec::new(), BTreeMap::new(), BTreeMap::new()));
                     let _ = reply.send(Ok(res));
                 }
                 PendingWmsdReq::PluginPresetAction {
@@ -2133,7 +2135,7 @@ impl MixerBackend for Lv1Bridge {
         &self,
         track: TrackId,
         slot: u8,
-    ) -> Result<(bool, Vec<String>, BTreeMap<String, i16>), String> {
+    ) -> Result<(bool, Vec<String>, BTreeMap<String, i16>, BTreeMap<String, f64>), String> {
         if slot >= 8 {
             return Err(format!("invalid plugin rack slot {slot}"));
         }
@@ -2469,11 +2471,11 @@ fn exec_wmsd_enum_plugin_params(
         });
     }
 
-    let (dis_supported, disabled_params, param_sub_seq) = plugin_inst
+    let (dis_supported, disabled_params, param_sub_seq, param_alg_states) = plugin_inst
         .map(read_plugin_disabled_params)
-        .unwrap_or((false, Vec::new(), BTreeMap::new()));
+        .unwrap_or((false, Vec::new(), BTreeMap::new(), BTreeMap::new()));
     crate::log_line(&format!(
-        "Plugin params enum: {} ({}) track={}:{} slot={} params={} disabled_supported={} disabled_count={} subseq_count={}",
+        "Plugin params enum: {} ({}) track={}:{} slot={} params={} disabled_supported={} disabled_count={} subseq_count={} alg_states={}",
         plugin_name,
         subcomp,
         track.track_type,
@@ -2482,7 +2484,8 @@ fn exec_wmsd_enum_plugin_params(
         params.len(),
         dis_supported,
         disabled_params.len(),
-        param_sub_seq.len()
+        param_sub_seq.len(),
+        param_alg_states.len()
     ));
 
     Ok(WmsdPluginParamsSnapshot {
@@ -2491,6 +2494,7 @@ fn exec_wmsd_enum_plugin_params(
         params,
         disabled_params,
         param_sub_seq,
+        param_alg_states,
     })
 }
 

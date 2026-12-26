@@ -52,6 +52,16 @@ export const AutoGuiTreePanel: React.FC<AutoGuiTreePanelProps> = ({
     setViewSize({ w: 0, h: 0 });
   }, [effectiveName, effectiveSubcomp, track.track_type, track.index, slot]);
 
+  // Periodically refresh cALGORITHM DisplayOnly states & disabled flags (e.g. Feedback Hunter
+  // SETUP -> STOP -> SHOW and TRACT Measure RUN TEST -> STOP transitions) while panel is open.
+  useEffect(() => {
+    if (!store || paramsOverride) return;
+    const id = window.setInterval(() => {
+      store.getPluginDisabledParams(track, slot).catch(() => {});
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [store, paramsOverride, track.track_type, track.index, slot]);
+
   const bundleEntry = useMemo(() => {
     void zipVersion;
     return findPluginBundleByName(effectiveName, effectiveSubcomp);

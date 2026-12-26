@@ -226,6 +226,7 @@ impl AppState {
                     params: snap.params,
                     disabled_params: snap.disabled_params,
                     param_sub_seq: snap.param_sub_seq,
+                    param_alg_states: snap.param_alg_states,
                 }]
             }
             ClientReliableMsg::WmsdGetPluginDisabledParams {
@@ -234,14 +235,19 @@ impl AppState {
                 slot,
             } => {
                 let backend = Arc::clone(&self.backend);
-                let (supported, disabled_params, param_sub_seq) =
+                let (supported, disabled_params, param_sub_seq, param_alg_states) =
                     tokio::task::spawn_blocking(move || {
                         backend.wmsd_get_plugin_disabled_params(track, slot)
                     })
                     .await
                     .ok()
                     .and_then(|r| r.ok())
-                    .unwrap_or((false, Vec::new(), std::collections::BTreeMap::new()));
+                    .unwrap_or((
+                        false,
+                        Vec::new(),
+                        std::collections::BTreeMap::new(),
+                        std::collections::BTreeMap::new(),
+                    ));
                 vec![ServerReliableMsg::WmsdPluginDisabledParams {
                     req_id,
                     track,
@@ -249,6 +255,7 @@ impl AppState {
                     supported,
                     disabled_params,
                     param_sub_seq,
+                    param_alg_states,
                 }]
             }
             ClientReliableMsg::WmsdGetPluginPresets {
