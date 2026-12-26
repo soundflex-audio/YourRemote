@@ -97,6 +97,73 @@ pub struct InternalRoute {
     pub tap_point: Option<u8>,
 }
 
+/// One hardware input or output channel on a SoundGrid I/O box or Driver/DAW.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchChannelInfo {
+    pub index: u16,
+    pub short_name: String,
+    pub friendly_name: String,
+}
+
+/// Device gender in SoundGrid inventory (`io` = I/O box, `driver` = SG Driver / DAW).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchDeviceGender {
+    Io,
+    Driver,
+}
+
+impl Default for PatchDeviceGender {
+    fn default() -> Self {
+        Self::Io
+    }
+}
+
+/// One assigned SoundGrid I/O device or Driver/DAW exposed to the Patch matrix.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchDeviceInfo {
+    pub gender: PatchDeviceGender,
+    pub assign_idx: i32,
+    pub mac: String,
+    pub name: String,
+    pub model: String,
+    pub online: bool,
+    #[serde(default)]
+    pub in_channels: Vec<PatchChannelInfo>,
+    #[serde(default)]
+    pub out_channels: Vec<PatchChannelInfo>,
+}
+
+/// Unified 36-byte LV1 `WSMixerEndpoint` representation used across all 6 Patch views.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PatchEndpoint {
+    pub track_type: i32,
+    pub track_idx: i32,
+    pub group: i32,
+    pub sec_type: i32,
+    pub sec_idx: i32,
+    pub cid: i32,
+    pub extra: i32,
+}
+
+/// One active 97-byte LV1 `WSMixerAssignment` (`src -> dst`) with status flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PatchAssignment {
+    pub src: PatchEndpoint,
+    pub dst: PatchEndpoint,
+    #[serde(default)]
+    pub flags: u32,
+}
+
+/// Full live Patch state (assigned I/O devices + all active assignments across 6 views).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchSnapshot {
+    #[serde(default)]
+    pub devices: Vec<PatchDeviceInfo>,
+    #[serde(default)]
+    pub assignments: Vec<PatchAssignment>,
+}
+
 /// One scene entry from LV1's session scene list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SceneInfo {
@@ -406,13 +473,19 @@ pub enum MixerOp {
     SetSendLevel { track: TrackId, aux_index: u16, db: f32 },
     SetSendPan { track: TrackId, aux_index: u16, pan: f32 },
     SetInternalRoute { src: TrackId, dst: TrackId, assigned: bool },
+    ApplyPatchChanges {
+        #[serde(default)]
+        unassign: Vec<PatchAssignment>,
+        #[serde(default)]
+        assign: Vec<PatchAssignment>,
+    },
     SetMatrixInputBypass { track: TrackId, slot: u8, bypass: bool },
     SetMatrixInputGain { track: TrackId, slot: u8, db: f32 },
 }
 
 impl MixerOp {
     pub fn track(&self) -> Option<TrackId> {
-        match *self {
+        match self {
             MixerOp::SetFader { track, .. }
             | MixerOp::SetMute { track, .. }
             | MixerOp::SetSolo { track, .. }
@@ -430,7 +503,7 @@ impl MixerOp {
             | MixerOp::SetSendLevel { track, .. }
             | MixerOp::SetSendPan { track, .. }
             | MixerOp::SetMatrixInputBypass { track, .. }
-            | MixerOp::SetMatrixInputGain { track, .. } => Some(track),
+            | MixerOp::SetMatrixInputGain { track, .. } => Some(*track),
             MixerOp::SetMuteGroup { .. }
             | MixerOp::ClearAllSolos
             | MixerOp::SetTalk { .. }
@@ -438,7 +511,8 @@ impl MixerOp {
             | MixerOp::SetMuteAll { .. }
             | MixerOp::RecallScene { .. }
             | MixerOp::StoreScene
-            | MixerOp::SetInternalRoute { .. } => None,
+            | MixerOp::SetInternalRoute { .. }
+            | MixerOp::ApplyPatchChanges { .. } => None,
         }
     }
 }
@@ -993,6 +1067,7 @@ pub enum StatePatch {
     SpillGroupsUpdated { spill_groups: Vec<SpillGroup> },
     AuxBusesUpdated { aux_buses: Vec<AuxBusInfo> },
     RoutesUpdated { routes: Vec<InternalRoute> },
+    PatchUpdated { patch: PatchSnapshot },
 }
 
 /// Server -> Client reliable JSON message.
@@ -1022,6 +1097,8 @@ pub enum ServerReliableMsg {
         aux_buses: Vec<AuxBusInfo>,
         #[serde(default)]
         routes: Vec<InternalRoute>,
+        #[serde(default)]
+        patch: PatchSnapshot,
     },
     Delta {
         rev: u64,
@@ -1499,6 +1576,7 @@ pub struct StoreSnapshot {
     pub spill_groups: Vec<SpillGroup>,
     pub aux_buses: Vec<AuxBusInfo>,
     pub routes: Vec<InternalRoute>,
+    pub patch: PatchSnapshot,
 }
 
 struct StoreInner {
@@ -1511,6 +1589,7 @@ struct StoreInner {
     spill_groups: Vec<SpillGroup>,
     aux_buses: Vec<AuxBusInfo>,
     routes: BTreeSet<InternalRoute>,
+    patch: PatchSnapshot,
     meters: BTreeMap<TrackId, MeterSample>,
     ext_meters: BTreeMap<TrackId, MeterExtSample>,
     wmsd_values: BTreeMap<(WmsdAddr, i32), (f64, String)>,
@@ -1557,6 +1636,7 @@ impl MixerStore {
                 spill_groups: Vec::new(),
                 aux_buses: Vec::new(),
                 routes: BTreeSet::new(),
+                patch: PatchSnapshot::default(),
                 meters: BTreeMap::new(),
                 ext_meters: BTreeMap::new(),
                 wmsd_values: BTreeMap::new(),
@@ -1679,6 +1759,7 @@ impl MixerStore {
             spill_groups: g.spill_groups.clone(),
             aux_buses: g.aux_buses.clone(),
             routes: g.routes.iter().copied().collect(),
+            patch: g.patch.clone(),
         }
     }
 
@@ -1704,6 +1785,24 @@ impl MixerStore {
         g.aux_buses = aux_buses.clone();
         g.rev += 1;
         Some((g.rev, aux_buses))
+    }
+
+    pub fn patch(&self) -> PatchSnapshot {
+        self.inner
+            .read()
+            .expect("mixer store poisoned")
+            .patch
+            .clone()
+    }
+
+    pub fn set_patch(&self, patch: PatchSnapshot) -> Option<(u64, PatchSnapshot)> {
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        if g.patch == patch {
+            return None;
+        }
+        g.patch = patch.clone();
+        g.rev += 1;
+        Some((g.rev, patch))
     }
 
     pub fn set_routes(
@@ -1901,6 +2000,32 @@ impl MixerStore {
                     }],
                 ));
             }
+            MixerOp::ApplyPatchChanges { unassign, assign } => {
+                for rm in unassign {
+                    g.patch
+                        .assignments
+                        .retain(|a| !(a.src == rm.src && a.dst == rm.dst));
+                }
+                for add in assign {
+                    if let Some(existing) = g
+                        .patch
+                        .assignments
+                        .iter_mut()
+                        .find(|a| a.src == add.src && a.dst == add.dst)
+                    {
+                        existing.flags = add.flags;
+                    } else {
+                        g.patch.assignments.push(*add);
+                    }
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::PatchUpdated {
+                        patch: g.patch.clone(),
+                    }],
+                ));
+            }
             &MixerOp::SetInternalRoute { src, dst, assigned } => {
                 if assigned {
                     if !g.routes.iter().any(|r| r.src == src && r.dst == dst) {
@@ -2073,7 +2198,8 @@ impl MixerStore {
             | MixerOp::SetMuteAll { .. }
             | MixerOp::RecallScene { .. }
             | MixerOp::StoreScene
-            | MixerOp::SetInternalRoute { .. } => unreachable!(),
+            | MixerOp::SetInternalRoute { .. }
+            | MixerOp::ApplyPatchChanges { .. } => unreachable!(),
         }
         let updated = strip.clone();
         g.rev += 1;

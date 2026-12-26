@@ -92,6 +92,7 @@ impl AppState {
             spill_groups: snap.spill_groups,
             aux_buses: snap.aux_buses,
             routes: snap.routes,
+            patch: snap.patch,
         }
     }
 

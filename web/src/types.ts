@@ -182,6 +182,46 @@ export interface SpillGroup {
   members: TrackId[];
 }
 
+export interface PatchChannelInfo {
+  index: number;
+  short_name: string;
+  friendly_name: string;
+}
+
+export type PatchDeviceGender = 'io' | 'driver';
+
+export interface PatchDeviceInfo {
+  gender: PatchDeviceGender;
+  assign_idx: number;
+  mac: string;
+  name: string;
+  model: string;
+  online: boolean;
+  in_channels: PatchChannelInfo[];
+  out_channels: PatchChannelInfo[];
+}
+
+export interface PatchEndpoint {
+  track_type: number;
+  track_idx: number;
+  group: number;
+  sec_type: number;
+  sec_idx: number;
+  cid: number;
+  extra: number;
+}
+
+export interface PatchAssignment {
+  src: PatchEndpoint;
+  dst: PatchEndpoint;
+  flags: number;
+}
+
+export interface PatchSnapshot {
+  devices: PatchDeviceInfo[];
+  assignments: PatchAssignment[];
+}
+
 export interface SceneInfo {
   index: number;
   name: string;
@@ -227,6 +267,7 @@ export type MixerOp =
   | { op: 'set_send_level'; track: TrackId; aux_index: number; db: number }
   | { op: 'set_send_pan'; track: TrackId; aux_index: number; pan: number }
   | { op: 'set_internal_route'; src: TrackId; dst: TrackId; assigned: boolean }
+  | { op: 'apply_patch_changes'; unassign: PatchAssignment[]; assign: PatchAssignment[] }
   | { op: 'set_matrix_input_bypass'; track: TrackId; slot: number; bypass: boolean }
   | { op: 'set_matrix_input_gain'; track: TrackId; slot: number; db: number };
 
@@ -323,7 +364,8 @@ export type StatePatch =
   | { kind: 'custom_layouts_updated'; custom_layouts: CustomLayoutsState }
   | { kind: 'spill_groups_updated'; spill_groups: SpillGroup[] }
   | { kind: 'aux_buses_updated'; aux_buses: AuxBusInfo[] }
-  | { kind: 'routes_updated'; routes: InternalRoute[] };
+  | { kind: 'routes_updated'; routes: InternalRoute[] }
+  | { kind: 'patch_updated'; patch: PatchSnapshot };
 
 export type ServerReliableMsg =
   | { type: 'hello'; protocol_version: number; transport: string; rev: number }
@@ -338,6 +380,7 @@ export type ServerReliableMsg =
       spill_groups?: SpillGroup[];
       aux_buses?: AuxBusInfo[];
       routes?: InternalRoute[];
+      patch?: PatchSnapshot;
     }
   | { type: 'delta'; rev: number; patch: StatePatch }
   | { type: 'ack'; cmd_id: number; ok: boolean; rev: number; error: string | null }

@@ -86,6 +86,13 @@ impl StatePublisher {
         });
     }
 
+    pub fn publish_patch_delta(&self, rev: u64, patch: yourremote_core::PatchSnapshot) {
+        let _ = self.delta_tx.send(ServerReliableMsg::Delta {
+            rev,
+            patch: StatePatch::PatchUpdated { patch },
+        });
+    }
+
     pub fn publish_snapshot(&self) {
         let snap = self.store.full_snapshot();
         let _ = self.delta_tx.send(ServerReliableMsg::Snapshot {
@@ -98,6 +105,7 @@ impl StatePublisher {
             spill_groups: snap.spill_groups,
             aux_buses: snap.aux_buses,
             routes: snap.routes,
+            patch: snap.patch,
         });
     }
 

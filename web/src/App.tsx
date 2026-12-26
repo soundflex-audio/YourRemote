@@ -1058,6 +1058,9 @@ export function App() {
       });
       return;
     }
+    if (op.op === 'apply_patch_changes') {
+      return;
+    }
 
     const tk = trackKey(op.track);
     setStripsMap((prev) => {

@@ -2,7 +2,7 @@
 //!
 //! Architecture split:
 //! - [`protocol`]: official LV1 host API (`api[0..7]`) controls, meters, routes, scenes, custom layers.
-//! - [`native_abi`]: reverse-engineered memory/vtable interop for capabilities missing from the protocol
+//! - [`native_abi`]: direct host memory/vtable interop for capabilities not exposed by the protocol
 //!   (live discrete param translation, `cALGORITHM` disabled/sub-seq state, native presets & Setup A/B).
 //! - `mod.rs` (`Lv1Bridge`): driver-thread request serialization, delta publishing, and `MixerBackend` impl.
 //!
@@ -1311,6 +1311,10 @@ impl Lv1Bridge {
                 let (_, patches) = self.store.apply_op(&MixerOp::RecallScene { index: cur })?;
                 return Ok(patches);
             }
+            MixerOp::ApplyPatchChanges { .. } => {
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
             &MixerOp::SetInternalRoute { src, dst, assigned } => {
                 if api[2] == 0 {
                     return Err("LV1 SetInternalAsgn API unavailable".into());
@@ -1525,7 +1529,8 @@ impl Lv1Bridge {
             | MixerOp::SetMuteAll { .. }
             | MixerOp::RecallScene { .. }
             | MixerOp::StoreScene
-            | MixerOp::SetInternalRoute { .. } => unreachable!(),
+            | MixerOp::SetInternalRoute { .. }
+            | MixerOp::ApplyPatchChanges { .. } => unreachable!(),
         };
         if rc != 0 {
             return Err(format!("LV1 host set returned rc={rc}"));
@@ -2767,7 +2772,7 @@ mod win_wake {
     }
 
     pub fn create_wake_window(bridge_ptr: usize, log: fn(&str)) -> usize {
-        let class_name: Vec<u16> = "YourRemoteLv1WakeMsgWnd ".encode_utf16().collect();
+        let class_name: Vec<u16> = "YourRemoteLv1WakeMsgWnd\0".encode_utf16().collect();
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
