@@ -343,6 +343,7 @@ mod win_app {
         let mut exact_names: Vec<String> = Vec::new();
         let mut wait_ms: u64 = 650;
         let mut limit: Option<usize> = None;
+        let mut skip_existing = false;
 
         let mut i = 0;
         while i < args.len() {
@@ -357,6 +358,7 @@ mod win_app {
                 }
                 "--list" => list_only = true,
                 "--all-stereo" => all_stereo = true,
+                "--skip-existing" => skip_existing = true,
                 "--filter" => {
                     i += 1;
                     filter_sub = Some(args.get(i).ok_or("--filter requires a substring")?.clone());
@@ -445,6 +447,16 @@ mod win_app {
                     }
                 }
             }
+            // Also include mono-only or non-suffixed plugins that have no Stereo counterpart.
+            for (idx, c) in audio_mods.iter().enumerate() {
+                if c.name.ends_with(" Stereo") || c.name.ends_with(" Mono/Stereo") {
+                    continue;
+                }
+                let base = c.name.trim_end_matches(" Mono").to_string();
+                if seen_base.insert(base) {
+                    selected_indices.push(idx);
+                }
+            }
         } else {
             return Err("specify --list, --names, --filter, or --all-stereo".into());
         }
@@ -460,6 +472,7 @@ mod win_app {
         );
 
         let mut ok_count = 0usize;
+        let mut skip_count = 0usize;
         let mut fail_count = 0usize;
 
         for idx in selected_indices {
@@ -467,6 +480,11 @@ mod win_app {
             let safe = sanitize_filename(&cls.name);
             let png_path = out_dir.join(format!("{safe}.png"));
             let json_path = out_dir.join(format!("{safe}.json"));
+
+            if skip_existing && png_path.exists() && json_path.exists() {
+                skip_count += 1;
+                continue;
+            }
 
             let t0 = Instant::now();
             match module.instantiate_audio_module_index(idx) {
@@ -567,7 +585,7 @@ mod win_app {
             }
         }
 
-        println!("Done: {ok_count} captured, {fail_count} failed.");
+        println!("Done: {ok_count} captured, {skip_count} skipped, {fail_count} failed.");
         Ok(())
     }
 }
