@@ -5,3 +5,7 @@
 *.pdb
 tools/vst-capture/captures/
 tools/vst-capture/target/
+tools/web-capture/captures/
+tools/web-capture/.edge-profile/
+tools/web-capture/report.json
+tools/web-capture/report.md
