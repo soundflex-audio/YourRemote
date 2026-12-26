@@ -1,5 +1,9 @@
-use std::sync::Arc;
+use futures_util::{SinkExt, StreamExt};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+use yourremote_core::{MixerBackend, StatePatch};
+use yourremote_server::StatePublisher;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -12,6 +16,44 @@ use yourremote_core::{
     ServerReliableMsg, StoreOnlyBackend, StripState, TrackId,
 };
 use yourremote_server::YourRemoteServerHandle;
+
+// Only the host call is faked. A real connection must deliver the prompt
+// and process its answer while the original command is still blocked.
+struct TestMixer {
+    inner: StoreOnlyBackend,
+    publisher: OnceLock<StatePublisher>,
+    tx: mpsc::Sender<i32>,
+    rx: Mutex<mpsc::Receiver<i32>>,
+}
+
+impl MixerBackend for TestMixer {
+    fn set_meter_subscriptions(&self, tracks: &[TrackId]) {
+        self.inner.set_meter_subscriptions(tracks);
+    }
+
+    fn apply_op(&self, op: &MixerOp) -> Result<Vec<StatePatch>, String> {
+        if !matches!(op, MixerOp::StoreScene) {
+            return self.inner.apply_op(op);
+        }
+        self.publisher
+            .get()
+            .unwrap()
+            .publish_reliable(ServerReliableMsg::DialogPrompt {
+                dialog_id: 42,
+                caption: "Store".into(),
+                text: "Confirm?".into(),
+                style: 4,
+            });
+        match self.rx.lock().unwrap().recv_timeout(Duration::from_secs(3)) {
+            Ok(6) => Ok(vec![]),
+            _ => Err("Dialog was not confirmed".into()),
+        }
+    }
+
+    fn reply_dialog(&self, dialog_id: u64, result: i32) -> bool {
+        dialog_id == 42 && self.tx.send(result).is_ok()
+    }
+}
 
 #[tokio::test]
 async fn webtransport_and_https_ws_work_over_shared_ephemeral_cert() {
@@ -33,15 +75,22 @@ async fn webtransport_and_https_ws_work_over_shared_ephemeral_cert() {
         clip_r: false,
     }]);
 
-    let backend = Arc::new(StoreOnlyBackend::new(Arc::clone(&store)));
+    let (tx, rx) = mpsc::channel();
+    let backend = Arc::new(TestMixer {
+        inner: StoreOnlyBackend::new(store.clone()),
+        publisher: OnceLock::new(),
+        tx,
+        rx: Mutex::new(rx),
+    });
     let server = YourRemoteServerHandle::start(
         0,
         Arc::clone(&probe),
         Arc::clone(&store),
-        backend,
+        backend.clone(),
         || {},
     )
     .expect("server start");
+    assert!(backend.publisher.set(server.publisher()).is_ok());
     let port = server.port();
     let sha256 = server.cert().sha256;
     let cert_der = server.cert().cert_der.clone();
@@ -102,13 +151,29 @@ async fn webtransport_and_https_ws_work_over_shared_ephemeral_cert() {
     };
     let mut cmd_bytes = serde_json::to_vec(&cmd).unwrap();
     cmd_bytes.push(b'\n');
-    send.write_all(&cmd_bytes).await.expect("write cmd");
+    // Force a broadcast while the receiver has only part of the NDJSON line.
+    send.write_all(&cmd_bytes[..8]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    server.publisher().publish_snapshot();
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str(&line).unwrap(),
+        ServerReliableMsg::Snapshot { .. }
+    ));
+    send.write_all(&cmd_bytes[8..]).await.unwrap();
 
     let mut saw_ack = false;
     let mut saw_delta = false;
     for _ in 0..4 {
         line.clear();
-        reader.read_line(&mut line).await.expect("read reply");
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .expect("read reply");
         match serde_json::from_str::<ServerReliableMsg>(line.trim()).expect("parse reply") {
             ServerReliableMsg::Ack { cmd_id, ok, .. } => {
                 assert_eq!(cmd_id, 77);
@@ -213,26 +278,53 @@ async fn webtransport_and_https_ws_work_over_shared_ephemeral_cert() {
     let tcp_ws = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("tcp ws connect");
-    let mut tls_ws = connector
+    let tls_ws = connector
         .connect(server_name, tcp_ws)
         .await
         .expect("tls ws connect");
-    tls_ws
-        .write_all(
-            format!(
-                "GET /ws HTTP/1.1\r\nHost: localhost:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let mut ws_buf = [0u8; 512];
-    let n = tls_ws.read(&mut ws_buf).await.unwrap();
-    let ws_resp = String::from_utf8_lossy(&ws_buf[..n]);
-    assert!(
-        ws_resp.starts_with("HTTP/1.1 101"),
-        "expected 101 Switching Protocols, got: {ws_resp}"
-    );
+    let (mut ws, response) =
+        tokio_tungstenite::client_async(format!("wss://localhost:{port}/ws"), tls_ws)
+            .await
+            .unwrap();
+    assert_eq!(response.status(), 101);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for expected in ["hello", "snapshot"] {
+            let msg = ws.next().await.unwrap().unwrap();
+            let json: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert_eq!(json["type"], expected);
+        }
+        let store = ClientReliableMsg::Command {
+            cmd_id: 99,
+            op: MixerOp::StoreScene,
+        };
+        ws.send(Message::text(serde_json::to_string(&store).unwrap()))
+            .await
+            .unwrap();
+        let prompt = ws.next().await.unwrap().unwrap();
+        assert!(matches!(
+            serde_json::from_str(prompt.to_text().unwrap()).unwrap(),
+            ServerReliableMsg::DialogPrompt { dialog_id: 42, .. }
+        ));
+        let answer = ClientReliableMsg::DialogReply {
+            dialog_id: 42,
+            result: 6,
+        };
+        ws.send(Message::text(serde_json::to_string(&answer).unwrap()))
+            .await
+            .unwrap();
+        let ack = ws.next().await.unwrap().unwrap();
+        assert!(matches!(
+            serde_json::from_str(ack.to_text().unwrap()).unwrap(),
+            ServerReliableMsg::Ack {
+                cmd_id: 99,
+                ok: true,
+                ..
+            }
+        ));
+    })
+    .await
+    .expect("WS dialog roundtrip timed out");
+    ws.close(None).await.unwrap();
 
     server.stop();
 }

@@ -1,3 +1,4 @@
+import { clamp, clamp01, logToNorm, normToLog, linToNorm, normToLin, grDbToNorm } from '../../parameterMath';
 import {
   dbToNorm,
   formatLv1Db,
@@ -33,33 +34,6 @@ const MAX_FREQ_HZ = 21357;
 const MIN_Q = 0.26;
 const MAX_Q = 6.5;
 
-function clamp(v: number, lo: number, hi: number): number {
-  if (!Number.isFinite(v)) return lo;
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
-function clamp01(v: number): number {
-  return clamp(v, 0, 1);
-}
-
-function logToNorm(val: number, min: number, max: number): number {
-  const c = clamp(val, min, max);
-  return clamp01(Math.log(c / min) / Math.log(max / min));
-}
-
-function normToLog(norm: number, min: number, max: number): number {
-  return min * Math.pow(max / min, clamp01(norm));
-}
-
-function linToNorm(val: number, min: number, max: number): number {
-  if (max <= min) return 0;
-  return clamp01((clamp(val, min, max) - min) / (max - min));
-}
-
-function normToLin(norm: number, min: number, max: number): number {
-  return min + clamp01(norm) * (max - min);
-}
-
 function formatFreqText(hz: number): string {
   if (!Number.isFinite(hz)) return '1000';
   return `${Math.round(hz)}`;
@@ -73,11 +47,6 @@ function formatMeterPeakText(db: number | undefined): string {
 function formatPanText(pan: number): string {
   if (Math.abs(pan) < 0.02) return 'C';
   return pan < 0 ? `L${Math.round(-pan * 100)}` : `R${Math.round(pan * 100)}`;
-}
-
-function grDbToNorm(grDb: number | undefined): number {
-  if (grDb === undefined || !Number.isFinite(grDb)) return 0;
-  return clamp01(Math.abs(grDb) / 30);
 }
 
 function readNum(entry: WmsdCachedValue | undefined, fallback: number): number {

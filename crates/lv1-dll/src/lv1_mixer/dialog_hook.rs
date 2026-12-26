@@ -8,11 +8,11 @@
 //! - When a remote web client triggers a plugin parameter change that calls `AlertBox`,
 //!   the hook broadcasts `ServerReliableMsg::DialogPrompt`, pumps `WM_PAINT` via
 //!   `MsgWaitForMultipleObjects` so LV1 does not freeze, and is woken directly from the
-//!   Tokio network thread via `SetEvent` on `ClientReliableMsg::DialogReply` (zero deadlock).
+//!   Tokio network thread via `SetEvent` on `ClientReliableMsg::DialogReply`.
 
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use yourremote_core::ServerReliableMsg;
 
@@ -39,13 +39,8 @@ struct PendingDialog {
 static DIALOG_EMITTER: OnceLock<Mutex<Option<DialogEmitter>>> = OnceLock::new();
 static ACTIVE_DIALOG: OnceLock<Mutex<Option<Arc<PendingDialog>>>> = OnceLock::new();
 static NEXT_DIALOG_ID: AtomicU64 = AtomicU64::new(1);
-static REMOTE_WINDOW_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+thread_local! {
+    static REMOTE_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn emitter_lock() -> &'static Mutex<Option<DialogEmitter>> {
@@ -63,12 +58,16 @@ pub(super) fn set_dialog_emitter(emit: EmitFn, has_clients: HasClientsFn) {
     }
 }
 
-/// Arm a short remote-initiated interception window (e.g. when executing remote `WmsdSet`
-/// on a plugin parameter). Local LV1 clicks outside this window pass straight through
-/// to the original `MessageBoxW`.
-pub(super) fn arm_remote_dialog_window(duration_ms: u64) {
-    let until = now_epoch_ms().saturating_add(duration_ms);
-    let _ = REMOTE_WINDOW_UNTIL_MS.fetch_max(until, Ordering::AcqRel);
+/// Only intercept synchronous dialogs from this remote call on this thread.
+pub(super) fn with_remote_dialog<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REMOTE_CALL.set(self.0);
+        }
+    }
+    let _guard = Restore(REMOTE_CALL.replace(true));
+    f()
 }
 
 /// True while a remote modal dialog is actively waiting for a web client reply.
@@ -91,19 +90,21 @@ pub(crate) fn sanitize_dialog_result(result: i32) -> i32 {
 /// Never touches the LV1 driver queue (so it cannot deadlock while LV1 waits in the hook).
 pub(super) fn reply_dialog(dialog_id: u64, result: i32) -> bool {
     let clean = sanitize_dialog_result(result);
-    let pending = {
-        let Ok(g) = active_dialog_lock().lock() else {
-            return false;
-        };
-        match g.as_ref() {
-            Some(p) if p.dialog_id == dialog_id => Some(Arc::clone(p)),
-            _ => None,
-        }
-    };
-    let Some(p) = pending else {
+    // Keep the slot locked through SetEvent. The hook takes this same lock
+    // before retiring the slot and closing its handle.
+    let Ok(active) = active_dialog_lock().lock() else {
         return false;
     };
-    p.result.store(clean, Ordering::Release);
+    let Some(p) = active.as_ref() else {
+        return false;
+    };
+    if p.dialog_id != dialog_id
+        || p.result
+            .compare_exchange(0, clean, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return false;
+    }
     #[cfg(windows)]
     unsafe {
         win_iat::signal_event(p.event_handle);
@@ -401,7 +402,7 @@ mod win_iat {
         None
     }
 
-    unsafe fn patch_iat_slot(slot_addr: usize, new_fn: usize) -> Option<usize> {
+    unsafe fn patch_iat_slot(slot_addr: usize, expected: usize, new_fn: usize) -> Option<usize> {
         let mut old_prot: u32 = 0;
         if VirtualProtect(
             slot_addr as *mut c_void,
@@ -413,7 +414,7 @@ mod win_iat {
             return None;
         }
         let slot = &*(slot_addr as *const AtomicUsize);
-        let prev = slot.swap(new_fn, Ordering::AcqRel);
+        let prev = slot.compare_exchange(expected, new_fn, Ordering::AcqRel, Ordering::Acquire);
         let mut _ignored: u32 = 0;
         let _ = VirtualProtect(
             slot_addr as *mut c_void,
@@ -421,7 +422,7 @@ mod win_iat {
             old_prot,
             &mut _ignored,
         );
-        Some(prev)
+        prev.ok()
     }
 
     pub(super) fn ensure_hooked(log: fn(&str)) {
@@ -463,18 +464,18 @@ mod win_iat {
                 }
                 reg.scanned_modules.insert(base);
                 if let Some(slot_addr) = find_iat_message_box_w_slot(base) {
-                    let cur = *(slot_addr as *const usize);
+                    if !slot_addr.is_multiple_of(align_of::<AtomicUsize>()) {
+                        continue;
+                    }
+                    let cur = (*(slot_addr as *const AtomicUsize)).load(Ordering::Acquire);
                     let target = hooked_message_box_w as *const () as usize;
                     if cur == target {
                         continue;
                     }
-                    if let Some(prev) = patch_iat_slot(slot_addr, target) {
-                        ORIG_MESSAGE_BOX_W.compare_exchange(
-                            0,
-                            prev,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ).ok();
+                    if let Some(prev) = patch_iat_slot(slot_addr, cur, target) {
+                        ORIG_MESSAGE_BOX_W
+                            .compare_exchange(0, prev, Ordering::AcqRel, Ordering::Acquire)
+                            .ok();
                         reg.patched_slots.push(HookedSlot {
                             module_base: base,
                             slot_addr,
@@ -494,14 +495,19 @@ mod win_iat {
             return;
         };
         for slot in reg.patched_slots.drain(..) {
-            unsafe {
-                if crate::win_safe::is_readable(slot.slot_addr as *const u8, 8) {
-                    let _ = patch_iat_slot(slot.slot_addr, slot.orig_fn);
-                }
-            }
+            let restored = unsafe {
+                crate::win_safe::is_readable(slot.module_base as *const u8, 0x40)
+                    && find_iat_message_box_w_slot(slot.module_base) == Some(slot.slot_addr)
+                    && patch_iat_slot(
+                        slot.slot_addr,
+                        hooked_message_box_w as *const () as usize,
+                        slot.orig_fn,
+                    )
+                    .is_some()
+            };
             log(&format!(
-                "Restored WavesLib1 IAT MessageBoxW (base=0x{:x}, slot=0x{:x})",
-                slot.module_base, slot.slot_addr
+                "WavesLib1 IAT restore base=0x{:x}, restored={restored}",
+                slot.module_base
             ));
         }
         reg.scanned_modules.clear();
@@ -530,10 +536,7 @@ mod win_iat {
         lp_caption: *const u16,
         u_type: u32,
     ) -> i32 {
-        // 1. Only intercept when within a recent remote-initiated operation window.
-        let now = now_epoch_ms();
-        let until = REMOTE_WINDOW_UNTIL_MS.load(Ordering::Acquire);
-        if now > until {
+        if !REMOTE_CALL.get() {
             return call_orig_message_box_w(hwnd, lp_text, lp_caption, u_type);
         }
 
@@ -559,7 +562,7 @@ mod win_iat {
         let pending = Arc::new(PendingDialog {
             dialog_id,
             event_handle: event_handle as usize,
-            result: AtomicI32::new(IDCANCEL),
+            result: AtomicI32::new(0),
         });
         {
             let Ok(mut active) = active_dialog_lock().lock() else {
@@ -567,14 +570,12 @@ mod win_iat {
                 return call_orig_message_box_w(hwnd, lp_text, lp_caption, u_type);
             };
             if active.is_some() {
+                drop(active);
                 let _ = CloseHandle(event_handle);
                 return call_orig_message_box_w(hwnd, lp_text, lp_caption, u_type);
             }
             *active = Some(Arc::clone(&pending));
         }
-
-        // Consume the remote window now that we captured this alert.
-        REMOTE_WINDOW_UNTIL_MS.store(0, Ordering::Release);
 
         let caption = read_utf16_cstr(lp_caption, 512);
         let text = read_utf16_cstr(lp_text, 2048);
@@ -637,7 +638,6 @@ mod win_iat {
             let _ = EnableWindow(hwnd, 1);
         }
 
-        let result = pending.result.load(Ordering::Acquire);
         if let Ok(mut active) = active_dialog_lock().lock() {
             if active.as_ref().is_some_and(|p| p.dialog_id == dialog_id) {
                 *active = None;
@@ -645,7 +645,7 @@ mod win_iat {
         }
         let _ = CloseHandle(event_handle);
         let _ = (emit)(ServerReliableMsg::DialogDismiss { dialog_id });
-        result
+        sanitize_dialog_result(pending.result.load(Ordering::Acquire))
     }
 }
 
@@ -670,7 +670,7 @@ mod tests {
             dialog_id: 42,
             #[cfg(windows)]
             event_handle: 0,
-            result: AtomicI32::new(IDCANCEL),
+            result: AtomicI32::new(0),
         });
         {
             let mut g = active_dialog_lock().lock().unwrap();
@@ -678,8 +678,9 @@ mod tests {
         }
         assert!(has_active_dialog());
         assert!(!reply_dialog(999, IDOK));
-        assert_eq!(p.result.load(Ordering::Acquire), IDCANCEL);
+        assert_eq!(p.result.load(Ordering::Acquire), 0);
         assert!(reply_dialog(42, IDOK));
+        assert!(!reply_dialog(42, IDNO));
         assert_eq!(p.result.load(Ordering::Acquire), IDOK);
         {
             let mut g = active_dialog_lock().lock().unwrap();

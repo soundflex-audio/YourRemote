@@ -174,7 +174,11 @@ pub extern "C" fn WMSD_CreateControllerForType(
         let api_bytes = 7 * std::mem::size_of::<usize>();
         if c != 0 && win_safe::is_readable(api_ptr as *const u8, api_bytes) {
             unsafe {
-                std::ptr::copy_nonoverlapping(api_ptr, copied_api.as_mut_ptr(), 7);
+                std::ptr::copy_nonoverlapping(
+                    api_ptr.cast::<u8>(),
+                    copied_api.as_mut_ptr().cast::<u8>(),
+                    api_bytes,
+                );
             }
             let non_null = copied_api.iter().filter(|&&p| p != 0).count();
             rt.probe.set_host_api_slots(non_null);
@@ -395,7 +399,7 @@ pub extern "C" fn WMSD_MixerParamWasChanged(
         let mut param_id = None;
         let pm = b as *const u8;
         if b != 0 && win_safe::is_readable(pm, 0x40) {
-            let id = unsafe { *(pm.add(0x28) as *const u32) };
+            let id = unsafe { std::ptr::read_unaligned(pm.add(0x28) as *const u32) };
             param_id = Some(id);
             match id {
                 0x1b7a => rt.bridge.on_meters_batch(pm),

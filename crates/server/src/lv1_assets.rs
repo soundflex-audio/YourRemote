@@ -711,12 +711,11 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires local LV1 resource bundles"]
     fn discovers_local_lv1_assets_catalog_and_raw_passthrough() {
         let store = Lv1AssetStore::discover();
         let manifest = store.manifest();
-        if !manifest.available {
-            return; // Machine without LV1 installed: graceful fallback path
-        }
+        assert!(manifest.available, "LV1 resource bundles not found");
         assert_eq!(manifest.layout.strip_w as i32, 94);
         assert_eq!(manifest.layout.fader_large_h as i32, 606);
 

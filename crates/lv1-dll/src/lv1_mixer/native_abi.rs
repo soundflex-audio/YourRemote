@@ -1248,6 +1248,17 @@ pub(super) fn exec_wmsd_load_plugin(
     plugin_index: u32,
     plugin_name: &str,
 ) -> Result<(), String> {
+    load_plugin(core, track, slot, plugin_index, plugin_name, true)
+}
+
+fn load_plugin(
+    core: usize,
+    track: TrackId,
+    slot: u8,
+    plugin_index: u32,
+    plugin_name: &str,
+    replace: bool,
+) -> Result<(), String> {
     if slot >= 8 {
         return Err(format!("invalid rack slot {slot}"));
     }
@@ -1302,11 +1313,6 @@ pub(super) fn exec_wmsd_load_plugin(
     let plugin_info =
         chosen.ok_or_else(|| format!("plugin '{plugin_name}' not compatible with track slot"))?;
 
-    // Clear existing plugin if slot is occupied.
-    if resolve_plugin_instance(core, track, slot).is_some() {
-        let _ = exec_wmsd_remove_plugin(core, track, slot);
-    }
-
     let fn_get_uid: unsafe extern "C" fn(*mut c_void, *mut u8) -> *const c_void = unsafe {
         std::mem::transmute(
             safe_vtable_fn(plugin_info, 88)
@@ -1323,6 +1329,16 @@ pub(super) fn exec_wmsd_load_plugin(
     let uid_ptr = unsafe { fn_get_uid(plugin_info as *mut c_void, uid_buf.as_mut_ptr()) };
     if uid_ptr.is_null() {
         return Err("CPluginInfo::GetUniqueID returned null".into());
+    }
+    // Validate the new plugin before touching the old one. Removal can
+    // invalidate both the chainer and catalog, so resolve them again.
+    if resolve_plugin_instance(core, track, slot).is_some() {
+        if !replace {
+            return Err("LV1 rack slot still occupied after removal".into());
+        }
+        exec_wmsd_remove_plugin(core, track, slot)?;
+        return load_plugin(core, track, slot, plugin_index, plugin_name, false)
+            .map_err(|e| format!("Previous plugin removed, replacement failed: {e}"));
     }
     let rc = unsafe { fn_load(chainer as *mut c_void, slot_id, uid_ptr, std::ptr::null()) };
     if rc == 0 {
@@ -1432,8 +1448,8 @@ pub(super) fn parse_graphic_stream_bytes(
                     has_frame = true;
                     min_x = min_x.min(fx);
                     min_y = min_y.min(fy);
-                    max_x = max_x.max(fx + fw);
-                    max_y = max_y.max(fy + fh);
+                    max_x = max_x.max(fx.checked_add(fw)?);
+                    max_y = max_y.max(fy.checked_add(fh)?);
                 }
             }
             GS_CMD_DATA_HERE if rec.len() >= 28 => {
@@ -1507,8 +1523,8 @@ pub(super) fn parse_graphic_stream_bytes(
     if !has_frame || global_prims.is_empty() || max_x <= min_x || max_y <= min_y {
         return None;
     }
-    let frame_w = (max_x - min_x).clamp(1, u16::MAX as i32) as u16;
-    let frame_h = (max_y - min_y).clamp(1, u16::MAX as i32) as u16;
+    let frame_w = max_x.checked_sub(min_x)?.clamp(1, u16::MAX as i32) as u16;
+    let frame_h = max_y.checked_sub(min_y)?.clamp(1, u16::MAX as i32) as u16;
     let fx_off = min_x as f32;
     let fy_off = min_y as f32;
     for p in &mut global_prims {
@@ -1670,33 +1686,37 @@ pub(super) mod win_interop {
         if exp_rva == 0 || exp_sz == 0 {
             return None;
         }
-        let exp = base.add(exp_rva);
-        if !win_safe::is_readable(exp, 0x28) {
+        // Check the directory once, not via VirtualQuery for each exported
+        // name on the driver thread. Leave ordinal/function lookup to Windows.
+        let image_size = nt.add(0x50).cast::<u32>().read_unaligned() as usize;
+        let exp = base.wrapping_add(exp_rva);
+        if exp_sz < 0x28
+            || exp_rva.checked_add(exp_sz)? > image_size
+            || !win_safe::is_readable(exp, exp_sz)
+        {
             return None;
         }
-        let num_names = *(exp.add(0x18) as *const u32) as usize;
-        let funcs_rva = *(exp.add(0x1c) as *const u32) as usize;
-        let names_rva = *(exp.add(0x20) as *const u32) as usize;
-        let ords_rva = *(exp.add(0x24) as *const u32) as usize;
-        let funcs = base.add(funcs_rva) as *const u32;
-        let names = base.add(names_rva) as *const u32;
-        let ords = base.add(ords_rva) as *const u16;
-        for i in 0..num_names.min(65536) {
-            let name_ptr = base.add(*names.add(i) as usize);
-            let mut len = 0usize;
-            while len < 256 && *name_ptr.add(len) != 0 {
-                len += 1;
+        let directory = std::slice::from_raw_parts(exp, exp_sz);
+        let count = u32::from_le_bytes(directory[0x18..0x1c].try_into().ok()?) as usize;
+        let names_rva = u32::from_le_bytes(directory[0x20..0x24].try_into().ok()?) as usize;
+        let names = directory.get(names_rva.checked_sub(exp_rva)?..)?;
+        for rva in names.chunks_exact(4).take(count.min(65536)) {
+            let rva = u32::from_le_bytes(rva.try_into().ok()?) as usize;
+            let Some(name) = rva
+                .checked_sub(exp_rva)
+                .and_then(|off| directory.get(off..))
+            else {
+                continue;
+            };
+            if !name.starts_with(prefix.as_bytes()) {
+                continue;
             }
-            let slice = std::slice::from_raw_parts(name_ptr, len);
-            if let Ok(name) = std::str::from_utf8(slice) {
-                if name.len() >= prefix.len() + suffix.len()
-                    && name.starts_with(prefix)
-                    && name.ends_with(suffix)
-                {
-                    let ord = *ords.add(i) as usize;
-                    let fn_rva = *funcs.add(ord) as usize;
-                    return Some(base.add(fn_rva) as *mut c_void);
-                }
+            let Some(len) = name.iter().take(256).position(|&b| b == 0) else {
+                continue;
+            };
+            if name[..len].ends_with(suffix.as_bytes()) {
+                let ptr = GetProcAddress(module, name.as_ptr());
+                return win_safe::is_executable(ptr.cast()).then_some(ptr);
             }
         }
         None
@@ -1797,10 +1817,13 @@ pub(super) mod win_interop {
             }
             if name_rva != 0 {
                 let np = base.add(name_rva);
-                if win_safe::is_readable(np, 64) {
+                if win_safe::is_readable(np, 128) {
                     let mut len = 0usize;
                     while len < 128 && *np.add(len) != 0 {
                         len += 1;
+                    }
+                    if len == 128 {
+                        return None;
                     }
                     let slice = std::slice::from_raw_parts(np, len);
                     if let Ok(dll_name) = std::str::from_utf8(slice) {
@@ -1848,41 +1871,9 @@ pub(super) mod win_interop {
                     }
                 }
             }
-            let proc = GetCurrentProcess();
-            let mut mods = vec![std::ptr::null_mut::<c_void>(); 512];
-            let mut needed = 0u32;
-            if K32EnumProcessModules(
-                proc,
-                mods.as_mut_ptr(),
-                (mods.len() * std::mem::size_of::<*mut c_void>()) as u32,
-                &mut needed,
-            ) != 0
-            {
-                let count = (needed as usize / std::mem::size_of::<*mut c_void>()).min(mods.len());
-                let mut name_buf = [0u8; 256];
-                for &h in &mods[..count] {
-                    let n = K32GetModuleBaseNameA(
-                        proc,
-                        h,
-                        name_buf.as_mut_ptr(),
-                        name_buf.len() as u32,
-                    ) as usize;
-                    if n > 0 {
-                        let nm = String::from_utf8_lossy(&name_buf[..n]);
-                        if nm.to_ascii_lowercase().starts_with("waveslib1_") {
-                            if let Some(p) = find_pe_export(h, PREFIX, SUFFIX) {
-                                log(&format!(
-                                    "Resolved cALGORITHM::UpdateParamRealWorld fallback from {nm}"
-                                ));
-                                return Some(std::mem::transmute::<
-                                    *mut c_void,
-                                    UpdateParamRealWorldFn,
-                                >(p));
-                            }
-                        }
-                    }
-                }
-            }
+            // A similarly named export from another loaded version may use
+            // an incompatible cALGORITHM layout. Never write through it.
+            log("No matching UpdateParamRealWorld in algorithm owner or its imports");
             None
         }
     }

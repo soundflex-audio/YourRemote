@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{watch, Mutex};
 use tokio::time::{interval, MissedTickBehavior};
@@ -13,7 +14,7 @@ use yourremote_core::{
     ClientReliableMsg, TrackId,
 };
 
-use crate::session::{filter_broadcast_for_client, AppState, ClientSessionState};
+use crate::session::{AppState, ClientSessionState, Requests, Updates};
 
 pub fn bind_wt_endpoint(
     bind_addr: SocketAddr,
@@ -85,7 +86,7 @@ async fn handle_wt_connection(
     if write_ndjson(&mut send_stream, &hello).await.is_err() {
         return;
     }
-    let snap = state.make_snapshot();
+    let (mut updates, snap) = Updates::new(&state);
     if write_ndjson(&mut send_stream, &snap).await.is_err() {
         return;
     }
@@ -162,49 +163,36 @@ async fn handle_wt_connection(
         }
     });
 
-    let mut reader = BufReader::new(recv_stream);
-    let mut line = String::new();
-    let mut delta_rx = state.delta_tx.subscribe();
+    let mut lines = BufReader::new(recv_stream).lines();
+    let (requests, replies) = Requests::new(state.clone(), client_id);
+    tokio::pin!(replies);
 
-    loop {
-        line.clear();
+    'connection: loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;
                 }
             }
-            delta = delta_rx.recv() => {
-                if let Ok(msg) = delta {
-                    if let Some(filtered) = filter_broadcast_for_client(msg, &session.wmsd_subs) {
-                        if write_ndjson(&mut send_stream, &filtered).await.is_err() {
-                            break;
-                        }
-                    }
+            delta = updates.next(&state, &session.wmsd_subs) => {
+                let Some(msg) = delta else { break };
+                if write_ndjson(&mut send_stream, &msg).await.is_err() { break; }
+            }
+            line = lines.next_line() => {
+                let Ok(Some(line)) = line else { break };
+                if let Ok(msg) = serde_json::from_str::<ClientReliableMsg>(&line) {
+                    if !requests.submit(&state, msg) { break; }
                 }
             }
-            read_res = reader.read_line(&mut line) => {
-                match read_res {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        if let Ok(msg) = serde_json::from_str::<ClientReliableMsg>(trimmed) {
-                            let replies = state
-                                .handle_client_msg(client_id, msg, &mut session)
-                                .await;
-                            *subscribed_tracks.lock().await = session.subscribed_tracks.clone();
-                            use_ext_meters.store(session.use_ext_meters, Ordering::Relaxed);
-                            *plugin_graph_sub.lock().await = session.plugin_graph_sub;
-                            for reply in replies {
-                                if write_ndjson(&mut send_stream, &reply).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+            result = replies.next() => {
+                let Some((messages, next)) = result else { break };
+                session = next;
+                *subscribed_tracks.lock().await = session.subscribed_tracks.clone();
+                use_ext_meters.store(session.use_ext_meters, Ordering::Relaxed);
+                *plugin_graph_sub.lock().await = session.plugin_graph_sub;
+                for reply in messages {
+                    updates.observe(&reply);
+                    if write_ndjson(&mut send_stream, &reply).await.is_err() { break 'connection; }
                 }
             }
         }

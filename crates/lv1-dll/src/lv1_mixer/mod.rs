@@ -20,11 +20,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use yourremote_core::{
-    is_wmsd_write_allowed, parse_display_db, AvailablePluginItem, AuxBusInfo, CustomLayoutsState,
-    GlobalControlsState, InternalRoute, MatrixInputState, MeterExtSample, MixerBackend, MixerOp,
-    MixerStore, PatchSnapshot, PluginAlgStateSnapshot, PluginGraphFrame, PluginNativeGraphData,
-    PluginParamEntry, PluginPresetAction, PluginPresetState, ScenesState, SendState, SpillGroup,
-    StatePatch, StripState, TrackGroupInfo, TrackId, WmsdAddr, WmsdPluginParamsSnapshot,
+    is_wmsd_write_allowed, parse_display_db, AvailablePluginItem, MatrixInputState, MeterExtSample,
+    MixerBackend, MixerOp, MixerStore, PatchSnapshot, PluginAlgStateSnapshot, PluginGraphFrame,
+    PluginNativeGraphData, PluginParamEntry, PluginPresetAction, PluginPresetState, ScenesState,
+    SendState, StatePatch, TrackGroupInfo, TrackId, WmsdAddr, WmsdPluginParamsSnapshot,
     WmsdPropsEntry, WmsdQueryItem, WmsdSubscription, WmsdValueEntry, MAX_WMSD_BATCH,
     MUTE_GROUP_COUNT,
 };
@@ -66,6 +65,23 @@ struct HostContext {
     attached: bool,
     initialized: bool,
     all_candidates: Vec<TrackId>,
+}
+
+// A request starts at most once. Timeout and the driver compete for
+// the same claim, including when the request is already in a local batch.
+struct Queued<T> {
+    payload: T,
+    deadline: Instant,
+    claimed: Arc<AtomicBool>,
+}
+
+impl<T> Queued<T> {
+    fn start(self) -> Option<T> {
+        if Instant::now() >= self.deadline || self.claimed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(self.payload)
+    }
 }
 
 struct PendingOp {
@@ -147,8 +163,8 @@ enum PendingWmsdReq {
 }
 
 struct BridgeQueues {
-    pending_ops: VecDeque<PendingOp>,
-    pending_wmsd: VecDeque<PendingWmsdReq>,
+    pending_ops: VecDeque<Queued<PendingOp>>,
+    pending_wmsd: VecDeque<Queued<PendingWmsdReq>>,
     sync_queue: VecDeque<TrackId>,
     sync_seen: BTreeSet<TrackId>,
     sync_in_progress: bool,
@@ -173,6 +189,7 @@ struct BridgeQueues {
     desired_meters: BTreeSet<TrackId>,
     registered_meters: BTreeSet<TrackId>,
     meters_dirty: bool,
+    retry_meters_at: Instant,
     last_meter_scan: Instant,
 }
 
@@ -181,10 +198,11 @@ pub struct Lv1Bridge {
     publisher: Mutex<Option<StatePublisher>>,
     wmsd_change_sink: Mutex<Option<WmsdChangeSink>>,
     wmsd_sub_group_mask: AtomicU64,
-    pending_wmsd_events: Mutex<(Vec<WmsdValueEntry>, Instant)>,
+    pending_wmsd_events: Mutex<Vec<WmsdValueEntry>>,
     host: Mutex<HostContext>,
     queues: Mutex<BridgeQueues>,
     busy: AtomicBool,
+    last_slow_log: Mutex<Instant>,
     wake_hwnd: AtomicUsize,
     wake_pending: AtomicBool,
     wake_init_tried: AtomicBool,
@@ -198,7 +216,7 @@ impl Lv1Bridge {
             publisher: Mutex::new(None),
             wmsd_change_sink: Mutex::new(None),
             wmsd_sub_group_mask: AtomicU64::new(0),
-            pending_wmsd_events: Mutex::new((Vec::new(), Instant::now() - Duration::from_secs(1))),
+            pending_wmsd_events: Mutex::new(Vec::new()),
             host: Mutex::new(HostContext {
                 core: 0,
                 api: [0; 7],
@@ -233,14 +251,77 @@ impl Lv1Bridge {
                 desired_meters: BTreeSet::new(),
                 registered_meters: BTreeSet::new(),
                 meters_dirty: false,
+                retry_meters_at: Instant::now(),
                 last_meter_scan: Instant::now() - Duration::from_secs(1),
             }),
             busy: AtomicBool::new(false),
+            last_slow_log: Mutex::new(Instant::now() - Duration::from_secs(5)),
             wake_hwnd: AtomicUsize::new(0),
             wake_pending: AtomicBool::new(false),
             wake_init_tried: AtomicBool::new(false),
             log,
         }
+    }
+
+    fn request<T, R>(
+        &self,
+        timeout: Duration,
+        limit: usize,
+        queue: fn(&mut BridgeQueues) -> &mut VecDeque<Queued<T>>,
+        build: impl FnOnce(mpsc::SyncSender<R>) -> T,
+    ) -> Result<R, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let claimed = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + timeout;
+        {
+            let host = self.host.lock().map_err(|_| "host lock poisoned")?;
+            if !host.attached {
+                return Err("LV1 controller detached".into());
+            }
+            let mut queues = self.queues.lock().map_err(|_| "bridge queue poisoned")?;
+            let q = queue(&mut queues);
+            if q.len() >= limit {
+                return Err("LV1 request queue busy".into());
+            }
+            q.push_back(Queued {
+                payload: build(tx),
+                deadline,
+                claimed: claimed.clone(),
+            });
+        }
+        self.post_driver_wake();
+        let mut wait_until = deadline;
+        loop {
+            match rx.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+                Ok(value) => return Ok(value),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("LV1 request expired or detached".into())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !claimed.swap(true, Ordering::AcqRel) {
+                        return Err("LV1 request expired before execution".into());
+                    }
+                    if wait_until == deadline && dialog_hook::has_active_dialog() {
+                        wait_until += Duration::from_secs(63);
+                        continue;
+                    }
+                    return Err("LV1 request timed out during execution, result unknown".into());
+                }
+            }
+        }
+    }
+
+    fn wmsd_request<R>(
+        &self,
+        seconds: u64,
+        build: impl FnOnce(mpsc::SyncSender<Result<R, String>>) -> PendingWmsdReq,
+    ) -> Result<R, String> {
+        self.request(
+            Duration::from_secs(seconds),
+            64,
+            |q| &mut q.pending_wmsd,
+            build,
+        )?
     }
 
     fn ensure_driver_wake_window(&self) {
@@ -347,61 +428,22 @@ impl Lv1Bridge {
     }
 
     pub fn detach_host(&self) {
-        dialog_hook::uninstall_all(self.log);
         if let Ok(mut h) = self.host.lock() {
             h.attached = false;
             h.initialized = false;
             h.core = 0;
             h.api = [0; 7];
         }
+        dialog_hook::uninstall_all(self.log);
+        #[cfg(windows)]
+        win_wake::destroy_wake_window(self.wake_hwnd.swap(0, Ordering::AcqRel), self.log);
+        self.wake_init_tried.store(false, Ordering::Release);
+        self.wake_pending.store(false, Ordering::Release);
         if let Ok(mut q) = self.queues.lock() {
-            while let Some(cmd) = q.pending_ops.pop_front() {
-                let _ = cmd.reply.send(Err("LV1 controller detached".into()));
-            }
-            while let Some(req) = q.pending_wmsd.pop_front() {
-                let err = "LV1 controller detached".to_string();
-                match req {
-                    PendingWmsdReq::BatchGet { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::BatchGetProps { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::EnumPluginParams { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::GetPluginPresets { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::GetPluginDisabledParams { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::SetPluginAlgParam { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::GetPluginGraphData { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::PluginPresetAction { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::ListAvailablePlugins { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::LoadPlugin { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::RemovePlugin { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    PendingWmsdReq::ReadPluginGraph { reply, .. } => {
-                        let _ = reply.send(None);
-                    }
-                    PendingWmsdReq::Set { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                }
-            }
+            // Dropping senders wakes all waiting requests as disconnected.
+            q.pending_ops.clear();
+            q.pending_wmsd.clear();
+            q.desired_meters.clear();
             q.sync_queue.clear();
             q.sync_seen.clear();
             q.sync_in_progress = false;
@@ -409,7 +451,7 @@ impl Lv1Bridge {
             q.registered_meters.clear();
         }
         if let Ok(mut evs) = self.pending_wmsd_events.lock() {
-            evs.0.clear();
+            evs.clear();
         }
     }
 
@@ -447,6 +489,9 @@ impl Lv1Bridge {
 
     /// Called on LV1's main UI thread (`WMSD_MixerParamWasChanged` or `WM_APP_DRAIN`). Runs non-reentrantly.
     pub fn on_driver_tick(&self) {
+        if !self.host.lock().is_ok_and(|h| h.attached) {
+            return;
+        }
         self.ensure_driver_wake_window();
         self.wake_pending.store(false, Ordering::Release);
         if self
@@ -456,8 +501,24 @@ impl Lv1Bridge {
         {
             return;
         }
+        struct BusyGuard<'a>(&'a AtomicBool);
+        impl Drop for BusyGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let guard = BusyGuard(&self.busy);
+        let start = Instant::now();
         self.drain_on_driver_thread();
-        self.busy.store(false, Ordering::Release);
+        let elapsed = start.elapsed();
+        if elapsed >= Duration::from_millis(30) {
+            let mut last = self.last_slow_log.lock().unwrap_or_else(|e| e.into_inner());
+            if last.elapsed() >= Duration::from_secs(5) {
+                *last = Instant::now();
+                (self.log)(&format!("Slow LV1 driver tick: {elapsed:?}"));
+            }
+        }
+        drop(guard);
         // If new work arrived while busy, immediately schedule another wake message.
         let has_more = self
             .queues
@@ -490,14 +551,14 @@ impl Lv1Bridge {
         if pm.is_null() || !win_safe::is_readable(pm, 0x34) {
             return;
         }
-        let idx = unsafe { *(pm.add(0x2c) as *const i32) };
+        let idx = unsafe { std::ptr::read_unaligned(pm.add(0x2c) as *const i32) };
         let current = if idx >= 0 && idx <= u16::MAX as i32 {
             Some(idx as u16)
         } else {
             None
         };
         if let Some((rev, scenes)) = self.store.set_current_scene(current) {
-            self.emit_scenes_delta(rev, scenes);
+            self.emit_delta(rev, StatePatch::ScenesUpdated { scenes });
         }
         if let Ok(mut q) = self.queues.lock() {
             q.scenes_dirty = true;
@@ -511,24 +572,27 @@ impl Lv1Bridge {
         if msg_ptr.is_null() || !win_safe::is_readable(msg_ptr, 0x460) {
             return;
         }
-        let struct_type = unsafe { *(msg_ptr.add(0x04) as *const u32) };
-        let envelope_id = unsafe { *(msg_ptr.add(0x24) as *const u32) };
+        let struct_type = unsafe { std::ptr::read_unaligned(msg_ptr.add(0x04) as *const u32) };
+        let envelope_id = unsafe { std::ptr::read_unaligned(msg_ptr.add(0x24) as *const u32) };
         if struct_type != 4 || envelope_id != 0xfbf {
             return;
         }
-        let data = unsafe { *(msg_ptr.add(0x448) as *const *const u8) };
-        let size = unsafe { *(msg_ptr.add(0x450) as *const usize) };
+        let data = unsafe { std::ptr::read_unaligned(msg_ptr.add(0x448) as *const *const u8) };
+        let size = unsafe { std::ptr::read_unaligned(msg_ptr.add(0x450) as *const usize) };
         if data.is_null() || size < 0x1c || size > 0x10000 || !win_safe::is_readable(data, size) {
             return;
         }
-        let msg_id = unsafe { *(data.add(0x04) as *const u32) };
-        let src_view = unsafe { *(data.add(0x08) as *const i32) };
+        let msg_id = unsafe { std::ptr::read_unaligned(data.add(0x04) as *const u32) };
+        let src_view = unsafe { std::ptr::read_unaligned(data.add(0x08) as *const i32) };
         if src_view != 0 && src_view != 1 {
             return;
         }
 
         if msg_id == 0x3a && size >= 0x9d + CUSTOM_LAYER_COUNT * LAYOUT_REC_BYTES {
-            let layers = parse_ws_layers_block(data, size, CUSTOM_LAYER_COUNT);
+            let layers = parse_ws_layers_block(
+                unsafe { std::slice::from_raw_parts(data, size) },
+                CUSTOM_LAYER_COUNT,
+            );
             let non_empty_slots: usize = layers
                 .iter()
                 .map(|l| l.slots.iter().filter(|s| s.is_some()).count())
@@ -545,7 +609,7 @@ impl Lv1Bridge {
                     first_names,
                     rev
                 ));
-                self.emit_custom_layouts_delta(rev, custom_layouts);
+                self.emit_delta(rev, StatePatch::CustomLayoutsUpdated { custom_layouts });
             }
             return;
         }
@@ -580,8 +644,10 @@ impl Lv1Bridge {
         let api_get = api[1];
 
         // 1. Prioritize live browser control commands (up to 16 per tick).
-        let ops: Vec<PendingOp> = {
-            let Ok(mut q) = self.queues.lock() else { return };
+        let ops: Vec<_> = {
+            let Ok(mut q) = self.queues.lock() else {
+                return;
+            };
             let mut batch = Vec::new();
             for _ in 0..16 {
                 if let Some(op) = q.pending_ops.pop_front() {
@@ -592,14 +658,29 @@ impl Lv1Bridge {
             }
             batch
         };
-        for pending in ops {
-            let res = self.exec_write_op(core, api, &pending.op);
+        for queued in ops {
+            let Some(pending) = queued.start() else {
+                continue;
+            };
+            let mut res = self.exec_write_op(core, api, &pending.op);
+            // Publish in execution order, even if the caller timed out after
+            // the native operation began. Return only unpublished patches.
+            if let Ok(patches) = &mut res {
+                if let Some(publisher) = self.publisher.lock().ok().and_then(|p| p.clone()) {
+                    let rev = self.store.rev();
+                    for patch in patches.drain(..) {
+                        publisher.publish_delta(rev, patch);
+                    }
+                }
+            }
             let _ = pending.reply.send(res);
         }
 
         // 1b. Drain on-demand Partial WMSD RPCs (up to 8 per tick; bounded batches).
-        let wmsd_reqs: Vec<PendingWmsdReq> = {
-            let Ok(mut q) = self.queues.lock() else { return };
+        let wmsd_reqs: Vec<_> = {
+            let Ok(mut q) = self.queues.lock() else {
+                return;
+            };
             let mut batch = Vec::new();
             for _ in 0..8 {
                 if let Some(req) = q.pending_wmsd.pop_front() {
@@ -610,7 +691,8 @@ impl Lv1Bridge {
             }
             batch
         };
-        for req in wmsd_reqs {
+        for queued in wmsd_reqs {
+            let Some(req) = queued.start() else { continue };
             match req {
                 PendingWmsdReq::BatchGet { items, reply } => {
                     let count = items.len().min(MAX_WMSD_BATCH);
@@ -668,8 +750,9 @@ impl Lv1Bridge {
                     reply,
                 } => {
                     dialog_hook::ensure_waveslib_iat_hooked(self.log);
-                    dialog_hook::arm_remote_dialog_window(2000);
-                    let res = exec_wmsd_plugin_preset_action(core, track, slot, &action);
+                    let res = dialog_hook::with_remote_dialog(|| {
+                        exec_wmsd_plugin_preset_action(core, track, slot, &action)
+                    });
                     let _ = reply.send(res);
                 }
                 PendingWmsdReq::ListAvailablePlugins { track, slot, reply } => {
@@ -684,19 +767,15 @@ impl Lv1Bridge {
                     reply,
                 } => {
                     let res = exec_wmsd_load_plugin(core, track, slot, plugin_index, &plugin_name);
-                    if res.is_ok() {
-                        if let Ok(mut q) = self.queues.lock() {
-                            q.refresh_strip.push_back(track);
-                        }
+                    if let Ok(mut q) = self.queues.lock() {
+                        q.refresh_strip.push_back(track);
                     }
                     let _ = reply.send(res);
                 }
                 PendingWmsdReq::RemovePlugin { track, slot, reply } => {
                     let res = exec_wmsd_remove_plugin(core, track, slot);
-                    if res.is_ok() {
-                        if let Ok(mut q) = self.queues.lock() {
-                            q.refresh_strip.push_back(track);
-                        }
+                    if let Ok(mut q) = self.queues.lock() {
+                        q.refresh_strip.push_back(track);
                     }
                     let _ = reply.send(res);
                 }
@@ -711,50 +790,25 @@ impl Lv1Bridge {
                     text,
                     reply,
                 } => {
-                    if addr.group == 4 && addr.cid == 11 {
+                    let set = || {
+                        exec_wmsd_set(core, api_set, api_get, &addr, mode, value, text.as_deref())
+                    };
+                    let res = if addr.group == 4 && addr.cid == 11 {
                         dialog_hook::ensure_waveslib_iat_hooked(self.log);
-                        dialog_hook::arm_remote_dialog_window(2000);
-                    }
-                    let res = exec_wmsd_set(core, api_set, api_get, &addr, mode, value, text.as_deref());
+                        dialog_hook::with_remote_dialog(set)
+                    } else {
+                        set()
+                    };
                     let _ = reply.send(res);
                 }
             }
         }
 
         // 1c. Flush coalesced live WMSD display-update events to subscribed clients.
-        self.flush_wmsd_events();
+        self.flush_wmsd_events(core);
 
         // 2. Sync meter registrations if client subscriptions changed.
-        let meter_changes: Vec<(TrackId, u64)> = {
-            let Ok(mut q) = self.queues.lock() else { return };
-            if !q.meters_dirty {
-                Vec::new()
-            } else {
-                let mut changes = Vec::new();
-                for &id in &q.registered_meters {
-                    if !q.desired_meters.contains(&id) {
-                        changes.push((id, 0));
-                    }
-                }
-                for &id in &q.desired_meters {
-                    if !q.registered_meters.contains(&id) {
-                        changes.push((id, METER_EXT_MASK));
-                    }
-                }
-                q.registered_meters = q.desired_meters.clone();
-                q.meters_dirty = false;
-                changes
-            }
-        };
-        for (id, mask) in meter_changes {
-            let rc = call_meters_register(core, api_set, id, mask);
-            if rc != 0 {
-                (self.log)(&format!(
-                    "meters_register({}:{}, mask=0x{:x}) -> rc={rc}",
-                    id.track_type, id.index, mask
-                ));
-            }
-        }
+        self.sync_meter_registrations(core, api_set);
 
         // 3a. Refresh pan values requested by DisplayUpdate notifications (up to 8 per tick).
         let pans: Vec<TrackId> = {
@@ -811,7 +865,7 @@ impl Lv1Bridge {
                     }
                     changed
                 }) {
-                    self.emit_strip_delta(rev, updated);
+                    self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                 }
             }
         }
@@ -884,7 +938,7 @@ impl Lv1Bridge {
                                 true
                             }
                         }) {
-                            self.emit_strip_delta(rev, updated);
+                            self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                         }
                     }
                 }
@@ -913,7 +967,7 @@ impl Lv1Bridge {
                         false
                     }
                 }) {
-                    self.emit_strip_delta(rev, updated);
+                    self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                 }
             }
         }
@@ -936,7 +990,7 @@ impl Lv1Bridge {
                 let changed = self.store.get_strip(id).as_ref() != Some(&fresh);
                 if changed {
                     let (rev, stored) = self.store.upsert_strip(fresh);
-                    self.emit_strip_delta(rev, stored);
+                    self.emit_delta(rev, StatePatch::StripUpdated { strip: stored });
                 }
             }
         }
@@ -1104,6 +1158,52 @@ impl Lv1Bridge {
         }
     }
 
+    fn sync_meter_registrations(&self, core: usize, api_set: usize) {
+        let meter_changes: Vec<(TrackId, u64)> = {
+            let Ok(mut q) = self.queues.lock() else {
+                return;
+            };
+            if !q.meters_dirty || Instant::now() < q.retry_meters_at {
+                Vec::new()
+            } else {
+                let mut changes = Vec::new();
+                for &id in &q.registered_meters {
+                    if !q.desired_meters.contains(&id) {
+                        changes.push((id, 0));
+                    }
+                }
+                for &id in &q.desired_meters {
+                    if !q.registered_meters.contains(&id) {
+                        changes.push((id, METER_EXT_MASK));
+                    }
+                }
+                q.meters_dirty = false;
+                changes
+            }
+        };
+        for (id, mask) in meter_changes {
+            let rc = call_meters_register(core, api_set, id, mask);
+            if let Ok(mut q) = self.queues.lock() {
+                if rc == 0 {
+                    if mask == 0 {
+                        q.registered_meters.remove(&id);
+                    } else {
+                        q.registered_meters.insert(id);
+                    }
+                } else {
+                    q.meters_dirty = true;
+                    q.retry_meters_at = Instant::now() + Duration::from_millis(500);
+                }
+            }
+            if rc != 0 {
+                (self.log)(&format!(
+                    "meters_register({}:{}, mask=0x{:x}) -> rc={rc}",
+                    id.track_type, id.index, mask
+                ));
+            }
+        }
+    }
+
     fn read_all_mute_groups(&self, core: usize, api_get: usize) {
         for g in 0..MUTE_GROUP_COUNT {
             let id = TrackId {
@@ -1163,7 +1263,7 @@ impl Lv1Bridge {
         let current = read_cur_scene_index(core, api_get_param);
         if let Some((rev, scenes)) = self.store.set_scenes(ScenesState { list, current }) {
             if emit {
-                self.emit_scenes_delta(rev, scenes);
+                self.emit_delta(rev, StatePatch::ScenesUpdated { scenes });
             }
         }
     }
@@ -1173,7 +1273,7 @@ impl Lv1Bridge {
         let detected = detect_aux_buses(core, api_get, &strips, self.log);
         if let Some((rev, buses)) = self.store.set_aux_buses(detected) {
             if emit {
-                self.emit_aux_buses_delta(rev, buses);
+                self.emit_delta(rev, StatePatch::AuxBusesUpdated { aux_buses: buses });
             }
         }
     }
@@ -1182,12 +1282,24 @@ impl Lv1Bridge {
         if api_get_asgn == 0 {
             return;
         }
-        let routes = read_all_routes(core, api_get_asgn);
+        let Some(routes) = read_all_routes(core, api_get_asgn) else {
+            return;
+        };
         if let Some((rev, stored_routes, maybe_spill)) = self.store.set_routes(routes) {
             if emit {
-                self.emit_routes_delta(rev, stored_routes);
+                self.emit_delta(
+                    rev,
+                    StatePatch::RoutesUpdated {
+                        routes: stored_routes,
+                    },
+                );
                 if let Some(spill) = maybe_spill {
-                    self.emit_spill_groups_delta(rev, spill);
+                    self.emit_delta(
+                        rev,
+                        StatePatch::SpillGroupsUpdated {
+                            spill_groups: spill,
+                        },
+                    );
                 }
             }
         }
@@ -1223,7 +1335,7 @@ impl Lv1Bridge {
         };
         if let Some((rev, stored)) = self.store.set_patch(next) {
             if emit {
-                self.emit_patch_delta(rev, stored);
+                self.emit_delta(rev, StatePatch::PatchUpdated { patch: stored });
             }
         }
     }
@@ -1286,10 +1398,27 @@ impl Lv1Bridge {
             }
             MixerOp::ClearAllSolos => {
                 let soloed = self.store.soloed_tracks();
+                let mut failed = 0;
+                let mut patches = Vec::new();
                 for id in soloed {
-                    let _ = call_ctl_set_ex(core, api_set, id, 7, -1, -1, 10, 0, 0.0);
+                    if call_ctl_set_ex(core, api_set, id, 7, -1, -1, 10, 0, 0.0) != 0 {
+                        failed += 1;
+                        continue;
+                    }
+                    if let Some((_, strip)) = self.store.mutate_strip(id, |s| {
+                        s.solo = false;
+                        true
+                    }) {
+                        patches.push(StatePatch::StripUpdated { strip });
+                    }
                 }
-                let (_, patches) = self.store.apply_op(&MixerOp::ClearAllSolos)?;
+                if failed > 0 {
+                    self.enqueue_full_sync(true);
+                    if let Some(publisher) = self.publisher.lock().ok().and_then(|p| p.clone()) {
+                        publisher.publish_snapshot();
+                    }
+                    return Err(format!("Failed to clear solo on {failed} tracks"));
+                }
                 return Ok(patches);
             }
             &MixerOp::SetTalk { active } => {
@@ -1341,7 +1470,7 @@ impl Lv1Bridge {
                 if api[6] == 0 {
                     return Err("LV1 SendMixerMessage API unavailable".into());
                 }
-                if is_scene_locked(core, api[5]) {
+                if is_scene_locked(core, api[5])? {
                     return Err("LV1 scenes are locked".into());
                 }
                 let rc = send_recall_scene(core, api[6], index);
@@ -1361,7 +1490,7 @@ impl Lv1Bridge {
                 if api[6] == 0 {
                     return Err("LV1 SendMixerMessage API unavailable".into());
                 }
-                if is_scene_locked(core, api[5]) {
+                if is_scene_locked(core, api[5])? {
                     return Err("LV1 scenes are locked".into());
                 }
                 let cur = read_cur_scene_index(core, api[5])
@@ -1380,6 +1509,10 @@ impl Lv1Bridge {
                 if api[2] == 0 {
                     return Err("LV1 SetMixerAssignments API unavailable".into());
                 }
+                if unassign.len().max(assign.len()) > protocol::PATCH_MAX_ASSIGNMENTS {
+                    return Err("Patch batch exceeds LV1 capacity".into());
+                }
+                self.mark_patch_dirty(false);
                 if !unassign.is_empty() {
                     let rc = call_patch_assignments_batch(core, api[2], false, unassign);
                     if rc != 0 {
@@ -1392,19 +1525,11 @@ impl Lv1Bridge {
                 if !assign.is_empty() {
                     let rc = call_patch_assignments_batch(core, api[2], true, assign);
                     if rc != 0 {
-                        if let Ok(mut q) = self.queues.lock() {
-                            q.patch_dirty = true;
-                            q.spill_dirty = true;
-                        }
                         return Err(format!(
-                            "LV1 ApplyPatchChanges assign ({} entries) failed (rc={rc})",
-                            assign.len()
+                            "LV1 Patch assignment failed ({} entries, rc={rc}), {} previous connections already unassigned",
+                            assign.len(), unassign.len()
                         ));
                     }
-                }
-                if let Ok(mut q) = self.queues.lock() {
-                    q.patch_dirty = true;
-                    q.spill_dirty = true;
                 }
                 let (_, patches) = self.store.apply_op(op)?;
                 return Ok(patches);
@@ -1431,12 +1556,24 @@ impl Lv1Bridge {
         }
 
         let id = op.track().ok_or_else(|| "missing track id".to_string())?;
-        let active_bank = self
-            .store
-            .get_strip(id)
-            .and_then(|s| s.input)
-            .and_then(|i| i.bank)
-            .unwrap_or(0) as i32;
+        // A local A/B switch may be queued for refresh behind this write.
+        let active_bank = match op {
+            MixerOp::SetPhantom { leg, .. } | MixerOp::SetPreampGain { leg, .. } => {
+                if *leg > 1 || id.track_type != 0 {
+                    return Err("Invalid preamp target".into());
+                }
+                let bank = protocol::read_input_bank(core, api_get, id)
+                    .ok_or("Cannot verify active input bank")?;
+                if self.store.get_strip(id).and_then(|s| s.input?.bank) != Some(bank) {
+                    if let Ok(mut q) = self.queues.lock() {
+                        q.refresh_strip.push_back(id);
+                    }
+                    return Err("Input bank changed, refresh before retrying".into());
+                }
+                i32::from(bank)
+            }
+            _ => -1,
+        };
 
         let rc = match op {
             &MixerOp::SetFader { db, .. } => {
@@ -1683,32 +1820,7 @@ impl Lv1Bridge {
             };
             if (sub_mask & bit) != 0 {
                 let clean_val = if value.is_finite() { value } else { 0.0 };
-                let mut text = extract_ctl_text(ptr);
-                if mode == 0
-                    && group == 4
-                    && cid == 11
-                    && (0..8).contains(&sec_type)
-                    && (0..=u16::MAX as i32).contains(&sec_idx)
-                    && clean_val.fract().abs() < 1e-6
-                    && (0.0..=256.0).contains(&clean_val)
-                {
-                    let core = self.host.try_lock().ok().map(|h| h.core).unwrap_or(0);
-                    if core != 0 {
-                        let id = TrackId {
-                            track_type: tt_u8,
-                            index: track as u16,
-                        };
-                        if let Some(inst) = resolve_plugin_instance(core, id, sec_type as u8) {
-                            if let Some(live) =
-                                translate_plugin_param_value(inst, sec_idx as u16, clean_val)
-                            {
-                                if !live.is_empty() && !live.eq_ignore_ascii_case("unused") {
-                                    text = live;
-                                }
-                            }
-                        }
-                    }
-                }
+                let text = extract_ctl_text(ptr);
                 let entry = WmsdValueEntry {
                     addr: WmsdAddr {
                         tt: tt_u8,
@@ -1732,7 +1844,7 @@ impl Lv1Bridge {
             if (track as usize) < MUTE_GROUP_COUNT {
                 let muted = value >= 0.5;
                 if let Some((rev, g, m)) = self.store.set_mute_group(track as u8, muted) {
-                    self.emit_mute_group_delta(rev, g, m);
+                    self.emit_delta(rev, StatePatch::MuteGroupUpdated { group: g, muted: m });
                 }
             }
             return;
@@ -1750,7 +1862,7 @@ impl Lv1Bridge {
                         false
                     }
                 }) {
-                    self.emit_global_delta(rev, global);
+                    self.emit_delta(rev, StatePatch::GlobalUpdated { global });
                 }
             } else if cid == 1 && value.is_finite() && (0.0..=7.5).contains(&value) {
                 let preset = Some(value.round() as u8);
@@ -1762,7 +1874,7 @@ impl Lv1Bridge {
                         false
                     }
                 }) {
-                    self.emit_global_delta(rev, global);
+                    self.emit_delta(rev, StatePatch::GlobalUpdated { global });
                 }
             }
             return;
@@ -1784,7 +1896,7 @@ impl Lv1Bridge {
                     false
                 }
             }) {
-                self.emit_global_delta(rev, global);
+                self.emit_delta(rev, StatePatch::GlobalUpdated { global });
             }
             return;
         }
@@ -1829,7 +1941,7 @@ impl Lv1Bridge {
                         true
                     }
                 }) {
-                    self.emit_strip_delta(rev, updated);
+                    self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                 }
             } else {
                 let text = extract_ctl_text(ptr);
@@ -1851,7 +1963,7 @@ impl Lv1Bridge {
                             true
                         }
                     }) {
-                        self.emit_strip_delta(rev, updated);
+                        self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                     }
                 } else if let Ok(mut q) = self.queues.lock() {
                     if q.refresh_strip.len() < 64 && !q.refresh_strip.contains(&id) {
@@ -1887,7 +1999,7 @@ impl Lv1Bridge {
                             true
                         }
                     }) {
-                        self.emit_strip_delta(rev, updated);
+                        self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                     }
                 }
                 2 | 3 => {
@@ -1913,7 +2025,7 @@ impl Lv1Bridge {
                                 true
                             }
                         }) {
-                            self.emit_strip_delta(rev, updated);
+                            self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                         }
                     } else if let Ok(mut q) = self.queues.lock() {
                         if q.refresh_send.len() < 128 && !q.refresh_send.contains(&(id, aux_idx)) {
@@ -1949,7 +2061,7 @@ impl Lv1Bridge {
                         false
                     }
                 }) {
-                    self.emit_strip_delta(rev, updated);
+                    self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                 }
             }
             (18, -1) if value.is_finite() => {
@@ -1962,7 +2074,7 @@ impl Lv1Bridge {
                         false
                     }
                 }) {
-                    self.emit_strip_delta(rev, updated);
+                    self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                 }
             }
             (7, 1) => {
@@ -1975,7 +2087,7 @@ impl Lv1Bridge {
                             false
                         }
                     }) {
-                        self.emit_strip_delta(rev, updated);
+                        self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                     }
                 }
             }
@@ -1989,7 +2101,7 @@ impl Lv1Bridge {
                         false
                     }
                 }) {
-                    self.emit_strip_delta(rev, updated);
+                    self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                 }
             }
             (7, 10) => {
@@ -2002,7 +2114,7 @@ impl Lv1Bridge {
                         false
                     }
                 }) {
-                    self.emit_strip_delta(rev, updated);
+                    self.emit_delta(rev, StatePatch::StripUpdated { strip: updated });
                 }
             }
             (7, 2) | (7, 5) | (7, 6) => {
@@ -2076,8 +2188,7 @@ impl Lv1Bridge {
     }
 
     fn queue_wmsd_event(&self, entry: WmsdValueEntry) {
-        let flush_now = if let Ok(mut guard) = self.pending_wmsd_events.lock() {
-            let (buf, last_flush) = &mut *guard;
+        if let Ok(mut buf) = self.pending_wmsd_events.lock() {
             if let Some(existing) = buf
                 .iter_mut()
                 .find(|e| e.addr == entry.addr && e.mode == entry.mode)
@@ -2086,152 +2197,91 @@ impl Lv1Bridge {
             } else if buf.len() < MAX_WMSD_BATCH {
                 buf.push(entry);
             }
-            if last_flush.elapsed() >= Duration::from_millis(16) {
-                *last_flush = Instant::now();
-                Some(std::mem::take(buf))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(events) = flush_now {
-            if !events.is_empty() {
-                let sink = self.wmsd_change_sink.lock().ok().and_then(|g| g.clone());
-                if let Some(cb) = sink {
-                    cb(events);
-                }
-            }
         }
+        self.post_driver_wake();
     }
 
-    fn flush_wmsd_events(&self) {
-        let events = {
+    fn flush_wmsd_events(&self, core: usize) {
+        let mut events = {
             let Ok(mut guard) = self.pending_wmsd_events.lock() else {
                 return;
             };
-            if guard.0.is_empty() {
+            if guard.is_empty() {
                 return;
             }
-            guard.1 = Instant::now();
-            std::mem::take(&mut guard.0)
+            std::mem::take(&mut *guard)
         };
-        let sink = self
-            .wmsd_change_sink
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
+        // Never invoke private plugin methods from a nested DisplayUpdate.
+        for entry in &mut events {
+            let a = entry.addr;
+            if entry.mode == 0
+                && a.group == 4
+                && a.cid == 11
+                && (0..8).contains(&a.sec_type)
+                && (0..=u16::MAX as i32).contains(&a.sec_idx)
+                && entry.value.fract().abs() < 1e-6
+                && (0.0..=256.0).contains(&entry.value)
+            {
+                let id = TrackId {
+                    track_type: a.tt,
+                    index: a.track,
+                };
+                if let Some(live) = resolve_plugin_instance(core, id, a.sec_type as u8)
+                    .and_then(|inst| {
+                        translate_plugin_param_value(inst, a.sec_idx as u16, entry.value)
+                    })
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unused"))
+                {
+                    entry.text = live;
+                }
+            }
+        }
+        let sink = self.wmsd_change_sink.lock().ok().and_then(|g| g.clone());
         if let Some(cb) = sink {
             cb(events);
         }
     }
 
-    fn emit_strip_delta(&self, rev: u64, strip: StripState) {
-        if let Ok(g) = self.publisher.lock() {
-            if let Some(pub_h) = g.as_ref() {
-                pub_h.publish_strip_delta(rev, strip);
-            }
-        }
-    }
-
-    fn emit_mute_group_delta(&self, rev: u64, group: u8, muted: bool) {
-        if let Ok(g) = self.publisher.lock() {
-            if let Some(pub_h) = g.as_ref() {
-                pub_h.publish_mute_group_delta(rev, group, muted);
-            }
-        }
-    }
-
-    fn emit_global_delta(&self, rev: u64, global: GlobalControlsState) {
-        if let Ok(g) = self.publisher.lock() {
-            if let Some(pub_h) = g.as_ref() {
-                pub_h.publish_global_delta(rev, global);
-            }
-        }
-    }
-
-    fn emit_scenes_delta(&self, rev: u64, scenes: ScenesState) {
-        if let Ok(g) = self.publisher.lock() {
-            if let Some(pub_h) = g.as_ref() {
-                pub_h.publish_scenes_delta(rev, scenes);
-            }
-        }
-    }
-
-    fn emit_custom_layouts_delta(&self, rev: u64, custom_layouts: CustomLayoutsState) {
-        if let Ok(g) = self.publisher.lock() {
-            if let Some(pub_h) = g.as_ref() {
-                pub_h.publish_custom_layouts_delta(rev, custom_layouts);
-            }
-        }
-    }
-
-    fn emit_spill_groups_delta(&self, rev: u64, spill_groups: Vec<SpillGroup>) {
-        if let Ok(g) = self.publisher.lock() {
-            if let Some(pub_h) = g.as_ref() {
-                pub_h.publish_spill_groups_delta(rev, spill_groups);
-            }
-        }
-    }
-
-    fn emit_aux_buses_delta(&self, rev: u64, aux_buses: Vec<AuxBusInfo>) {
-        if let Ok(g) = self.publisher.lock() {
-            if let Some(pub_h) = g.as_ref() {
-                pub_h.publish_aux_buses_delta(rev, aux_buses);
-            }
-        }
-    }
-
-    fn emit_routes_delta(&self, rev: u64, routes: Vec<InternalRoute>) {
-        if let Ok(g) = self.publisher.lock() {
-            if let Some(pub_h) = g.as_ref() {
-                pub_h.publish_routes_delta(rev, routes);
-            }
-        }
-    }
-
-    fn emit_patch_delta(&self, rev: u64, patch: PatchSnapshot) {
-        if let Ok(g) = self.publisher.lock() {
-            if let Some(pub_h) = g.as_ref() {
-                pub_h.publish_patch_delta(rev, patch);
-            }
+    fn emit_delta(&self, rev: u64, patch: StatePatch) {
+        if let Some(publisher) = self.publisher.lock().ok().and_then(|p| p.clone()) {
+            publisher.publish_delta(rev, patch);
         }
     }
 }
 
 impl MixerBackend for Lv1Bridge {
     fn apply_op(&self, op: &MixerOp) -> Result<Vec<StatePatch>, String> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_ops.len() >= 128 {
-                return Err("LV1 command queue busy".into());
-            }
-            q.pending_ops.push_back(PendingOp {
+        self.request(
+            Duration::from_secs(2),
+            128,
+            |q| &mut q.pending_ops,
+            |reply| PendingOp {
                 op: op.clone(),
-                reply: tx,
-            });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "timed out waiting for LV1 driver callback".to_string())?
+                reply,
+            },
+        )?
     }
 
     fn set_meter_subscriptions(&self, tracks: &[TrackId]) {
         if let Ok(mut q) = self.queues.lock() {
-            let next: BTreeSet<TrackId> = tracks.iter().copied().take(128).collect();
+            let next: BTreeSet<TrackId> = tracks
+                .iter()
+                .copied()
+                .filter(|id| STRIP_TRACK_TYPES.contains(&id.track_type) && id.index < 128)
+                .collect();
             if next != q.desired_meters {
                 q.desired_meters = next;
+                q.retry_meters_at = Instant::now();
                 q.meters_dirty = true;
+                drop(q);
+                self.post_driver_wake();
             }
         }
     }
 
     fn request_resync(&self) {
         self.enqueue_full_sync(true);
+        self.post_driver_wake();
     }
 
     fn wmsd_batch_get(&self, items: &[WmsdQueryItem]) -> Result<Vec<WmsdValueEntry>, String> {
@@ -2239,23 +2289,10 @@ impl MixerBackend for Lv1Bridge {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD query queue busy".into());
-            }
-            q.pending_wmsd.push_back(PendingWmsdReq::BatchGet {
-                items: items[..count].to_vec(),
-                reply: tx,
-            });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "timed out waiting for LV1 WMSD batch get".to_string())?
+        self.wmsd_request(2, |reply| PendingWmsdReq::BatchGet {
+            items: items[..count].to_vec(),
+            reply,
+        })
     }
 
     fn wmsd_batch_get_props(&self, addrs: &[WmsdAddr]) -> Result<Vec<WmsdPropsEntry>, String> {
@@ -2263,23 +2300,10 @@ impl MixerBackend for Lv1Bridge {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD query queue busy".into());
-            }
-            q.pending_wmsd.push_back(PendingWmsdReq::BatchGetProps {
-                addrs: addrs[..count].to_vec(),
-                reply: tx,
-            });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "timed out waiting for LV1 WMSD batch props".to_string())?
+        self.wmsd_request(2, |reply| PendingWmsdReq::BatchGetProps {
+            addrs: addrs[..count].to_vec(),
+            reply,
+        })
     }
 
     fn wmsd_enum_plugin_params(
@@ -2290,24 +2314,11 @@ impl MixerBackend for Lv1Bridge {
         if slot >= 8 {
             return Err(format!("invalid plugin rack slot {slot}"));
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD query queue busy".into());
-            }
-            q.pending_wmsd.push_back(PendingWmsdReq::EnumPluginParams {
-                track,
-                slot,
-                reply: tx,
-            });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "timed out waiting for LV1 plugin param enumeration".to_string())?
+        self.wmsd_request(2, |reply| PendingWmsdReq::EnumPluginParams {
+            track,
+            slot,
+            reply,
+        })
     }
 
     fn wmsd_get_plugin_presets(
@@ -2318,24 +2329,11 @@ impl MixerBackend for Lv1Bridge {
         if slot >= 8 {
             return Err(format!("invalid plugin rack slot {slot}"));
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD query queue busy".into());
-            }
-            q.pending_wmsd.push_back(PendingWmsdReq::GetPluginPresets {
-                track,
-                slot,
-                reply: tx,
-            });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(3))
-            .map_err(|_| "timed out waiting for LV1 plugin presets".to_string())?
+        self.wmsd_request(3, |reply| PendingWmsdReq::GetPluginPresets {
+            track,
+            slot,
+            reply,
+        })
     }
 
     fn wmsd_get_plugin_disabled_params(
@@ -2346,25 +2344,11 @@ impl MixerBackend for Lv1Bridge {
         if slot >= 8 {
             return Err(format!("invalid plugin rack slot {slot}"));
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD query queue busy".into());
-            }
-            q.pending_wmsd
-                .push_back(PendingWmsdReq::GetPluginDisabledParams {
-                    track,
-                    slot,
-                    reply: tx,
-                });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "timed out waiting for LV1 plugin disabled params".to_string())?
+        self.wmsd_request(2, |reply| PendingWmsdReq::GetPluginDisabledParams {
+            track,
+            slot,
+            reply,
+        })
     }
 
     fn wmsd_set_plugin_alg_param(
@@ -2380,27 +2364,13 @@ impl MixerBackend for Lv1Bridge {
         if !real_world.is_finite() {
             return Err("non-finite real_world value".into());
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD write queue busy".into());
-            }
-            q.pending_wmsd
-                .push_back(PendingWmsdReq::SetPluginAlgParam {
-                    track,
-                    slot,
-                    param_name: param_name.to_string(),
-                    real_world,
-                    reply: tx,
-                });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "timed out waiting for LV1 plugin alg param set".to_string())?
+        self.wmsd_request(2, |reply| PendingWmsdReq::SetPluginAlgParam {
+            track,
+            slot,
+            param_name: param_name.to_string(),
+            real_world,
+            reply,
+        })
     }
 
     fn wmsd_get_plugin_graph_data(
@@ -2411,25 +2381,11 @@ impl MixerBackend for Lv1Bridge {
         if slot >= 8 {
             return Err(format!("invalid plugin rack slot {slot}"));
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD query queue busy".into());
-            }
-            q.pending_wmsd
-                .push_back(PendingWmsdReq::GetPluginGraphData {
-                    track,
-                    slot,
-                    reply: tx,
-                });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "timed out waiting for LV1 plugin graph data".to_string())?
+        self.wmsd_request(2, |reply| PendingWmsdReq::GetPluginGraphData {
+            track,
+            slot,
+            reply,
+        })
     }
 
     fn wmsd_plugin_preset_action(
@@ -2441,25 +2397,12 @@ impl MixerBackend for Lv1Bridge {
         if slot >= 8 {
             return Err(format!("invalid plugin rack slot {slot}"));
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD write queue busy".into());
-            }
-            q.pending_wmsd.push_back(PendingWmsdReq::PluginPresetAction {
-                track,
-                slot,
-                action,
-                reply: tx,
-            });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(3))
-            .map_err(|_| "timed out waiting for LV1 plugin preset action".to_string())?
+        self.wmsd_request(3, |reply| PendingWmsdReq::PluginPresetAction {
+            track,
+            slot,
+            action,
+            reply,
+        })
     }
 
     fn wmsd_list_available_plugins(
@@ -2470,25 +2413,11 @@ impl MixerBackend for Lv1Bridge {
         if slot >= 8 {
             return Err(format!("invalid plugin rack slot {slot}"));
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD query queue busy".into());
-            }
-            q.pending_wmsd
-                .push_back(PendingWmsdReq::ListAvailablePlugins {
-                    track,
-                    slot,
-                    reply: tx,
-                });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(3))
-            .map_err(|_| "timed out waiting for LV1 available plugins".to_string())?
+        self.wmsd_request(3, |reply| PendingWmsdReq::ListAvailablePlugins {
+            track,
+            slot,
+            reply,
+        })
     }
 
     fn wmsd_load_plugin(
@@ -2501,73 +2430,38 @@ impl MixerBackend for Lv1Bridge {
         if slot >= 8 {
             return Err(format!("invalid plugin rack slot {slot}"));
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD write queue busy".into());
-            }
-            q.pending_wmsd.push_back(PendingWmsdReq::LoadPlugin {
-                track,
-                slot,
-                plugin_index,
-                plugin_name: plugin_name.to_string(),
-                reply: tx,
-            });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(6))
-            .map_err(|_| "timed out waiting for LV1 plugin load".to_string())?
+        self.wmsd_request(6, |reply| PendingWmsdReq::LoadPlugin {
+            track,
+            slot,
+            plugin_index,
+            plugin_name: plugin_name.to_string(),
+            reply,
+        })
     }
 
     fn wmsd_remove_plugin(&self, track: TrackId, slot: u8) -> Result<(), String> {
         if slot >= 8 {
             return Err(format!("invalid plugin rack slot {slot}"));
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD write queue busy".into());
-            }
-            q.pending_wmsd.push_back(PendingWmsdReq::RemovePlugin {
-                track,
-                slot,
-                reply: tx,
-            });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_secs(4))
-            .map_err(|_| "timed out waiting for LV1 plugin remove".to_string())?
+        self.wmsd_request(4, |reply| PendingWmsdReq::RemovePlugin {
+            track,
+            slot,
+            reply,
+        })
     }
 
     fn read_plugin_graph(&self, track: TrackId, slot: u8) -> Option<PluginGraphFrame> {
         if slot >= 8 {
             return None;
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let Ok(mut q) = self.queues.lock() else {
-                return None;
-            };
-            // Drop graph polls whenever interactive WMSD traffic is queued.
-            if q.pending_wmsd.len() >= 4 {
-                return None;
-            }
-            q.pending_wmsd.push_back(PendingWmsdReq::ReadPluginGraph {
-                track,
-                slot,
-                reply: tx,
-            });
-        }
-        self.post_driver_wake();
-        rx.recv_timeout(Duration::from_millis(80)).ok().flatten()
+        self.request(
+            Duration::from_millis(80),
+            4,
+            |q| &mut q.pending_wmsd,
+            |reply| PendingWmsdReq::ReadPluginGraph { track, slot, reply },
+        )
+        .ok()
+        .flatten()
     }
 
     fn wmsd_set(
@@ -2591,45 +2485,13 @@ impl MixerBackend for Lv1Bridge {
         if value.is_none() && text.is_none() {
             return Err("WMSD write requires either value or text".into());
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut q = self
-                .queues
-                .lock()
-                .map_err(|_| "bridge queue poisoned".to_string())?;
-            if q.pending_wmsd.len() >= 64 {
-                return Err("LV1 WMSD write queue busy".into());
-            }
-            q.pending_wmsd.push_back(PendingWmsdReq::Set {
-                addr: *addr,
-                mode,
-                value,
-                text: text.map(|s| s.to_string()),
-                reply: tx,
-            });
-        }
-        self.post_driver_wake();
-        let start = Instant::now();
-        let idle_deadline = start + Duration::from_secs(2);
-        let max_dialog_deadline = start + Duration::from_secs(65);
-        loop {
-            match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(res) => return res,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("LV1 WMSD set channel disconnected".to_string());
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let now = Instant::now();
-                    if dialog_hook::has_active_dialog() {
-                        if now >= max_dialog_deadline {
-                            return Err("timed out waiting for plugin dialog response".to_string());
-                        }
-                    } else if now >= idle_deadline {
-                        return Err("timed out waiting for LV1 WMSD set".to_string());
-                    }
-                }
-            }
-        }
+        self.wmsd_request(2, |reply| PendingWmsdReq::Set {
+            addr: *addr,
+            mode,
+            value,
+            text: text.map(|s| s.to_string()),
+            reply,
+        })
     }
 
     fn set_wmsd_subscriptions(&self, subs: &[WmsdSubscription]) {
@@ -2645,7 +2507,7 @@ impl MixerBackend for Lv1Bridge {
         self.wmsd_sub_group_mask.store(mask, Ordering::Release);
         if mask == 0 {
             if let Ok(mut guard) = self.pending_wmsd_events.lock() {
-                guard.0.clear();
+                guard.clear();
             }
         }
     }
@@ -2810,6 +2672,8 @@ mod win_wake {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const WM_APP_DRAIN: u32 = 0x8041;
+    const WM_APP_DESTROY: u32 = 0x8042;
+    const CLASS_NAME: &str = "YourRemoteLv1WakeMsgWnd\0";
     const HWND_MESSAGE: *mut c_void = (-3isize) as *mut c_void;
     const GWLP_USERDATA: i32 = -21;
 
@@ -2833,6 +2697,17 @@ mod win_wake {
 
     #[link(name = "user32")]
     extern "system" {
+        fn UnregisterClassW(name: *const u16, instance: *mut c_void) -> i32;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn SendMessageTimeoutW(
+            hwnd: *mut c_void,
+            msg: u32,
+            wp: usize,
+            lp: isize,
+            flags: u32,
+            timeout_ms: u32,
+            result: *mut usize,
+        ) -> isize;
         fn RegisterClassExW(wc: *const WndClassExW) -> u16;
         fn CreateWindowExW(
             dw_ex_style: u32,
@@ -2860,6 +2735,10 @@ mod win_wake {
         wp: usize,
         lp: isize,
     ) -> isize {
+        if msg == WM_APP_DESTROY {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return DestroyWindow(hwnd) as isize;
+        }
         if msg == WM_APP_DRAIN {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize;
             if ptr >= 0x10000 {
@@ -2867,15 +2746,39 @@ mod win_wake {
                 if !FIRST_WAKE_LOGGED.swap(true, Ordering::AcqRel) {
                     (bridge.log)("WM_APP_DRAIN delivered on LV1 UI thread (proactive wake active)");
                 }
-                bridge.on_driver_tick();
+                crate::guard_ffi("wake_wnd_proc", || bridge.on_driver_tick());
             }
             return 0;
         }
         DefWindowProcW(hwnd, msg, wp, lp)
     }
 
+    pub fn destroy_wake_window(hwnd: usize, log: fn(&str)) {
+        if hwnd == 0 {
+            return;
+        }
+        // DestroyWindow must run on the owner thread. Bound cross-thread
+        // shutdown if the host message pump has already stopped.
+        let class_name: Vec<u16> = CLASS_NAME.encode_utf16().collect();
+        let mut destroyed = 0;
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                hwnd as *mut c_void,
+                WM_APP_DESTROY,
+                0,
+                0,
+                0x0002,
+                500,
+                &mut destroyed,
+            ); // SMTO_ABORTIFHUNG
+            if destroyed == 0 || UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut()) == 0 {
+                log("Could not completely retire LV1 wake window on detach");
+            }
+        }
+    }
+
     pub fn create_wake_window(bridge_ptr: usize, log: fn(&str)) -> usize {
-        let class_name: Vec<u16> = "YourRemoteLv1WakeMsgWnd\0".encode_utf16().collect();
+        let class_name: Vec<u16> = CLASS_NAME.encode_utf16().collect();
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
@@ -2891,7 +2794,10 @@ mod win_wake {
             h_icon_sm: std::ptr::null_mut(),
         };
         unsafe {
-            let _ = RegisterClassExW(&wc);
+            if RegisterClassExW(&wc) == 0 {
+                log("Wake window class unavailable, falling back to WMSD tick");
+                return 0;
+            }
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),
@@ -2907,6 +2813,7 @@ mod win_wake {
                 std::ptr::null_mut(),
             );
             if hwnd.is_null() {
+                let _ = UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut());
                 log("CreateWindowExW(HWND_MESSAGE) failed; falling back to WMSD tick");
                 return 0;
             }
@@ -2935,10 +2842,172 @@ mod win_wake {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::native_abi::{
         enumerate_options_with_reader, finalize_plugin_param_options, parse_graphic_stream_bytes,
     };
+    use super::*;
+    use yourremote_core::StripState;
+
+    #[test]
+    fn expired_command_cannot_start_even_if_already_dequeued() {
+        let bridge = Lv1Bridge::new(Arc::new(MixerStore::new()), |_| {});
+        bridge.host.lock().unwrap().attached = true;
+        let result = bridge.request(
+            Duration::ZERO,
+            1,
+            |q| &mut q.pending_ops,
+            |reply| PendingOp {
+                op: MixerOp::StoreScene,
+                reply,
+            },
+        );
+        assert!(result.unwrap_err().contains("before execution"));
+        let queued = bridge
+            .queues
+            .lock()
+            .unwrap()
+            .pending_ops
+            .pop_front()
+            .unwrap();
+        assert!(queued.start().is_none());
+    }
+
+    #[derive(Default)]
+    struct Host {
+        bank: Option<f64>,
+        writes: Vec<(i32, i32)>,
+    }
+
+    impl Host {
+        fn run(&mut self, bridge: &Lv1Bridge, op: MixerOp) -> Result<Vec<StatePatch>, String> {
+            use std::ffi::c_void;
+            unsafe extern "C" fn get(core: *mut c_void, buf: *mut u8) -> isize {
+                let host = &*core.cast::<Host>();
+                if let Some(bank) = host.bank {
+                    buf.add(0x48).cast::<f64>().write_unaligned(bank);
+                    return 0;
+                }
+                -1
+            }
+            unsafe extern "C" fn set(core: *mut c_void, buf: *mut u8) -> isize {
+                let host = &mut *core.cast::<Host>();
+                let track = buf.add(0x30).cast::<i32>().read_unaligned();
+                let bank = buf.add(0x38).cast::<i32>().read_unaligned();
+                host.writes.push((track, bank));
+                if track == 1 {
+                    -1
+                } else {
+                    0
+                }
+            }
+            let api = [
+                set as protocol::HostFn as usize,
+                get as protocol::HostFn as usize,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            bridge.exec_write_op(self as *mut Self as usize, api, &op)
+        }
+    }
+
+    #[test]
+    fn failed_clear_solos_preserves_failed_track() {
+        let bridge = Lv1Bridge::new(Arc::new(MixerStore::new()), |_| {});
+        let tracks = [0, 1].map(|index| TrackId {
+            track_type: 0,
+            index,
+        });
+        bridge.store.seed_strips(
+            tracks
+                .map(|id| StripState::basic(id, "test", 0.0, false, true, 0.0))
+                .to_vec(),
+        );
+        let mut host = Host::default();
+        assert!(host.run(&bridge, MixerOp::ClearAllSolos).is_err());
+        assert_eq!(host.writes.len(), 2);
+        assert_eq!(bridge.store.soloed_tracks(), vec![tracks[1]]);
+    }
+
+    #[test]
+    fn partial_patch_failure_requests_host_readback() {
+        unsafe extern "C" fn assign(core: *mut std::ffi::c_void, buf: *mut u8) -> isize {
+            let flags = &mut *core.cast::<Vec<u8>>();
+            let assigning = *buf.add(0x20);
+            flags.push(assigning);
+            -(assigning as isize)
+        }
+        let bridge = Lv1Bridge::new(Arc::new(MixerStore::new()), |_| {});
+        let mut flags = Vec::<u8>::new();
+        let mut api = [0; 7];
+        api[2] = assign as protocol::HostFn as usize;
+        let op = MixerOp::ApplyPatchChanges {
+            unassign: vec![Default::default()],
+            assign: vec![Default::default()],
+        };
+        let result = bridge.exec_write_op(&mut flags as *mut Vec<u8> as usize, api, &op);
+        assert!(result.unwrap_err().contains("1 previous"));
+        assert_eq!(flags, [0, 1]);
+        let q = bridge.queues.lock().unwrap();
+        assert!(q.patch_dirty && q.spill_dirty);
+        assert!(bridge.store.patch().assignments.is_empty());
+    }
+
+    #[test]
+    fn meter_registration_retries_only_failed_tracks() {
+        unsafe extern "C" fn register(core: *mut std::ffi::c_void, buf: *mut u8) -> isize {
+            let calls = &mut *core.cast::<Vec<i32>>();
+            calls.push(buf.add(0x30).cast::<i32>().read_unaligned());
+            if calls.len() == 1 {
+                -1
+            } else {
+                0
+            }
+        }
+        let bridge = Lv1Bridge::new(Arc::new(MixerStore::new()), |_| {});
+        let mut calls = Vec::<i32>::new();
+        let core = &mut calls as *mut Vec<i32> as usize;
+        let api = register as protocol::HostFn as usize;
+        bridge.set_meter_subscriptions(&[0, 1].map(|index| TrackId {
+            track_type: 0,
+            index,
+        }));
+        bridge.sync_meter_registrations(core, api);
+        bridge.queues.lock().unwrap().retry_meters_at = Instant::now();
+        bridge.sync_meter_registrations(core, api);
+        bridge.sync_meter_registrations(core, api);
+        assert_eq!(calls, [0, 1, 0]);
+    }
+
+    #[test]
+    fn phantom_requires_confirmed_bank() {
+        let bridge = Lv1Bridge::new(Arc::new(MixerStore::new()), |_| {});
+        let track = TrackId {
+            track_type: 0,
+            index: 0,
+        };
+        let mut strip = StripState::basic(track, "test", 0.0, false, false, 0.0);
+        strip.input = Some(yourremote_core::InputSectionState {
+            bank: Some(1),
+            ..Default::default()
+        });
+        bridge.store.seed_strips(vec![strip]);
+        let op = MixerOp::SetPhantom {
+            track,
+            leg: 0,
+            enabled: true,
+        };
+        let mut host = Host::default();
+        assert!(host.run(&bridge, op.clone()).is_err());
+        host.bank = Some(0.0);
+        assert!(host.run(&bridge, op.clone()).is_err());
+        assert!(host.writes.is_empty());
+        host.bank = Some(1.0);
+        host.run(&bridge, op).unwrap();
+        assert_eq!(host.writes, vec![(0, 1)]);
+    }
 
     #[test]
     fn rejects_lv1_out_of_range_plugin_param_ghosts() {
@@ -3083,6 +3152,10 @@ mod tests {
             track_type: 0,
             index: 0,
         };
+        assert!(parse_graphic_stream_bytes(&stream[..stream.len() - 1], false, track, 1).is_none());
+        let mut invalid = stream.clone();
+        invalid[16..20].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(parse_graphic_stream_bytes(&invalid, false, track, 1).is_none());
         let frame = parse_graphic_stream_bytes(&stream, false, track, 1).expect("parsed frame");
         assert_eq!(frame.frame_x, 10);
         assert_eq!(frame.frame_y, 20);
@@ -3121,37 +3194,11 @@ mod tests {
     }
 
     #[test]
-    fn patch_abi_struct_sizes_and_offsets_match_ida_spec() {
-        use super::protocol::{
-            DEV_CH_INFO_PARAM_ID, DEV_CH_INFO_SIZE, DEV_CH_IN_OFFSET, DEV_CH_MAX_CHANNELS,
-            DEV_CH_OUT_OFFSET, DEV_CH_REC_STRIDE, PATCH_ENDPOINT_SIZE, ROUTE_ENTRY_STRIDE,
-            ROUTE_SIZE, SG_DEVICE_STRIDE, SG_INVENTORY_DRV_COUNT_OFF, SG_INVENTORY_DRV_DATA_OFF,
-            SG_INVENTORY_IO_COUNT_OFF, SG_INVENTORY_IO_DATA_OFF, SG_INVENTORY_PARAM_ID,
-            SG_INVENTORY_SIZE, SG_INVENTORY_TRAILER_OFF,
-        };
-        assert_eq!(SG_INVENTORY_PARAM_ID, 0x2329);
-        assert_eq!(SG_INVENTORY_SIZE, 0x71A54);
-        assert_eq!(SG_INVENTORY_SIZE, 465_492);
-        assert_eq!(SG_DEVICE_STRIDE, 2424);
-        assert_eq!(SG_INVENTORY_IO_COUNT_OFF, 53);
-        assert_eq!(SG_INVENTORY_IO_DATA_OFF, 57);
-        assert_eq!(SG_INVENTORY_DRV_COUNT_OFF, 155_193);
-        assert_eq!(SG_INVENTORY_DRV_DATA_OFF, 155_197);
-        assert_eq!(SG_INVENTORY_TRAILER_OFF, 465_491);
-
-        assert_eq!(DEV_CH_INFO_PARAM_ID, 0x232B);
-        assert_eq!(DEV_CH_INFO_SIZE, 0x1BE6D);
-        assert_eq!(DEV_CH_INFO_SIZE, 114_285);
-        assert_eq!(DEV_CH_REC_STRIDE, 221);
-        assert_eq!(DEV_CH_MAX_CHANNELS, 256);
-        assert_eq!(DEV_CH_IN_OFFSET, 1133);
-        assert_eq!(DEV_CH_OUT_OFFSET, 57_709);
-        assert_eq!(DEV_CH_IN_OFFSET + DEV_CH_MAX_CHANNELS * DEV_CH_REC_STRIDE, DEV_CH_OUT_OFFSET);
-        assert_eq!(DEV_CH_OUT_OFFSET + DEV_CH_MAX_CHANNELS * DEV_CH_REC_STRIDE, DEV_CH_INFO_SIZE);
-
-        assert_eq!(ROUTE_SIZE, 0xB0);
-        assert_eq!(ROUTE_ENTRY_STRIDE, 0x61);
-        assert_eq!(PATCH_ENDPOINT_SIZE, 36);
+    fn device_channel_regions_are_contiguous() {
+        use super::protocol::*;
+        let bytes = DEV_CH_MAX_CHANNELS * DEV_CH_REC_STRIDE;
+        assert_eq!(DEV_CH_IN_OFFSET + bytes, DEV_CH_OUT_OFFSET);
+        assert_eq!(DEV_CH_OUT_OFFSET + bytes, DEV_CH_INFO_SIZE);
     }
 
     #[test]

@@ -345,46 +345,16 @@ export class WmsdClientStore {
       algMap.set(paramName, clamp01(optimisticNorm));
       this.bumpVersion();
     }
-    const reqId = this.allocReqId();
-    return new Promise<string[]>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingDisabledParams.delete(reqId);
-        reject(new Error(`wmsd_set_plugin_alg_param timed out (req_id=${reqId})`));
-      }, this.rpcTimeoutMs);
-      this.pendingDisabledParams.set(reqId, { resolve, reject, timer });
-      const sent = this.transport.sendWmsdSetPluginAlgParam(
-        reqId,
-        track,
-        slot,
-        paramName,
-        realWorld,
-      );
-      if (!sent) {
-        clearTimeout(timer);
-        this.pendingDisabledParams.delete(reqId);
-        reject(new Error('Transport disconnected'));
-      }
-    });
+    return this.request(this.pendingDisabledParams, 'wmsd_set_plugin_alg_param',
+      reqId => this.transport.sendWmsdSetPluginAlgParam(reqId, track, slot, paramName, realWorld));
   }
 
   getPluginDisabledParams(track: TrackId, slot: number): Promise<string[]> {
     if (slot < 0 || slot >= 8) {
       return Promise.reject(new Error(`Invalid plugin rack slot: ${slot}`));
     }
-    const reqId = this.allocReqId();
-    return new Promise<string[]>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingDisabledParams.delete(reqId);
-        reject(new Error(`wmsd_get_plugin_disabled_params timed out (req_id=${reqId})`));
-      }, this.rpcTimeoutMs);
-      this.pendingDisabledParams.set(reqId, { resolve, reject, timer });
-      const sent = this.transport.sendWmsdGetPluginDisabledParams(reqId, track, slot);
-      if (!sent) {
-        clearTimeout(timer);
-        this.pendingDisabledParams.delete(reqId);
-        reject(new Error('Transport disconnected'));
-      }
-    });
+    return this.request(this.pendingDisabledParams, 'wmsd_get_plugin_disabled_params',
+      reqId => this.transport.sendWmsdGetPluginDisabledParams(reqId, track, slot));
   }
 
   scheduleDisabledParamsRefresh(track: TrackId, slot: number, delayMs = 65): void {
@@ -485,40 +455,16 @@ export class WmsdClientStore {
     if (slot < 0 || slot >= 8) {
       return Promise.reject(new Error(`Invalid plugin rack slot: ${slot}`));
     }
-    const reqId = this.allocReqId();
-    return new Promise<CachedPluginParams>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingPluginParams.delete(reqId);
-        reject(new Error(`wmsd_enum_plugin_params timed out (req_id=${reqId})`));
-      }, this.rpcTimeoutMs);
-      this.pendingPluginParams.set(reqId, { resolve, reject, timer });
-      const sent = this.transport.sendWmsdEnumPluginParams(reqId, track, slot);
-      if (!sent) {
-        clearTimeout(timer);
-        this.pendingPluginParams.delete(reqId);
-        reject(new Error('Transport disconnected'));
-      }
-    });
+    return this.request(this.pendingPluginParams, 'wmsd_enum_plugin_params',
+      reqId => this.transport.sendWmsdEnumPluginParams(reqId, track, slot));
   }
 
   getPluginPresets(track: TrackId, slot: number): Promise<PluginPresetState> {
     if (slot < 0 || slot >= 8) {
       return Promise.reject(new Error(`Invalid plugin rack slot: ${slot}`));
     }
-    const reqId = this.allocReqId();
-    return new Promise<PluginPresetState>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingPluginPresets.delete(reqId);
-        reject(new Error(`wmsd_get_plugin_presets timed out (req_id=${reqId})`));
-      }, this.rpcTimeoutMs);
-      this.pendingPluginPresets.set(reqId, { resolve, reject, timer });
-      const sent = this.transport.sendWmsdGetPluginPresets(reqId, track, slot);
-      if (!sent) {
-        clearTimeout(timer);
-        this.pendingPluginPresets.delete(reqId);
-        reject(new Error('Transport disconnected'));
-      }
-    });
+    return this.request(this.pendingPluginPresets, 'wmsd_get_plugin_presets',
+      reqId => this.transport.sendWmsdGetPluginPresets(reqId, track, slot));
   }
 
   runPluginPresetAction(
@@ -529,37 +475,13 @@ export class WmsdClientStore {
     if (slot < 0 || slot >= 8) {
       return Promise.reject(new Error(`Invalid plugin rack slot: ${slot}`));
     }
-    const reqId = this.allocReqId();
-    return new Promise<PluginPresetState>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingPresetAction.delete(reqId);
-        reject(new Error(`wmsd_plugin_preset_action timed out (req_id=${reqId})`));
-      }, this.rpcTimeoutMs);
-      this.pendingPresetAction.set(reqId, { resolve, reject, timer });
-      const sent = this.transport.sendWmsdPluginPresetAction(reqId, track, slot, action);
-      if (!sent) {
-        clearTimeout(timer);
-        this.pendingPresetAction.delete(reqId);
-        reject(new Error('Transport disconnected'));
-      }
-    });
+    return this.request(this.pendingPresetAction, 'wmsd_plugin_preset_action',
+      reqId => this.transport.sendWmsdPluginPresetAction(reqId, track, slot, action));
   }
 
   listAvailablePlugins(track: TrackId, slot: number): Promise<AvailablePluginItem[]> {
-    const reqId = this.nextReqId++;
-    return new Promise<AvailablePluginItem[]>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingAvailablePlugins.delete(reqId);
-        reject(new Error(`wmsd_list_available_plugins timed out (req_id=${reqId})`));
-      }, this.rpcTimeoutMs);
-      this.pendingAvailablePlugins.set(reqId, { resolve, reject, timer });
-      const sent = this.transport.sendWmsdListAvailablePlugins(reqId, track, slot);
-      if (!sent) {
-        clearTimeout(timer);
-        this.pendingAvailablePlugins.delete(reqId);
-        reject(new Error('Transport disconnected'));
-      }
-    });
+    return this.request(this.pendingAvailablePlugins, 'wmsd_list_available_plugins',
+      reqId => this.transport.sendWmsdListAvailablePlugins(reqId, track, slot));
   }
 
   async loadPlugin(
@@ -568,39 +490,21 @@ export class WmsdClientStore {
     pluginIndex: number,
     pluginName: string,
   ): Promise<void> {
-    const reqId = this.nextReqId++;
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingRackOp.delete(reqId);
-        reject(new Error(`wmsd_load_plugin timed out (req_id=${reqId})`));
-      }, Math.max(this.rpcTimeoutMs, 6500));
-      this.pendingRackOp.set(reqId, { resolve, reject, timer });
-      const sent = this.transport.sendWmsdLoadPlugin(reqId, track, slot, pluginIndex, pluginName);
-      if (!sent) {
-        clearTimeout(timer);
-        this.pendingRackOp.delete(reqId);
-        reject(new Error('Transport disconnected'));
-      }
-    });
-    this.invalidateSlotCache(track, slot);
+    try {
+      await this.request(this.pendingRackOp, 'wmsd_load_plugin',
+      reqId => this.transport.sendWmsdLoadPlugin(reqId, track, slot, pluginIndex, pluginName), Math.max(this.rpcTimeoutMs, 6500));
+    } finally {
+      this.invalidateSlotCache(track, slot);
+    }
   }
 
   async removePlugin(track: TrackId, slot: number): Promise<void> {
-    const reqId = this.nextReqId++;
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingRackOp.delete(reqId);
-        reject(new Error(`wmsd_remove_plugin timed out (req_id=${reqId})`));
-      }, Math.max(this.rpcTimeoutMs, 4500));
-      this.pendingRackOp.set(reqId, { resolve, reject, timer });
-      const sent = this.transport.sendWmsdRemovePlugin(reqId, track, slot);
-      if (!sent) {
-        clearTimeout(timer);
-        this.pendingRackOp.delete(reqId);
-        reject(new Error('Transport disconnected'));
-      }
-    });
-    this.invalidateSlotCache(track, slot);
+    try {
+      await this.request(this.pendingRackOp, 'wmsd_remove_plugin',
+      reqId => this.transport.sendWmsdRemovePlugin(reqId, track, slot), Math.max(this.rpcTimeoutMs, 4500));
+    } finally {
+      this.invalidateSlotCache(track, slot);
+    }
   }
 
   private invalidateSlotCache(track: TrackId, slot: number): void {
@@ -933,35 +837,34 @@ export class WmsdClientStore {
   }
 
   private sendBatchGetChunk(items: WmsdQueryItem[]): Promise<WmsdValueEntry[]> {
-    const reqId = this.allocReqId();
-    return new Promise<WmsdValueEntry[]>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingBatch.delete(reqId);
-        reject(new Error(`wmsd_batch_get timed out (req_id=${reqId})`));
-      }, this.rpcTimeoutMs);
-      this.pendingBatch.set(reqId, { resolve, reject, timer });
-      const sent = this.transport.sendWmsdBatchGet(reqId, items);
-      if (!sent) {
-        clearTimeout(timer);
-        this.pendingBatch.delete(reqId);
-        reject(new Error('Transport disconnected'));
-      }
-    });
+    return this.request(this.pendingBatch, 'wmsd_batch_get',
+      reqId => this.transport.sendWmsdBatchGet(reqId, items));
   }
 
   private sendBatchPropsChunk(addrs: WmsdNormalizedAddr[]): Promise<WmsdPropsEntry[]> {
-    const reqId = this.allocReqId();
-    return new Promise<WmsdPropsEntry[]>((resolve, reject) => {
+    return this.request(this.pendingProps, 'wmsd_batch_get_props',
+      reqId => this.transport.sendWmsdBatchGetProps(reqId, addrs));
+  }
+
+  private request<T>(
+    pending: Map<number, PendingRpc<T>>,
+    name: string,
+    send: (id: number) => boolean,
+    timeout = this.rpcTimeoutMs,
+  ): Promise<T> {
+    const id = this.allocReqId();
+    return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pendingProps.delete(reqId);
-        reject(new Error(`wmsd_batch_get_props timed out (req_id=${reqId})`));
-      }, this.rpcTimeoutMs);
-      this.pendingProps.set(reqId, { resolve, reject, timer });
-      const sent = this.transport.sendWmsdBatchGetProps(reqId, addrs);
-      if (!sent) {
+        pending.delete(id);
+        reject(new Error(name + ' timed out (req_id=' + id + ')'));
+      }, timeout);
+      pending.set(id, { resolve, reject, timer });
+      try {
+        if (!send(id)) throw new Error('Transport disconnected');
+      } catch (error) {
         clearTimeout(timer);
-        this.pendingProps.delete(reqId);
-        reject(new Error('Transport disconnected'));
+        pending.delete(id);
+        reject(error);
       }
     });
   }
@@ -1001,45 +904,16 @@ export class WmsdClientStore {
 
   private rejectAllPending(reason: string): void {
     const err = new Error(reason);
-    for (const [id, p] of this.pendingBatch) {
-      clearTimeout(p.timer);
-      this.pendingBatch.delete(id);
-      p.reject(err);
-    }
-    for (const [id, p] of this.pendingProps) {
-      clearTimeout(p.timer);
-      this.pendingProps.delete(id);
-      p.reject(err);
-    }
-    for (const [id, p] of this.pendingPluginParams) {
-      clearTimeout(p.timer);
-      this.pendingPluginParams.delete(id);
-      p.reject(err);
-    }
-    for (const [id, p] of this.pendingPluginPresets) {
-      clearTimeout(p.timer);
-      this.pendingPluginPresets.delete(id);
-      p.reject(err);
-    }
-    for (const [id, p] of this.pendingPresetAction) {
-      clearTimeout(p.timer);
-      this.pendingPresetAction.delete(id);
-      p.reject(err);
-    }
-    for (const [id, p] of this.pendingDisabledParams) {
-      clearTimeout(p.timer);
-      this.pendingDisabledParams.delete(id);
-      p.reject(err);
-    }
-    for (const [id, p] of this.pendingAvailablePlugins) {
-      clearTimeout(p.timer);
-      this.pendingAvailablePlugins.delete(id);
-      p.reject(err);
-    }
-    for (const [id, p] of this.pendingRackOp) {
-      clearTimeout(p.timer);
-      this.pendingRackOp.delete(id);
-      p.reject(err);
+    for (const pending of [
+      this.pendingBatch, this.pendingProps, this.pendingPluginParams,
+      this.pendingPluginPresets, this.pendingPresetAction, this.pendingDisabledParams,
+      this.pendingAvailablePlugins, this.pendingRackOp,
+    ]) {
+      for (const p of pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(err);
+      }
+      pending.clear();
     }
     for (const [k, t] of this.disabledRefreshTimers) {
       clearTimeout(t);
@@ -1354,6 +1228,13 @@ export class WmsdClientStore {
           text: msg.text,
           style: msg.style,
         };
+        for (const [id, p] of this.pendingPresetAction) {
+          clearTimeout(p.timer);
+          p.timer = setTimeout(() => {
+            this.pendingPresetAction.delete(id);
+            p.reject(new Error('Preset dialog timed out'));
+          }, 65_000);
+        }
         for (const flight of this.inFlightSetByKey.values()) {
           clearTimeout(flight.timer);
           const reqId = flight.reqId;

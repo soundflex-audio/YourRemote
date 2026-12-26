@@ -21,7 +21,7 @@ use yourremote_core::{
     ClientReliableMsg,
 };
 
-use crate::session::{filter_broadcast_for_client, AppState, ClientSessionState};
+use crate::session::{AppState, ClientSessionState, Requests, Updates};
 
 const EMBEDDED_UI_HTML: &str = include_str!("../../../web/dist/index.html");
 
@@ -225,7 +225,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>) {
             return;
         }
     }
-    let snap = state.make_snapshot();
+    let (mut updates, snap) = Updates::new(&state);
     if let Ok(txt) = serde_json::to_string(&snap) {
         if sink.send(Message::Text(txt.into())).await.is_err() {
             state.remove_client_meters(client_id);
@@ -233,7 +233,8 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
-    let mut delta_rx = state.delta_tx.subscribe();
+    let (requests, replies) = Requests::new(state.clone(), client_id);
+    tokio::pin!(replies);
     let mut session = ClientSessionState::default();
     let mut meter_seq: u32 = 0;
     let mut graph_seq: u32 = 0;
@@ -242,24 +243,13 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>) {
     let mut graph_tick = interval(Duration::from_millis(50));
     graph_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    loop {
+    'connection: loop {
         tokio::select! {
-            biased;
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(msg) = serde_json::from_str::<ClientReliableMsg>(&text) {
-                            let replies = state
-                                .handle_client_msg(client_id, msg, &mut session)
-                                .await;
-                            for reply in replies {
-                                if let Ok(txt) = serde_json::to_string(&reply) {
-                                    if sink.send(Message::Text(txt.into())).await.is_err() {
-                                        state.remove_client_meters(client_id);
-                                        return;
-                                    }
-                                }
-                            }
+                            if !requests.submit(&state, msg) { break; }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -272,16 +262,19 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>) {
                     Some(Err(_)) => break,
                 }
             }
-            delta = delta_rx.recv() => {
-                if let Ok(msg) = delta {
-                    if let Some(filtered) = filter_broadcast_for_client(msg, &session.wmsd_subs) {
-                        if let Ok(txt) = serde_json::to_string(&filtered) {
-                            if sink.send(Message::Text(txt.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
+            result = replies.next() => {
+                let Some((messages, next)) = result else { break };
+                session = next;
+                for reply in messages {
+                    updates.observe(&reply);
+                    let Ok(txt) = serde_json::to_string(&reply) else { break 'connection };
+                    if sink.send(Message::Text(txt.into())).await.is_err() { break 'connection; }
                 }
+            }
+            delta = updates.next(&state, &session.wmsd_subs) => {
+                let Some(msg) = delta else { break };
+                let Ok(txt) = serde_json::to_string(&msg) else { break };
+                if sink.send(Message::Text(txt.into())).await.is_err() { break; }
             }
             _ = meter_tick.tick() => {
                 let bin = if session.use_ext_meters {

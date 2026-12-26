@@ -1230,3 +1230,23 @@ body,
 }
 
 /* Layout sizing is driven by .lv1-shell state classes & ResizeObserver (no conflicting @media overrides). */
+
+.lv1-command-error {
+  position: fixed;
+  z-index: 1000;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 90vw;
+  padding: 8px 12px;
+  border: 1px solid #edaa76;
+  border-radius: 4px;
+  background: #48261c;
+  color: #fff;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.lv1-command-error button { flex-shrink: 0; color: inherit; cursor: pointer; }

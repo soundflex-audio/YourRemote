@@ -1,3 +1,4 @@
+import { clamp, clamp01, logToNorm, normToLog, linToNorm, normToLin, grDbToNorm } from '../../parameterMath';
 import {
   dbToNorm,
   formatLv1Db,
@@ -29,32 +30,6 @@ import type { WmsdCachedValue, WmsdClientStore } from '../../wmsdClient';
 const MIN_FREQ_HZ = 16;
 const MAX_FREQ_HZ = 21357;
 
-function clamp(v: number, lo: number, hi: number): number {
-  if (!Number.isFinite(v)) return lo;
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
-function clamp01(v: number): number {
-  return clamp(v, 0, 1);
-}
-
-function logToNorm(val: number, min: number, max: number): number {
-  return clamp01(Math.log(clamp(val, min, max) / min) / Math.log(max / min));
-}
-
-function normToLog(norm: number, min: number, max: number): number {
-  return min * Math.pow(max / min, clamp01(norm));
-}
-
-function linToNorm(val: number, min: number, max: number): number {
-  if (max <= min) return 0;
-  return clamp01((clamp(val, min, max) - min) / (max - min));
-}
-
-function normToLin(norm: number, min: number, max: number): number {
-  return min + clamp01(norm) * (max - min);
-}
-
 function readBool(entry: WmsdCachedValue | undefined): boolean {
   if (!entry || !entry.ok) return false;
   if (entry.value >= 0.5) return true;
@@ -70,11 +45,6 @@ function readNum(entry: WmsdCachedValue | undefined, fallback: number): number {
     if (Number.isFinite(p)) return p;
   }
   return Number.isFinite(entry.value) ? entry.value : fallback;
-}
-
-function grDbToNorm(grDb: number | undefined): number {
-  if (grDb === undefined || !Number.isFinite(grDb)) return 0;
-  return clamp01(Math.abs(grDb) / 30);
 }
 
 export interface OverviewBindingContext {

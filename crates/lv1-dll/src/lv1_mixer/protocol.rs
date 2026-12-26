@@ -86,29 +86,21 @@ fn build_ctl_buf(
     value: f64,
 ) -> [u8; CTL_BUF_LEN] {
     let mut buf = [0u8; CTL_BUF_LEN];
-    unsafe {
-        *(buf.as_mut_ptr().add(0x00) as *mut u32) = CTL_SIZE as u32;
-        *(buf.as_mut_ptr().add(0x24) as *mut u32) = 0x20;
-        *(buf.as_mut_ptr().add(0x2c) as *mut i32) = id.track_type as i32;
-        *(buf.as_mut_ptr().add(0x30) as *mut i32) = id.index as i32;
-        *(buf.as_mut_ptr().add(0x34) as *mut i32) = group;
-        *(buf.as_mut_ptr().add(0x38) as *mut i32) = sec_type;
-        *(buf.as_mut_ptr().add(0x3c) as *mut i32) = sec_idx;
-        *(buf.as_mut_ptr().add(0x40) as *mut i32) = cid;
-        *(buf.as_mut_ptr().add(0x44) as *mut i32) = mode;
-        *(buf.as_mut_ptr().add(0x48) as *mut f64) = value;
-    }
+    write_u32_le(&mut buf, 0x00, CTL_SIZE as u32);
+    write_u32_le(&mut buf, 0x24, 0x20);
+    write_i32_le(&mut buf, 0x2c, id.track_type as i32);
+    write_i32_le(&mut buf, 0x30, id.index as i32);
+    write_i32_le(&mut buf, 0x34, group);
+    write_i32_le(&mut buf, 0x38, sec_type);
+    write_i32_le(&mut buf, 0x3c, sec_idx);
+    write_i32_le(&mut buf, 0x40, cid);
+    write_i32_le(&mut buf, 0x44, mode);
+    write_f64_le(&mut buf, 0x48, value);
     buf
 }
 
 fn call_host(core: usize, fn_addr: usize, ctl_buf: &mut [u8; CTL_BUF_LEN]) -> isize {
-    if core == 0 || fn_addr == 0 {
-        return -1;
-    }
-    unsafe {
-        let f: HostFn = std::mem::transmute(fn_addr);
-        f(core as *mut c_void, ctl_buf.as_mut_ptr())
-    }
+    call_host_ptr(core, fn_addr, ctl_buf.as_mut_ptr())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -159,7 +151,7 @@ pub(super) fn call_ctl_get_ex(
 ) -> Result<f64, (isize, f64)> {
     let mut buf = build_ctl_buf(id, group, sec_type, sec_idx, cid, mode, -12345.0);
     let rc = call_host(core, api_get, &mut buf);
-    let v = unsafe { *(buf.as_ptr().add(0x48) as *const f64) };
+    let v = f64::from_le_bytes(buf[0x48..0x50].try_into().unwrap());
     if rc == 0 && v.is_finite() && (v - (-12345.0)).abs() > 1e-6 {
         Ok(v)
     } else {
@@ -181,23 +173,21 @@ pub(super) fn call_ctl_get(
 /// Query LV1's channel width (1 = mono, 2 = stereo) via WSMixerControl kind=2 (`0x1e0`).
 pub(super) fn call_query_channels(core: usize, api_get: usize, id: TrackId) -> Option<u8> {
     let mut buf = [0u8; CTL_BUF_LEN];
-    unsafe {
-        *(buf.as_mut_ptr().add(0x00) as *mut u32) = CTL_QUERY_SIZE as u32;
-        *(buf.as_mut_ptr().add(0x04) as *mut i32) = -1;
-        *(buf.as_mut_ptr().add(0x20) as *mut u32) = 2;
-        *(buf.as_mut_ptr().add(0x24) as *mut u32) = 0x20;
-        *(buf.as_mut_ptr().add(0x2c) as *mut i32) = id.track_type as i32;
-        *(buf.as_mut_ptr().add(0x30) as *mut i32) = id.index as i32;
-        *(buf.as_mut_ptr().add(0x34) as *mut i32) = 0; // input group
-        *(buf.as_mut_ptr().add(0x38) as *mut i32) = -1;
-        *(buf.as_mut_ptr().add(0x3c) as *mut i32) = -1;
-        *(buf.as_mut_ptr().add(0x40) as *mut i32) = 8; // digital trim chain position
-        *(buf.as_mut_ptr().add(0x1d0) as *mut i32) = -1;
-        *(buf.as_mut_ptr().add(0x1d4) as *mut i32) = -1;
-        *(buf.as_mut_ptr().add(0x1d8) as *mut i32) = 1;
-    }
+    write_u32_le(&mut buf, 0x00, CTL_QUERY_SIZE as u32);
+    write_i32_le(&mut buf, 0x04, -1);
+    write_u32_le(&mut buf, 0x20, 2);
+    write_u32_le(&mut buf, 0x24, 0x20);
+    write_i32_le(&mut buf, 0x2c, id.track_type as i32);
+    write_i32_le(&mut buf, 0x30, id.index as i32);
+    write_i32_le(&mut buf, 0x34, 0); // input group
+    write_i32_le(&mut buf, 0x38, -1);
+    write_i32_le(&mut buf, 0x3c, -1);
+    write_i32_le(&mut buf, 0x40, 8); // digital trim chain position
+    write_i32_le(&mut buf, 0x1d0, -1);
+    write_i32_le(&mut buf, 0x1d4, -1);
+    write_i32_le(&mut buf, 0x1d8, 1);
     let rc = call_host(core, api_get, &mut buf);
-    let v = unsafe { *(buf.as_ptr().add(0x48) as *const f64) };
+    let v = f64::from_le_bytes(buf[0x48..0x50].try_into().unwrap());
     if rc == 0 && v.is_finite() && (1.0..=8.0).contains(&v) {
         Some((v.round() as u8).clamp(1, 2))
     } else {
@@ -212,7 +202,7 @@ pub(super) fn call_ctl_get_name_debug(
 ) -> Result<String, (isize, f64, String)> {
     let mut buf = build_ctl_buf(id, 8, -1, -1, -1, 0, -12345.0);
     let rc = call_host(core, api_get, &mut buf);
-    let v = unsafe { *(buf.as_ptr().add(0x48) as *const f64) };
+    let v = f64::from_le_bytes(buf[0x48..0x50].try_into().unwrap());
     let text = extract_ctl_text(buf.as_ptr());
     if rc == 0 && !text.is_empty() {
         Ok(text)
@@ -450,17 +440,30 @@ fn has_live_preamp(core: usize, api_get: usize, id: TrackId, bank: i32, leg: i32
     }
 }
 
-pub(super) fn read_input_section(core: usize, api_get: usize, id: TrackId, channels: u8) -> Option<InputSectionState> {
+pub(super) fn read_input_bank(core: usize, api_get: usize, id: TrackId) -> Option<u8> {
+    call_ctl_get_ex(core, api_get, id, 0, -1, -1, 5, 3)
+        .or_else(|_| call_ctl_get_ex(core, api_get, id, 0, -1, -1, 5, 0))
+        .ok()
+        .and_then(|v| match v {
+            0.0 => Some(0),
+            1.0 => Some(1),
+            _ => None,
+        })
+}
+
+pub(super) fn read_input_section(
+    core: usize,
+    api_get: usize,
+    id: TrackId,
+    channels: u8,
+) -> Option<InputSectionState> {
     if id.track_type == 12 || id.track_type == 7 {
         // Link/DCA and Cue strips have no audio input stage.
         return None;
     }
     let mut section = InputSectionState::default();
     if id.track_type == 0 {
-        let bank = call_ctl_get_ex(core, api_get, id, 0, -1, -1, 5, 3)
-            .or_else(|_| call_ctl_get_ex(core, api_get, id, 0, -1, -1, 5, 0))
-            .ok()
-            .map(|v| if v >= 0.5 { 1u8 } else { 0u8 });
+        let bank = read_input_bank(core, api_get, id);
         section.bank = bank;
         let active_bank = bank.unwrap_or(0) as i32;
 
@@ -801,28 +804,28 @@ fn default_track_name(id: TrackId) -> String {
 
 pub(super) fn call_meters_register(core: usize, api_set: usize, id: TrackId, mask: u64) -> isize {
     let mut buf = [0u8; CTL_BUF_LEN];
-    unsafe {
-        *(buf.as_mut_ptr().add(0x00) as *mut u32) = CTL_SIZE as u32;
-        *(buf.as_mut_ptr().add(0x0c) as *mut u64) = METER_KEY;
-        *(buf.as_mut_ptr().add(0x20) as *mut u32) = 1; // meter registration kind
-        *(buf.as_mut_ptr().add(0x24) as *mut u32) = 0x20;
-        *(buf.as_mut_ptr().add(0x2c) as *mut i32) = id.track_type as i32;
-        *(buf.as_mut_ptr().add(0x30) as *mut i32) = id.index as i32;
-        *(buf.as_mut_ptr().add(0x34) as *mut i32) = -1;
-        *(buf.as_mut_ptr().add(0x38) as *mut i32) = -1;
-        *(buf.as_mut_ptr().add(0x3c) as *mut i32) = -1;
-        *(buf.as_mut_ptr().add(0x40) as *mut i32) = -1;
-        *(buf.as_mut_ptr().add(0x44) as *mut i32) = 1;
-        *(buf.as_mut_ptr().add(0x48) as *mut u64) = mask;
-    }
+    write_u32_le(&mut buf, 0x00, CTL_SIZE as u32);
+    write_u64_le(&mut buf, 0x0c, METER_KEY);
+    write_u32_le(&mut buf, 0x20, 1); // meter registration kind
+    write_u32_le(&mut buf, 0x24, 0x20);
+    write_i32_le(&mut buf, 0x2c, id.track_type as i32);
+    write_i32_le(&mut buf, 0x30, id.index as i32);
+    write_i32_le(&mut buf, 0x34, -1);
+    write_i32_le(&mut buf, 0x38, -1);
+    write_i32_le(&mut buf, 0x3c, -1);
+    write_i32_le(&mut buf, 0x40, -1);
+    write_i32_le(&mut buf, 0x44, 1);
+    write_u64_le(&mut buf, 0x48, mask);
     call_host(core, api_set, &mut buf)
 }
 
 pub(super) fn find_meter_entry(tbl: *const u8, tt: u32, track: u32) -> Option<*const u8> {
-    if tt > 64 {
+    if tt >= 64 {
         return None;
     }
-    let first = unsafe { *(tbl.add(METER_TABLE_INDEX_OFFSET + (tt as usize) * 4) as *const u32) };
+    let first = unsafe {
+        std::ptr::read_unaligned(tbl.add(METER_TABLE_INDEX_OFFSET + (tt as usize) * 4) as *const u32)
+    };
     if first > 0x1ff {
         return None;
     }
@@ -830,8 +833,8 @@ pub(super) fn find_meter_entry(tbl: *const u8, tt: u32, track: u32) -> Option<*c
     if guess <= 0x1ff {
         let e = unsafe { tbl.add((guess as usize) * METER_ENTRY_STRIDE) };
         if win_safe::is_readable(e, 0x34) {
-            let e_tt = unsafe { *(e.add(0x2c) as *const u32) };
-            let e_tr = unsafe { *(e.add(0x30) as *const u32) };
+            let e_tt = unsafe { std::ptr::read_unaligned(e.add(0x2c) as *const u32) };
+            let e_tr = unsafe { std::ptr::read_unaligned(e.add(0x30) as *const u32) };
             if e_tt == tt && e_tr == track {
                 return Some(e);
             }
@@ -842,8 +845,8 @@ pub(super) fn find_meter_entry(tbl: *const u8, tt: u32, track: u32) -> Option<*c
         if !win_safe::is_readable(e, 0x34) {
             break;
         }
-        let e_tt = unsafe { *(e.add(0x2c) as *const u32) };
-        let e_tr = unsafe { *(e.add(0x30) as *const u32) };
+        let e_tt = unsafe { std::ptr::read_unaligned(e.add(0x2c) as *const u32) };
+        let e_tr = unsafe { std::ptr::read_unaligned(e.add(0x30) as *const u32) };
         if e_tt == tt && e_tr == track {
             return Some(e);
         }
@@ -945,15 +948,13 @@ fn read_mixer_param_i32(core: usize, api_get_param: usize, param_id: u32) -> Opt
         return None;
     }
     let mut buf = [0u8; 0x80];
-    unsafe {
-        *(buf.as_mut_ptr().add(0x04) as *mut u64) = 2; // struct type 2 = WSMixerParam
-        *(buf.as_mut_ptr().add(0x28) as *mut u32) = param_id;
-        *(buf.as_mut_ptr().add(0x2c) as *mut i32) = -1;
-        *buf.as_mut_ptr().add(0x34) = 1;
-    }
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, param_id);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
     let rc = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
     if rc == 0 {
-        Some(unsafe { *(buf.as_ptr().add(0x2c) as *const i32) })
+        Some(read_i32_le(&buf, 0x2c))
     } else {
         None
     }
@@ -968,8 +969,10 @@ pub(super) fn read_cur_scene_index(core: usize, api_get_param: usize) -> Option<
     }
 }
 
-pub(super) fn is_scene_locked(core: usize, api_get_param: usize) -> bool {
-    read_mixer_param_i32(core, api_get_param, 0x7e8).unwrap_or(0) != 0
+pub(super) fn is_scene_locked(core: usize, api_get_param: usize) -> Result<bool, String> {
+    read_mixer_param_i32(core, api_get_param, 0x7e8)
+        .map(|v| v != 0)
+        .ok_or_else(|| "Unable to verify LV1 scene lock".into())
 }
 
 pub(super) fn read_scene_list(core: usize, api_get_param: usize) -> Vec<SceneInfo> {
@@ -982,32 +985,32 @@ pub(super) fn read_scene_list(core: usize, api_get_param: usize) -> Vec<SceneInf
     let mut sl = vec![0u8; SCENES_SIZE + 64];
     unsafe {
         let base = sl.as_mut_ptr();
-        *(base.add(0x04) as *mut u64) = 2; // struct type 2 = WSMixerParam
-        *(base.add(0x28) as *mut u32) = 0; // param 0 = scene list
-        *(base.add(0x2c) as *mut i32) = -1;
+        std::ptr::write_unaligned(base.add(0x04) as *mut u64, 2); // struct type 2 = WSMixerParam
+        std::ptr::write_unaligned(base.add(0x28) as *mut u32, 0); // param 0 = scene list
+        std::ptr::write_unaligned(base.add(0x2c) as *mut i32, -1);
         *base.add(0x34) = 1;
         for k in 0..SCENE_MAX {
             let e = base.add(0x39 + k * SCENE_REC);
-            *(e.add(0x00) as *mut *mut u8) = e.add(0x18);
-            *(e.add(0x08) as *mut u64) = 0x7f;
-            *(e.add(0x10) as *mut *mut u8) = e.add(0x18);
-            *(e.add(0x98) as *mut i64) = -1;
-            *(e.add(0xa0) as *mut i64) = -1;
+            std::ptr::write_unaligned(e.add(0x00) as *mut *mut u8, e.add(0x18));
+            std::ptr::write_unaligned(e.add(0x08) as *mut u64, 0x7f);
+            std::ptr::write_unaligned(e.add(0x10) as *mut *mut u8, e.add(0x18));
+            std::ptr::write_unaligned(e.add(0x98) as *mut i64, -1);
+            std::ptr::write_unaligned(e.add(0xa0) as *mut i64, -1);
         }
-        *(base.add(0x29079) as *mut i32) = -1;
+        std::ptr::write_unaligned(base.add(0x29079) as *mut i32, -1);
     }
     let rc = call_host_ptr(core, api_get_param, sl.as_mut_ptr());
     if rc != 0 {
         return Vec::new();
     }
-    let count = unsafe { *(sl.as_ptr().add(0x35) as *const i32) };
+    let count = unsafe { std::ptr::read_unaligned(sl.as_ptr().add(0x35) as *const i32) };
     if count <= 0 || count as usize > SCENE_MAX {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(count as usize);
     for k in 0..(count as usize) {
         let e = unsafe { sl.as_ptr().add(0x39 + k * SCENE_REC) };
-        let name_ptr = unsafe { *(e as *const *const u8) };
+        let name_ptr = unsafe { std::ptr::read_unaligned(e as *const *const u8) };
         let name = if !name_ptr.is_null() && win_safe::is_readable(name_ptr, 1) {
             read_cstr_clean(name_ptr, 0x80)
         } else {
@@ -1028,35 +1031,29 @@ pub(super) fn read_scene_list(core: usize, api_get_param: usize) -> Vec<SceneInf
 /// Official MyRemote pure-WMSD `SetCurSceneIndex` message (`0x1502` bytes, msg=2 via api[6]).
 pub(super) fn send_recall_scene(core: usize, api_send_msg: usize, index: u16) -> isize {
     let mut buf = vec![0u8; 0x1502 + 64];
-    unsafe {
-        let p = buf.as_mut_ptr();
-        *(p.add(0x00) as *mut u32) = 0x1502;
-        *(p.add(0x04) as *mut u64) = 3; // struct type 3 = mixer message
-        *(p.add(0x20) as *mut u32) = 2; // RecallScene
-        *(p.add(0x34) as *mut u32) = 1;
-        *(p.add(0x38) as *mut u16) = 0x100;
-        *(p.add(0x3a) as *mut i32) = -1;
-        *(p.add(0x3e) as *mut u16) = 0x100;
-        *(p.add(0x40) as *mut i32) = index as i32;
-        *(p.add(0x54b) as *mut i32) = -1;
-    }
+    write_u32_le(&mut buf, 0x00, 0x1502);
+    write_u64_le(&mut buf, 0x04, 3); // struct type 3 = mixer message
+    write_u32_le(&mut buf, 0x20, 2); // RecallScene
+    write_u32_le(&mut buf, 0x34, 1);
+    write_u16_le(&mut buf, 0x38, 0x100);
+    write_i32_le(&mut buf, 0x3a, -1);
+    write_u16_le(&mut buf, 0x3e, 0x100);
+    write_i32_le(&mut buf, 0x40, index as i32);
+    write_i32_le(&mut buf, 0x54b, -1);
     call_host_ptr(core, api_send_msg, buf.as_mut_ptr())
 }
 
 /// Official MyRemote pure-WMSD `StoreSnapshot` message (`0x449` bytes, msg=0 via api[6]).
 pub(super) fn send_store_snapshot(core: usize, api_send_msg: usize, scene_index: u16) -> isize {
     let mut buf = vec![0u8; 0x449 + 64];
-    unsafe {
-        let p = buf.as_mut_ptr();
-        *(p.add(0x00) as *mut u32) = 0x449;
-        *(p.add(0x04) as *mut u64) = 3; // struct type 3 = mixer message
-        *(p.add(0x20) as *mut u32) = 0; // StoreSnapshot
-        *(p.add(0x34) as *mut u32) = 1;
-        *(p.add(0x38) as *mut u16) = 0x100;
-        *(p.add(0x3a) as *mut i32) = -1;
-        *(p.add(0x3e) as *mut u16) = 0x100;
-        *(p.add(0x40) as *mut i32) = scene_index as i32;
-    }
+    write_u32_le(&mut buf, 0x00, 0x449);
+    write_u64_le(&mut buf, 0x04, 3); // struct type 3 = mixer message
+    write_u32_le(&mut buf, 0x20, 0); // StoreSnapshot
+    write_u32_le(&mut buf, 0x34, 1);
+    write_u16_le(&mut buf, 0x38, 0x100);
+    write_i32_le(&mut buf, 0x3a, -1);
+    write_u16_le(&mut buf, 0x3e, 0x100);
+    write_i32_le(&mut buf, 0x40, scene_index as i32);
     call_host_ptr(core, api_send_msg, buf.as_mut_ptr())
 }
 
@@ -1064,28 +1061,23 @@ pub(super) fn send_store_snapshot(core: usize, api_send_msg: usize, scene_index:
 // Pure WMSD v6 Internal Routing / Spill Membership (api[3] GetAllInternalAsgn)
 // ---------------------------------------------------------------------------
 
-fn write_route_endpoint(e: *mut u8, tt: i32, track: i32, group: i32, cid: i32, extra: i32) {
-    unsafe {
-        std::ptr::write_unaligned(e.add(0x00) as *mut u32, 0x24);
-        std::ptr::write_unaligned(e.add(0x04) as *mut u32, 2);
-        std::ptr::write_unaligned(e.add(0x08) as *mut i32, tt);
-        std::ptr::write_unaligned(e.add(0x0c) as *mut i32, track);
-        std::ptr::write_unaligned(e.add(0x10) as *mut i32, group);
-        std::ptr::write_unaligned(e.add(0x14) as *mut i32, -1);
-        std::ptr::write_unaligned(e.add(0x18) as *mut i32, -1);
-        std::ptr::write_unaligned(e.add(0x1c) as *mut i32, cid);
-        std::ptr::write_unaligned(e.add(0x20) as *mut i32, extra);
-    }
+fn write_route_endpoint(buf: &mut [u8], tt: i32, track: i32, group: i32, cid: i32, extra: i32) {
+    encode_patch_endpoint(
+        &PatchEndpoint {
+            track_type: tt,
+            track_idx: track,
+            group,
+            cid,
+            extra,
+            ..WILDCARD_ENDPOINT
+        },
+        buf,
+    );
 }
 
-fn init_route_entry(e: *mut u8) {
-    unsafe {
-        std::ptr::write_bytes(e, 0, ROUTE_ENTRY_STRIDE);
-        write_route_endpoint(e.add(0x00), -1, -1, -1, -1, -1);
-        write_route_endpoint(e.add(0x24), -1, -1, 0, -1, 0);
-        *e.add(0x4c) = 0;
-        std::ptr::write_unaligned(e.add(0x4d) as *mut i64, -1);
-    }
+fn init_route_entry(entry: &mut [u8]) {
+    init_wildcard_assignment_slot(entry);
+    write_route_endpoint(&mut entry[0x24..], -1, -1, 0, -1, 0);
 }
 
 fn decode_matrix_tap_point(src_group: i32, src_cid: i32, src_extra: i32) -> Option<u8> {
@@ -1104,91 +1096,105 @@ fn decode_matrix_tap_point(src_group: i32, src_cid: i32, src_extra: i32) -> Opti
     }
 }
 
+// A successful query may either fill the supplied buffer or replace it.
+// The callback must consume the records before the host allocation is released.
+fn read_assignments<T>(
+    batch: &[u8],
+    rc: isize,
+    owned: &mut [u8],
+    decode: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    let ptr = unsafe { std::ptr::read_unaligned(batch.as_ptr().add(0x94) as *const *mut u8) };
+    let count = read_i32_le(batch, 0x9c);
+    let replaced = !ptr.is_null() && ptr != owned.as_mut_ptr();
+    let result = if rc != 0 || !(0..=PATCH_MAX_ASSIGNMENTS as i32).contains(&count) {
+        None
+    } else if count == 0 {
+        Some(decode(&[]))
+    } else {
+        let len = count as usize * ROUTE_ENTRY_STRIDE;
+        if replaced && win_safe::is_readable(ptr, len) {
+            Some(decode(unsafe { std::slice::from_raw_parts(ptr, len) }))
+        } else if ptr == owned.as_mut_ptr() {
+            owned.get(..len).map(decode)
+        } else {
+            None
+        }
+    };
+    if replaced {
+        ucrt_free(ptr.cast());
+    }
+    result
+}
+
+fn init_route_batch(
+    entries: *mut u8,
+    count: u32,
+    cap: u32,
+    tt: i32,
+    extra: i32,
+) -> [u8; ROUTE_SIZE + 16] {
+    let mut batch = [0; ROUTE_SIZE + 16];
+    init_patch_batch_buf(&mut batch, false, entries, count, cap);
+    write_route_endpoint(&mut batch[0x4e..], tt, -1, 0, -1, extra);
+    write_i32_le(&mut batch, 0x90, -1);
+    batch
+}
+
 fn query_routes_for_dst_type(
     core: usize,
     api_get_asgn: usize,
     dst_tt: i32,
     dst_extra: i32,
-) -> Vec<InternalRoute> {
-    const CAP: usize = 0x800; // matches MyMon GetAllInternalAsgn pre-allocated capacity
-    let mut entries_buf = vec![0u8; CAP * ROUTE_ENTRY_STRIDE];
-    let orig_ptr = entries_buf.as_mut_ptr();
-    for i in 0..CAP {
-        init_route_entry(unsafe { orig_ptr.add(i * ROUTE_ENTRY_STRIDE) });
+) -> Option<Vec<InternalRoute>> {
+    const CAP: usize = 0x800;
+    let mut entries = vec![0; CAP * ROUTE_ENTRY_STRIDE];
+    for entry in entries.chunks_exact_mut(ROUTE_ENTRY_STRIDE) {
+        init_route_entry(entry);
     }
-
-    let mut r = [0u8; ROUTE_SIZE + 16];
-    unsafe {
-        let p = r.as_mut_ptr();
-        std::ptr::write_unaligned(p.add(0x00) as *mut u32, ROUTE_SIZE as u32);
-        std::ptr::write_unaligned(p.add(0x04) as *mut u64, 1); // struct type 1 = route
-        write_route_endpoint(p.add(0x2a), -1, -1, -1, -1, -1);
-        write_route_endpoint(p.add(0x4e), dst_tt, -1, 0, -1, dst_extra);
-        std::ptr::write_unaligned(p.add(0x77) as *mut i64, -1);
-        std::ptr::write_unaligned(p.add(0x8b) as *mut u32, 1);
-        std::ptr::write_unaligned(p.add(0x90) as *mut i32, -1);
-        std::ptr::write_unaligned(p.add(0x94) as *mut *mut u8, orig_ptr);
-        std::ptr::write_unaligned(p.add(0x9c) as *mut i32, 0);
-        std::ptr::write_unaligned(p.add(0xa0) as *mut u32, CAP as u32);
-        std::ptr::write_unaligned(p.add(0xa4) as *mut i64, -1);
-        std::ptr::write_unaligned(p.add(0xac) as *mut i32, -1);
-    }
-    let rc = call_host_ptr(core, api_get_asgn, r.as_mut_ptr());
-    let arr_ptr = unsafe { std::ptr::read_unaligned(r.as_ptr().add(0x94) as *const *mut u8) };
-    let count = unsafe { std::ptr::read_unaligned(r.as_ptr().add(0x9c) as *const i32) };
-
-    let mut pairs = Vec::new();
-    if rc == 0 && !arr_ptr.is_null() && count > 0 && count < 16384 {
-        let total_bytes = (count as usize) * ROUTE_ENTRY_STRIDE;
-        if win_safe::is_readable(arr_ptr, total_bytes) {
-            for i in 0..(count as usize) {
-                let e = unsafe { arr_ptr.add(i * ROUTE_ENTRY_STRIDE) };
-                let s_tt = unsafe { std::ptr::read_unaligned(e.add(0x08) as *const i32) };
-                let s_tr = unsafe { std::ptr::read_unaligned(e.add(0x0c) as *const i32) };
-                let s_grp = unsafe { std::ptr::read_unaligned(e.add(0x10) as *const i32) };
-                let s_cid = unsafe { std::ptr::read_unaligned(e.add(0x1c) as *const i32) };
-                let s_ex = unsafe { std::ptr::read_unaligned(e.add(0x20) as *const i32) };
-                let d_tt = unsafe { std::ptr::read_unaligned(e.add(0x2c) as *const i32) };
-                let d_tr = unsafe { std::ptr::read_unaligned(e.add(0x30) as *const i32) };
-                let d_st = unsafe { std::ptr::read_unaligned(e.add(0x38) as *const i32) };
-                let d_ex = unsafe { std::ptr::read_unaligned(e.add(0x44) as *const i32) };
-                if d_tt == dst_tt
-                    && d_ex == dst_extra
-                    && (0..=31).contains(&s_tt)
-                    && (0..=255).contains(&s_tr)
-                    && (0..=255).contains(&d_tr)
-                    && STRIP_TRACK_TYPES.contains(&(s_tt as u8))
-                {
-                    let dst_slot = if d_tt == 6 && (0..12).contains(&d_st) {
-                        Some(d_st as u8)
-                    } else {
-                        None
-                    };
-                    let tap_point = if d_tt == 6 {
-                        decode_matrix_tap_point(s_grp, s_cid, s_ex)
-                    } else {
-                        None
-                    };
-                    pairs.push(InternalRoute {
-                        src: TrackId {
-                            track_type: s_tt as u8,
-                            index: s_tr as u16,
-                        },
-                        dst: TrackId {
-                            track_type: d_tt as u8,
-                            index: d_tr as u16,
-                        },
-                        dst_slot,
-                        tap_point,
-                    });
-                }
+    let mut batch = init_route_batch(entries.as_mut_ptr(), 0, CAP as u32, dst_tt, dst_extra);
+    let rc = call_host_ptr(core, api_get_asgn, batch.as_mut_ptr());
+    read_assignments(&batch, rc, &mut entries, |raw| {
+        let mut pairs = Vec::new();
+        for record in raw.chunks_exact(ROUTE_ENTRY_STRIDE) {
+            let src = decode_patch_endpoint(record);
+            let dst = decode_patch_endpoint(&record[0x24..]);
+            let (s_tt, s_tr, s_grp, s_cid, s_ex) =
+                (src.track_type, src.track_idx, src.group, src.cid, src.extra);
+            let (d_tt, d_tr, d_st, d_ex) = (dst.track_type, dst.track_idx, dst.sec_type, dst.extra);
+            if d_tt == dst_tt
+                && d_ex == dst_extra
+                && (0..=31).contains(&s_tt)
+                && (0..=255).contains(&s_tr)
+                && (0..=255).contains(&d_tr)
+                && STRIP_TRACK_TYPES.contains(&(s_tt as u8))
+            {
+                let dst_slot = if d_tt == 6 && (0..12).contains(&d_st) {
+                    Some(d_st as u8)
+                } else {
+                    None
+                };
+                let tap_point = if d_tt == 6 {
+                    decode_matrix_tap_point(s_grp, s_cid, s_ex)
+                } else {
+                    None
+                };
+                pairs.push(InternalRoute {
+                    src: TrackId {
+                        track_type: s_tt as u8,
+                        index: s_tr as u16,
+                    },
+                    dst: TrackId {
+                        track_type: d_tt as u8,
+                        index: d_tr as u16,
+                    },
+                    dst_slot,
+                    tap_point,
+                });
             }
         }
-    }
-    if !arr_ptr.is_null() && arr_ptr != orig_ptr {
-        ucrt_free(arr_ptr as *mut c_void);
-    }
-    pairs
+        pairs
+    })
 }
 
 fn route_dst_extra(dst_tt: i32) -> i32 {
@@ -1198,17 +1204,17 @@ fn route_dst_extra(dst_tt: i32) -> i32 {
     }
 }
 
-pub(super) fn read_all_routes(core: usize, api_get_asgn: usize) -> Vec<InternalRoute> {
+pub(super) fn read_all_routes(core: usize, api_get_asgn: usize) -> Option<Vec<InternalRoute>> {
     let mut set: BTreeSet<InternalRoute> = BTreeSet::new();
     for dst_tt in [1i32, 3, 4, 5, 6, 12, 13] {
         let extra = route_dst_extra(dst_tt);
-        for route in query_routes_for_dst_type(core, api_get_asgn, dst_tt, extra) {
+        for route in query_routes_for_dst_type(core, api_get_asgn, dst_tt, extra)? {
             if route.src != route.dst {
                 set.insert(route);
             }
         }
     }
-    set.into_iter().collect()
+    Some(set.into_iter().collect())
 }
 
 /// Pure WMSD v6 `api[2]` (`SetInternalAsgn`) matching LV1's internal pick-point table.
@@ -1238,10 +1244,10 @@ pub(super) fn call_route_set(
     };
 
     let mut entry = [0u8; ROUTE_ENTRY_STRIDE];
-    init_route_entry(entry.as_mut_ptr());
-    write_route_endpoint(entry.as_mut_ptr(), src_tt, src_tr, group, sub, flag);
+    init_route_entry(&mut entry);
+    write_route_endpoint(&mut entry, src_tt, src_tr, group, sub, flag);
     write_route_endpoint(
-        unsafe { entry.as_mut_ptr().add(0x24) },
+        &mut entry[0x24..],
         dst_tt,
         dst_tr,
         0,
@@ -1250,22 +1256,7 @@ pub(super) fn call_route_set(
     );
     entry[0x4c] = if assigned { 1 } else { 0 };
 
-    let mut r = [0u8; ROUTE_SIZE + 16];
-    unsafe {
-        let p = r.as_mut_ptr();
-        std::ptr::write_unaligned(p.add(0x00) as *mut u32, ROUTE_SIZE as u32);
-        std::ptr::write_unaligned(p.add(0x04) as *mut u64, 1); // struct type 1 = route
-        write_route_endpoint(p.add(0x2a), -1, -1, -1, -1, -1);
-        write_route_endpoint(p.add(0x4e), -1, -1, 0, -1, 0);
-        std::ptr::write_unaligned(p.add(0x77) as *mut i64, -1);
-        std::ptr::write_unaligned(p.add(0x8b) as *mut u32, 1);
-        std::ptr::write_unaligned(p.add(0x90) as *mut i32, -1);
-        std::ptr::write_unaligned(p.add(0x94) as *mut *mut u8, entry.as_mut_ptr());
-        std::ptr::write_unaligned(p.add(0x9c) as *mut i32, 1);
-        std::ptr::write_unaligned(p.add(0xa0) as *mut u32, 1);
-        std::ptr::write_unaligned(p.add(0xa4) as *mut i64, -1);
-        std::ptr::write_unaligned(p.add(0xac) as *mut i32, -1);
-    }
+    let mut r = init_route_batch(entry.as_mut_ptr(), 1, 1, -1, 0);
     call_host_ptr(core, api_set_asgn, r.as_mut_ptr())
 }
 
@@ -1281,6 +1272,14 @@ fn read_i32_le(buf: &[u8], off: usize) -> i32 {
 #[inline]
 fn read_u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + size_of::<u16>()].copy_from_slice(&v.to_le_bytes());
+}
+
+fn write_f64_le(buf: &mut [u8], off: usize, v: f64) {
+    buf[off..off + size_of::<f64>()].copy_from_slice(&v.to_le_bytes());
 }
 
 #[inline]
@@ -1801,7 +1800,10 @@ pub(super) fn read_all_patch_assignments(
         return None;
     }
     let exact_count = read_i32_le(&probe_batch, 0x9c);
-    if exact_count <= 0 {
+    if !(0..=PATCH_MAX_ASSIGNMENTS as i32).contains(&exact_count) {
+        return None;
+    }
+    if exact_count == 0 {
         return Some(Vec::new());
     }
 
@@ -1818,33 +1820,16 @@ pub(super) fn read_all_patch_assignments(
     let mut batch = [0u8; ROUTE_SIZE];
     init_patch_batch_buf(&mut batch, false, orig_ptr, 0, cap as u32);
     let rc = call_host_ptr(core, api_get_asgn, batch.as_mut_ptr());
-    let arr_ptr = unsafe { std::ptr::read_unaligned(batch.as_ptr().add(0x94) as *const *mut u8) };
-    let out_count = read_i32_le(&batch, 0x9c);
-
-    let mut result = if rc == 0 { Some(Vec::new()) } else { None };
-    if let Some(ref mut list) = result {
-        if !arr_ptr.is_null() && out_count > 0 {
-            let n = (out_count as usize).min(PATCH_MAX_ASSIGNMENTS);
-            let total_bytes = n * ROUTE_ENTRY_STRIDE;
-            if win_safe::is_readable(arr_ptr, total_bytes) {
-                let raw = unsafe { std::slice::from_raw_parts(arr_ptr, total_bytes) };
-                list.reserve(n);
-                for chunk in raw.chunks_exact(ROUTE_ENTRY_STRIDE) {
-                    let asgn = decode_patch_assignment(chunk);
-                    if asgn.src.track_type >= 0 && asgn.dst.track_type >= 0 {
-                        list.push(asgn);
-                    }
-                }
-                list.sort();
-                list.dedup();
-            }
-        }
-    }
-
-    if !arr_ptr.is_null() && arr_ptr != orig_ptr {
-        ucrt_free(arr_ptr as *mut c_void);
-    }
-    result
+    read_assignments(&batch, rc, &mut entries_buf, |raw| {
+        let mut list: Vec<_> = raw
+            .chunks_exact(ROUTE_ENTRY_STRIDE)
+            .map(decode_patch_assignment)
+            .filter(|a| a.src.track_type >= 0 && a.dst.track_type >= 0)
+            .collect();
+        list.sort();
+        list.dedup();
+        list
+    })
 }
 
 /// Batch assign (`assign = true`) or unassign (`assign = false`) 97-byte `WSMixerAssignment` entries
@@ -1862,7 +1847,10 @@ pub(super) fn call_patch_assignments_batch(
     if core == 0 || api_set_asgn == 0 {
         return -1;
     }
-    let count = entries.len().min(PATCH_MAX_ASSIGNMENTS);
+    let count = entries.len();
+    if count > PATCH_MAX_ASSIGNMENTS {
+        return -1;
+    }
     let mut entries_buf = vec![0u8; count * ROUTE_ENTRY_STRIDE];
     for (entry, slot) in entries[..count]
         .iter()
@@ -1886,15 +1874,17 @@ pub(super) fn call_patch_assignments_batch(
 // Pure WMSD v6 InterMapper Custom Layers (0x3a AskForCstmLayersData)
 // ---------------------------------------------------------------------------
 
-pub(super) fn parse_ws_layers_block(data: *const u8, size: usize, max_layers: usize) -> Vec<CustomLayerDef> {
+pub(super) fn parse_ws_layers_block(data: &[u8], max_layers: usize) -> Vec<CustomLayerDef> {
     let mut layers = Vec::with_capacity(max_layers);
-    for l in 0..max_layers {
-        let off = 0x9d + l * LAYOUT_REC_BYTES;
-        if off + LAYOUT_REC_BYTES > size {
-            break;
-        }
-        let rec = unsafe { data.add(off) };
-        let raw_name = read_cstr_clean(rec, 128);
+    let Some(data) = data.get(0x9d..) else {
+        return layers;
+    };
+    for (l, rec) in data
+        .chunks_exact(LAYOUT_REC_BYTES)
+        .take(max_layers)
+        .enumerate()
+    {
+        let raw_name = read_cstr_bounded_slice(&rec[..128]);
         let name = if raw_name.is_empty() {
             format!("Page-{}", l + 1)
         } else {
@@ -1902,8 +1892,8 @@ pub(super) fn parse_ws_layers_block(data: *const u8, size: usize, max_layers: us
         };
         let mut slots: Vec<Option<TrackId>> = Vec::with_capacity(16);
         for i in 0..16usize {
-            let tt = unsafe { *(rec.add(0x80 + i * 8) as *const i32) };
-            let tr = unsafe { *(rec.add(0x84 + i * 8) as *const i32) };
+            let tt = read_i32_le(rec, 0x80 + i * 8);
+            let tr = read_i32_le(rec, 0x84 + i * 8);
             if (0..=31).contains(&tt)
                 && (0..=255).contains(&tr)
                 && STRIP_TRACK_TYPES.contains(&(tt as u8))
@@ -1934,23 +1924,23 @@ pub(super) fn send_ask_custom_layers(
         let mut im = [0u8; 0x9d];
         unsafe {
             let p = im.as_mut_ptr();
-            *(p.add(0x00) as *mut u32) = 0x9d;
-            *(p.add(0x04) as *mut i32) = 0x3a; // AskForCstmLayersData
-            *(p.add(0x08) as *mut i32) = 0x18; // MyRemote surface sender ID
-            *(p.add(0x0c) as *mut i32) = view; // 0 = Mixer 1, 1 = Mixer 2
+            std::ptr::write_unaligned(p.add(0x00) as *mut u32, 0x9d);
+            std::ptr::write_unaligned(p.add(0x04) as *mut i32, 0x3a); // AskForCstmLayersData
+            std::ptr::write_unaligned(p.add(0x08) as *mut i32, 0x18); // MyRemote surface sender ID
+            std::ptr::write_unaligned(p.add(0x0c) as *mut i32, view); // 0 = Mixer 1, 1 = Mixer 2
             *p.add(0x9c) = 1; // AskForSurfaceNotification flag (WCMixerConnector +0x9c)
         }
         let mut env = [0u8; 0x461 + 64];
         let rc = unsafe {
             let p = env.as_mut_ptr();
-            *(p.add(0x00) as *mut u32) = 0x461;
-            *(p.add(0x04) as *mut u32) = 3; // struct type 3 = mixer message
-            *(p.add(0x20) as *mut u32) = 0xfbf; // InterMapper envelope
-            *(p.add(0x34) as *mut u32) = 1;
-            *(p.add(0x38) as *mut u16) = 0x100;
-            *(p.add(0x3a) as *mut i32) = -1;
-            *(p.add(0x3e) as *mut u16) = 0x100;
-            *(p.add(0x40) as *mut i32) = -1;
+            std::ptr::write_unaligned(p.add(0x00) as *mut u32, 0x461);
+            std::ptr::write_unaligned(p.add(0x04) as *mut u32, 3); // struct type 3 = mixer message
+            std::ptr::write_unaligned(p.add(0x20) as *mut u32, 0xfbf); // InterMapper envelope
+            std::ptr::write_unaligned(p.add(0x34) as *mut u32, 1);
+            std::ptr::write_unaligned(p.add(0x38) as *mut u16, 0x100);
+            std::ptr::write_unaligned(p.add(0x3a) as *mut i32, -1);
+            std::ptr::write_unaligned(p.add(0x3e) as *mut u16, 0x100);
+            std::ptr::write_unaligned(p.add(0x40) as *mut i32, -1);
             let mo = p.add(0x449) as *mut c_void;
             (fns.ctor)(mo);
             let _ = (fns.assign)(mo, im.as_ptr(), im.len());
@@ -1964,5 +1954,62 @@ pub(super) fn send_ask_custom_layers(
     {
         let _ = (core, api_send_msg, view, log);
         Err("unsupported platform".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assignment_count_must_fit_supplied_buffer() {
+        let mut entries = [0; ROUTE_ENTRY_STRIDE];
+        let mut batch = [0; ROUTE_SIZE];
+        init_patch_batch_buf(&mut batch, false, entries.as_mut_ptr(), 1, 1);
+        for (count, expected) in [(-1, None), (0, Some(0)), (1, Some(97)), (2, None)] {
+            write_i32_le(&mut batch, 0x9c, count);
+            assert_eq!(
+                read_assignments(&batch, 0, &mut entries, |r| r.len()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn packed_custom_layer_requires_a_complete_record() {
+        let mut block = [0xff; 0x9d + 388];
+        block[0x9d..0xa1].copy_from_slice(b"Vox\0");
+        block[0x11d..0x125].copy_from_slice(&[0, 0, 0, 0, 9, 0, 0, 0]);
+        assert!(parse_ws_layers_block(&block[..block.len() - 1], 8).is_empty());
+        let layers = parse_ws_layers_block(&block, 8);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].name, "Vox");
+        assert_eq!(
+            layers[0].slots[0],
+            Some(TrackId {
+                track_type: 0,
+                index: 9
+            })
+        );
+        assert!(layers[0].slots[1].is_none());
+    }
+
+    #[test]
+    fn scene_messages_preserve_packed_wire_offsets() {
+        unsafe extern "C" fn capture(core: *mut c_void, msg: *mut u8) -> isize {
+            std::ptr::copy_nonoverlapping(msg, core.cast::<u8>(), 0x44);
+            0
+        }
+        let mut out = [0u8; 0x44];
+        let core = out.as_mut_ptr() as usize;
+        let send = capture as HostFn as usize;
+        assert_eq!(send_recall_scene(core, send, 257), 0);
+        assert_eq!(out[..12], [2, 21, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(out[0x20], 2);
+        assert_eq!(out[0x38..], [0, 1, 255, 255, 255, 255, 0, 1, 1, 1, 0, 0]);
+        assert_eq!(send_store_snapshot(core, send, 3), 0);
+        assert_eq!(out[..4], [0x49, 4, 0, 0]);
+        assert_eq!(out[0x20], 0);
+        assert_eq!(out[0x40..], [3, 0, 0, 0]);
     }
 }

@@ -14,10 +14,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio_rustls::TlsAcceptor;
 
-use yourremote_core::{
-    AuxBusInfo, CustomLayoutsState, GlobalControlsState, InternalRoute, MixerBackend, MixerStore,
-    ProbeState, ScenesState, ServerReliableMsg, SpillGroup, StatePatch, StripState,
-};
+use yourremote_core::{MixerBackend, MixerStore, ProbeState, ServerReliableMsg, StatePatch};
 
 use crate::cert::EphemeralTlsCert;
 use crate::session::AppState;
@@ -30,67 +27,8 @@ pub struct StatePublisher {
 }
 
 impl StatePublisher {
-    pub fn publish_strip_delta(&self, rev: u64, strip: StripState) {
-        let _ = self.delta_tx.send(ServerReliableMsg::Delta {
-            rev,
-            patch: StatePatch::StripUpdated { strip },
-        });
-    }
-
-    pub fn publish_mute_group_delta(&self, rev: u64, group: u8, muted: bool) {
-        let _ = self.delta_tx.send(ServerReliableMsg::Delta {
-            rev,
-            patch: StatePatch::MuteGroupUpdated { group, muted },
-        });
-    }
-
-    pub fn publish_global_delta(&self, rev: u64, global: GlobalControlsState) {
-        let _ = self.delta_tx.send(ServerReliableMsg::Delta {
-            rev,
-            patch: StatePatch::GlobalUpdated { global },
-        });
-    }
-
-    pub fn publish_scenes_delta(&self, rev: u64, scenes: ScenesState) {
-        let _ = self.delta_tx.send(ServerReliableMsg::Delta {
-            rev,
-            patch: StatePatch::ScenesUpdated { scenes },
-        });
-    }
-
-    pub fn publish_custom_layouts_delta(&self, rev: u64, custom_layouts: CustomLayoutsState) {
-        let _ = self.delta_tx.send(ServerReliableMsg::Delta {
-            rev,
-            patch: StatePatch::CustomLayoutsUpdated { custom_layouts },
-        });
-    }
-
-    pub fn publish_spill_groups_delta(&self, rev: u64, spill_groups: Vec<SpillGroup>) {
-        let _ = self.delta_tx.send(ServerReliableMsg::Delta {
-            rev,
-            patch: StatePatch::SpillGroupsUpdated { spill_groups },
-        });
-    }
-
-    pub fn publish_aux_buses_delta(&self, rev: u64, aux_buses: Vec<AuxBusInfo>) {
-        let _ = self.delta_tx.send(ServerReliableMsg::Delta {
-            rev,
-            patch: StatePatch::AuxBusesUpdated { aux_buses },
-        });
-    }
-
-    pub fn publish_routes_delta(&self, rev: u64, routes: Vec<InternalRoute>) {
-        let _ = self.delta_tx.send(ServerReliableMsg::Delta {
-            rev,
-            patch: StatePatch::RoutesUpdated { routes },
-        });
-    }
-
-    pub fn publish_patch_delta(&self, rev: u64, patch: yourremote_core::PatchSnapshot) {
-        let _ = self.delta_tx.send(ServerReliableMsg::Delta {
-            rev,
-            patch: StatePatch::PatchUpdated { patch },
-        });
+    pub fn publish_delta(&self, rev: u64, patch: StatePatch) {
+        let _ = self.delta_tx.send(ServerReliableMsg::Delta { rev, patch });
     }
 
     pub fn publish_snapshot(&self) {
@@ -247,6 +185,7 @@ impl YourRemoteServerHandle {
                             ui_override_dir,
                             delta_tx,
                             next_client_id: AtomicU64::new(1),
+                            subscription_lock: Mutex::new(()),
                             client_meters: Mutex::new(std::collections::HashMap::new()),
                         });
 

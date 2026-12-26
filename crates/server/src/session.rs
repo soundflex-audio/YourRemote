@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::broadcast;
+use futures_util::{stream, Stream};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc};
 
 use yourremote_core::{
     filter_wmsd_events, is_wmsd_write_allowed, ClientReliableMsg, MeterExtSample, MeterSample,
@@ -42,6 +44,107 @@ pub fn filter_broadcast_for_client(
     }
 }
 
+// One ordered RPC stream per connection, polled alongside socket input and
+// broadcasts. Dropping the connection drops queued work, with no detached worker.
+pub struct Requests {
+    tx: mpsc::Sender<(Instant, ClientReliableMsg)>,
+}
+
+impl Requests {
+    pub fn new(
+        state: Arc<AppState>,
+        client: u64,
+    ) -> (
+        Self,
+        impl Stream<Item = (Vec<ServerReliableMsg>, ClientSessionState)>,
+    ) {
+        let (tx, rx) = mpsc::channel::<(Instant, ClientReliableMsg)>(128);
+        let replies = stream::unfold(
+            (rx, ClientSessionState::default()),
+            move |(mut rx, mut session)| {
+                let state = state.clone();
+                async move {
+                    let (at, msg) = rx.recv().await?;
+                    // Do not replay a backlog of old controls after a long modal wait.
+                    // End the connection so the client reconnects with a fresh snapshot.
+                    if at.elapsed() >= Duration::from_secs(2)
+                        && matches!(
+                            msg,
+                            ClientReliableMsg::Command { .. }
+                                | ClientReliableMsg::WmsdSet { .. }
+                                | ClientReliableMsg::WmsdPluginPresetAction { .. }
+                                | ClientReliableMsg::WmsdSetPluginAlgParam { .. }
+                                | ClientReliableMsg::WmsdLoadPlugin { .. }
+                                | ClientReliableMsg::WmsdRemovePlugin { .. }
+                        )
+                    {
+                        return None;
+                    }
+                    let replies = state.handle_client_msg(client, msg, &mut session).await;
+                    Some(((replies, session.clone()), (rx, session)))
+                }
+            },
+        );
+        (Self { tx }, replies)
+    }
+
+    pub fn submit(&self, state: &AppState, msg: ClientReliableMsg) -> bool {
+        if let ClientReliableMsg::DialogReply { dialog_id, result } = msg {
+            state.backend.reply_dialog(dialog_id, result);
+            return true;
+        }
+        self.tx.try_send((Instant::now(), msg)).is_ok()
+    }
+}
+
+// Subscribe before reading the snapshot. A snapshot supersedes already
+// buffered deltas, but several distinct patches may share a newer revision.
+pub struct Updates {
+    rx: broadcast::Receiver<ServerReliableMsg>,
+    snapshot_rev: u64,
+}
+
+impl Updates {
+    pub fn new(state: &AppState) -> (Self, ServerReliableMsg) {
+        let mut feed = Self {
+            rx: state.delta_tx.subscribe(),
+            snapshot_rev: 0,
+        };
+        let snapshot = state.make_snapshot();
+        feed.observe(&snapshot);
+        (feed, snapshot)
+    }
+
+    pub fn observe(&mut self, msg: &ServerReliableMsg) {
+        if let ServerReliableMsg::Snapshot { rev, .. } = msg {
+            self.snapshot_rev = *rev;
+        }
+    }
+
+    pub async fn next(
+        &mut self,
+        state: &AppState,
+        subs: &[WmsdSubscription],
+    ) -> Option<ServerReliableMsg> {
+        loop {
+            let msg = match self.rx.recv().await {
+                Ok(ServerReliableMsg::Delta { rev, .. }) if rev <= self.snapshot_rev => continue,
+                Ok(ServerReliableMsg::Snapshot { rev, .. }) if rev < self.snapshot_rev => continue,
+                Ok(msg) => msg,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.rx = self.rx.resubscribe();
+                    state.make_snapshot()
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            };
+            self.observe(&msg);
+            if let Some(filtered) = filter_broadcast_for_client(msg, subs) {
+                return Some(filtered);
+            }
+        }
+    }
+}
+
 /// Shared server state accessed by both WebTransport and WebSocket sessions.
 pub struct AppState {
     pub port: u16,
@@ -53,6 +156,7 @@ pub struct AppState {
     pub ui_override_dir: Option<PathBuf>,
     pub delta_tx: broadcast::Sender<ServerReliableMsg>,
     pub next_client_id: AtomicU64,
+    pub subscription_lock: Mutex<()>,
     pub client_meters: Mutex<HashMap<u64, Vec<TrackId>>>,
 }
 
@@ -97,6 +201,9 @@ impl AppState {
     }
 
     pub fn update_client_meters(&self, client_id: u64, tracks: Vec<TrackId>) {
+        let Ok(_guard) = self.subscription_lock.lock() else {
+            return;
+        };
         let union = {
             let Ok(mut map) = self.client_meters.lock() else {
                 return;
@@ -118,14 +225,16 @@ impl AppState {
     }
 
     pub fn update_client_wmsd_subs(&self, client_id: u64, subs: Vec<WmsdSubscription>) {
+        let Ok(_guard) = self.subscription_lock.lock() else {
+            return;
+        };
         let union = self.store.update_client_wmsd_subs(client_id, subs);
         self.backend.set_wmsd_subscriptions(&union);
     }
 
     pub fn remove_client_meters(&self, client_id: u64) {
         self.update_client_meters(client_id, Vec::new());
-        let union = self.store.remove_client_wmsd_subs(client_id);
-        self.backend.set_wmsd_subscriptions(&union);
+        self.update_client_wmsd_subs(client_id, Vec::new());
     }
 
     pub async fn handle_client_msg(
@@ -159,8 +268,7 @@ impl AppState {
             }
             ClientReliableMsg::Command { cmd_id, op } => {
                 let backend = Arc::clone(&self.backend);
-                let op_clone = op.clone();
-                let result = tokio::task::spawn_blocking(move || backend.apply_op(&op_clone))
+                let result = tokio::task::spawn_blocking(move || backend.apply_op(&op))
                     .await
                     .unwrap_or_else(|e| Err(format!("backend task failed: {e}")));
                 match result {
@@ -599,9 +707,87 @@ mod tests {
             ui_override_dir: None,
             delta_tx,
             next_client_id: AtomicU64::new(1),
+            subscription_lock: Mutex::new(()),
             client_meters: Mutex::new(HashMap::new()),
         });
         (state, store)
+    }
+
+    #[test]
+    fn concurrent_meter_clients_commit_the_union_and_disconnect_independently() {
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<TrackId>>);
+        impl MixerBackend for Recorder {
+            fn apply_op(
+                &self,
+                _: &yourremote_core::MixerOp,
+            ) -> Result<Vec<yourremote_core::StatePatch>, String> {
+                unreachable!()
+            }
+
+            fn set_meter_subscriptions(&self, tracks: &[TrackId]) {
+                // Widen the interval between computing and committing the first union.
+                if tracks.len() == 1 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                *self.0.lock().unwrap() = tracks.to_vec();
+            }
+        }
+        let (mut state, _) = make_test_state();
+        let recorder = Arc::new(Recorder::default());
+        Arc::get_mut(&mut state).unwrap().backend = recorder.clone();
+        let tracks = [0, 1].map(|index| TrackId {
+            track_type: 0,
+            index,
+        });
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for id in 0..2 {
+                let (state, barrier) = (&state, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    state.update_client_meters(id, vec![tracks[id as usize]]);
+                });
+            }
+        });
+        assert_eq!(*recorder.0.lock().unwrap(), tracks);
+        state.remove_client_meters(0);
+        assert_eq!(*recorder.0.lock().unwrap(), [tracks[1]]);
+    }
+
+    #[tokio::test]
+    async fn lag_replaces_stale_deltas_with_snapshot_and_keeps_newer_changes() {
+        use yourremote_core::StatePatch;
+        let (state, store) = make_test_state();
+        let (mut updates, _) = Updates::new(&state);
+        let old = store.rev();
+        let publish = |rev, group| {
+            state
+                .delta_tx
+                .send(ServerReliableMsg::Delta {
+                    rev,
+                    patch: StatePatch::MuteGroupUpdated { group, muted: true },
+                })
+                .unwrap();
+        };
+        for _ in 0..70 {
+            publish(old, 0);
+        }
+        store.set_mute_group_force(1, true).unwrap();
+        let rev = store.rev();
+        assert!(matches!(updates.next(&state, &[]).await,
+            Some(ServerReliableMsg::Snapshot { rev: r, mute_groups, .. }) if r == rev && mute_groups[1]));
+        publish(rev, 1);
+        publish(rev + 1, 2);
+        publish(rev + 1, 3);
+        for expected in [2, 3] {
+            let msg = tokio::time::timeout(Duration::from_secs(1), updates.next(&state, &[]))
+                .await
+                .unwrap();
+            assert!(matches!(msg, Some(ServerReliableMsg::Delta {
+                patch: StatePatch::MuteGroupUpdated { group, .. }, ..
+            }) if group == expected));
+        }
     }
 
     #[tokio::test]

@@ -3062,7 +3062,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_patch_changes_mutates_store_and_roundtrips_json() {
+    fn apply_patch_changes_updates_assignments_and_flags() {
         let store = MixerStore::new();
         let dev = PatchDeviceInfo {
             gender: PatchDeviceGender::Io,

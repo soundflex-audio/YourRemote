@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { finishCommand } from './commandAck';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { runSessionAssetPreload, type PreloadProgress } from './assetPreloader';
 import { ChannelMenu } from './components/ChannelMenu';
@@ -233,7 +234,8 @@ export function App() {
 
   const mixerViewportRef = useRef<HTMLDivElement | null>(null);
   const transportRef = useRef<YourRemoteTransport | null>(null);
-  const pendingCmdMap = useRef<Map<number, string>>(new Map());
+  const pendingCmdMap = useRef(new Map<number, string>());
+  const [commandError, setCommandError] = useState<string | null>(null);
   const stripMeterListenersRef = useRef<Map<string, (m: MeterReading) => void>>(new Map());
   const miniMeterListenersRef = useRef<Map<string, Map<string, (m: MeterReading) => void>>>(
     new Map(),
@@ -366,6 +368,11 @@ export function App() {
   useEffect(() => {
     const tr = new YourRemoteTransport({
       onStatusChange: (st, m) => {
+        if (st === 'reconnecting') {
+          if (pendingCmdMap.current.size) setCommandError('连接中断，部分操作结果未知。重连后请核对调音台状态。');
+          pendingCmdMap.current.clear();
+          setPendingTracks(new Set());
+        }
         setStatus(st);
         setMode(m);
       },
@@ -436,15 +443,7 @@ export function App() {
             setPatchSnapshot(patch.patch);
           }
         } else if (msg.type === 'ack') {
-          const tk = pendingCmdMap.current.get(msg.cmd_id);
-          if (tk) {
-            pendingCmdMap.current.delete(msg.cmd_id);
-            setPendingTracks((prev) => {
-              const next = new Set(prev);
-              next.delete(tk);
-              return next;
-            });
-          }
+          setPendingTracks(finishCommand(pendingCmdMap.current, msg, setCommandError, () => tr.requestSync()));
         }
       },
       onMeterPacket: (samples) => {
@@ -1032,11 +1031,14 @@ export function App() {
     const tr = transportRef.current;
     if (!tr) return;
     const cmdId = tr.sendCommand(op);
-    if (cmdId === null) return;
+    if (cmdId === null) {
+      setCommandError('未连接调音台，操作未发送。');
+      return;
+    }
+    pendingCmdMap.current.set(cmdId, 'track' in op ? trackKey(op.track) : '');
 
     if ('track' in op && op.track) {
       const tk = trackKey(op.track);
-      pendingCmdMap.current.set(cmdId, tk);
       setPendingTracks((prev) => {
         const next = new Set(prev);
         next.add(tk);
@@ -1961,6 +1963,12 @@ export function App() {
         </div>
       )}
 
+      {commandError && (
+        <div className="lv1-command-error" role="alert">
+          <span>{commandError}</span>
+          <button type="button" onClick={() => setCommandError(null)}>关闭</button>
+        </div>
+      )}
       <HostDialogModal store={wmsdStore} />
       <PatchOverwriteModal
         request={pendingPatchOverwrite}

@@ -16,6 +16,7 @@
  */
 
 import process from 'node:process';
+import { comparePointSeries } from './compare-curves.mjs';
 import {
   F6_DEFAULT_FREQS,
   F6_DEFAULT_MAX_FREQ,
@@ -231,34 +232,6 @@ function quantize(val, res) {
   return Math.round(val / res) * res;
 }
 
-function comparePointSeries(nativePts, jsPts, heightPx) {
-  const n = Math.min(nativePts.length, jsPts.length);
-  if (n === 0) return { n: 0, maxDx: 0, maxDyShort: 0, maxDyPx: 0, rmsDyPx: 0, worst: null };
-  let maxDx = 0;
-  let maxDyShort = 0;
-  let sumSq = 0;
-  let worst = null;
-  for (let i = 0; i < n; i++) {
-    const dx = Math.abs(nativePts[i][0] - jsPts[i][0]);
-    const dy = Math.abs(nativePts[i][1] - jsPts[i][1]);
-    if (dx > maxDx) maxDx = dx;
-    if (dy > maxDyShort) {
-      maxDyShort = dy;
-      worst = { idx: i, x: nativePts[i][0], nativeY: nativePts[i][1], jsY: jsPts[i][1], dy };
-    }
-    sumSq += dy * dy;
-  }
-  const pxScale = heightPx / 1000;
-  return {
-    n,
-    maxDx,
-    maxDyShort,
-    maxDyPx: +(maxDyShort * pxScale).toFixed(3),
-    rmsDyPx: +(Math.sqrt(sumSq / n) * pxScale).toFixed(3),
-    worst,
-  };
-}
-
 function verifyF6Slot(slot, enumRes, graphRes) {
   const params = enumRes.params || [];
   const sampleRate = graphRes.sample_rate || 48000;
@@ -317,7 +290,7 @@ function verifyF6Slot(slot, enumRes, graphRes) {
     const maxDyPx = Math.max(topCmp.maxDyPx, botCmp.maxDyPx);
     const rmsDyPx = Math.max(topCmp.rmsDyPx, botCmp.rmsDyPx);
     const maxDx = Math.max(topCmp.maxDx, botCmp.maxDx);
-    const pass = maxDyPx <= THRESHOLD_PX && maxDx <= 1;
+    const pass = topCmp.n > 0 && botCmp.n > 0 && maxDyPx <= THRESHOLD_PX && maxDx <= 1;
     if (!pass) allPass = false;
     rows.push({
       curve: pName,
@@ -651,7 +624,8 @@ async function main() {
     }
 
     if (verifiedCount === 0 && !SHOW_ALL_INVENTORY && !BENCH_LATENCY) {
-      console.log('No matching verifiable plugin slots found.');
+      console.error('No matching verifiable plugin slots found.');
+      process.exitCode = 1;
     } else if (verifiedCount > 0) {
       console.log(`\nCurve verification summary: ${verifiedCount - failedCount}/${verifiedCount} slots PASS (threshold <= ${THRESHOLD_PX} px).`);
       if (failedCount > 0) process.exitCode = 1;
