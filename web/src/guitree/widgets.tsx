@@ -566,14 +566,36 @@ export const ToggleWidget: GuiWidgetComponent = ({
       : Math.round(clamp01(val));
   const isActive = isFixedState ? curDiscreteState === fixedState : val >= 0.5;
 
-  const hostOptions = binding.getParamOptions?.(bindKey);
+  // When a Toggle declares a separate <Param> owning <BitmapWin> (e.g. Feedback Hunter Setup &
+  // TRACT Measure Run Test: PARAM_FILTER_MODE for MouseUp click + PARAM_FILTER_MODE_DISPLAY for
+  // DisplayOnly 3-frame BitmapWin), drive the visual frame from the BitmapWin's owning param
+  // while keeping click writes bound to `bindKey` (primaryParam).
+  const bitmapParams = controller.params.filter((p) => p.bitmapFrames.length > 0);
+  const singleBmpParamRef = bitmapParams.length === 1 ? bitmapParams[0] : undefined;
+  const bmpBindKey =
+    singleBmpParamRef && singleBmpParamRef.name && singleBmpParamRef.name !== controller.primaryParam
+      ? singleBmpParamRef.name
+      : bindKey;
+  const bmpParam =
+    bmpBindKey !== bindKey
+      ? (paramTable?.byName.get(bmpBindKey) ?? param)
+      : param;
+  const bmpVal = bmpBindKey !== bindKey ? binding.getValue(bmpBindKey) : val;
+  const bmpDiscreteState = bmpParam
+    ? Math.round(normalizedToRealWorld(bmpParam, clamp01(bmpVal)))
+    : bmpVal > 1
+      ? Math.round(bmpVal)
+      : Math.round(clamp01(bmpVal));
+  const bmpIsActive = isFixedState ? bmpDiscreteState === fixedState : bmpVal >= 0.5;
+
+  const hostOptions = binding.getParamOptions?.(bmpBindKey);
   const hostSteps =
     hostOptions && hostOptions.length > 0
       ? hostOptions.length
-      : (binding.getStepCount?.(bindKey) ?? 0);
+      : (binding.getStepCount?.(bmpBindKey) ?? 0);
   const paramSteps =
-    param && param.scaleType.toLowerCase() === 'toggle' && param.max > param.min
-      ? Math.round(param.max - param.min) + 1
+    bmpParam && bmpParam.scaleType.toLowerCase() === 'toggle' && bmpParam.max > bmpParam.min
+      ? Math.round(bmpParam.max - bmpParam.min) + 1
       : 0;
   const frameCount = controller.bitmapFrames.length;
   const discreteSteps =
@@ -584,7 +606,7 @@ export const ToggleWidget: GuiWidgetComponent = ({
           0,
           Math.min(
             discreteSteps - 1,
-            val > 1 ? Math.round(val) : Math.round(clamp01(val) * (discreteSteps - 1)),
+            bmpVal > 1 ? Math.round(bmpVal) : Math.round(clamp01(bmpVal) * (discreteSteps - 1)),
           ),
         )
       : 0;
@@ -592,11 +614,11 @@ export const ToggleWidget: GuiWidgetComponent = ({
   const stateIdx =
     frameCount > 1
       ? isFixedState && frameCount === 2
-        ? isActive
+        ? bmpIsActive
           ? 1
           : 0
         : Math.max(0, Math.min(frameCount - 1, curStepIdx))
-      : isActive
+      : bmpIsActive
         ? 1
         : 0;
 
@@ -636,7 +658,6 @@ export const ToggleWidget: GuiWidgetComponent = ({
           : undefined;
 
   // Support multi-<Param> <BitmapWin> layering (e.g. TRACT Band 1..8 Selector, Q10, REQ, H-EQ, F6)
-  const bitmapParams = controller.params.filter((p) => p.bitmapFrames.length > 0);
   const multiParamLayers: Array<{ resId: string; src: string }> = [];
   if (bitmapParams.length >= 2) {
     const ordered = [...bitmapParams].sort((a, b) => {

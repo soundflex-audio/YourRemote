@@ -1087,10 +1087,19 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
   const rawBasePicts = activePictVec.filter(
     (p) => !p.type || p.type.toLowerCase() === 'base',
   );
-  const fullBasePicts = rawBasePicts.filter((p) => !p.rect);
-  const patchBasePicts = rawBasePicts.filter((p) => Boolean(p.rect));
+  // Treat full-width origin Base images (l=0, t=0, w==viewW, e.g. WLM Plus 489x590 vs 489x426)
+  // as mutually exclusive full-canvas backgrounds and pick the one matching active viewH.
+  const isOriginFullWidthBase = (p: (typeof rawBasePicts)[number]) =>
+    !p.rect || (p.rect.l === 0 && p.rect.t === 0 && p.rect.w === viewW && p.rect.h >= viewH * 0.5);
+  const fullBasePicts = rawBasePicts.filter(isOriginFullWidthBase);
+  const patchBasePicts = rawBasePicts.filter((p) => !isOriginFullWidthBase(p));
   const selectedFullBase =
-    (subComp ? fullBasePicts.find((p) => Boolean(p.subComp && p.subComp.length > 0)) : undefined) ??
+    fullBasePicts.find(
+      (p) => p.rect && p.rect.h === viewH && (!subComp || Boolean(p.subComp && p.subComp.length > 0)),
+    ) ??
+    fullBasePicts.find((p) => p.rect && p.rect.h === viewH) ??
+    (subComp ? fullBasePicts.find((p) => !p.rect && Boolean(p.subComp && p.subComp.length > 0)) : undefined) ??
+    fullBasePicts.find((p) => !p.rect) ??
     fullBasePicts[0];
   const seenPatchRects = new Map<string, typeof patchBasePicts[number]>();
   for (const pic of patchBasePicts) {

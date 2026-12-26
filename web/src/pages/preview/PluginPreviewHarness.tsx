@@ -99,6 +99,21 @@ function createOfflineBinding(
     return params.byName.get(name) ?? ctrlByName.get(name);
   };
 
+  const hiddenOverlayNames = new Set<string>();
+  if (tree) {
+    for (const c of tree.controllers) {
+      if (
+        c.flags.HideWhenDisabled &&
+        /(demo|not\s*activ|missing|error|alert|warning|tooltip|help|info\s*box|popup\s*msg|no\s*anchor)/i.test(
+          `${c.name} ${c.primaryParam ?? ''}`,
+        )
+      ) {
+        hiddenOverlayNames.add(c.name);
+        if (c.primaryParam) hiddenOverlayNames.add(c.primaryParam);
+      }
+    }
+  }
+
   return {
     hasParam(name: string): boolean {
       return resolveParam(name) !== undefined;
@@ -140,8 +155,8 @@ function createOfflineBinding(
     getMeter(): number {
       return 0;
     },
-    isDisabled(): boolean {
-      return false;
+    isDisabled(name: string): boolean {
+      return hiddenOverlayNames.has(name);
     },
     isVisible(): boolean {
       return true;
