@@ -16,48 +16,42 @@ const MB_YESNO = 4;
 interface DialogButtonDef {
   label: string;
   result: number;
-  primary?: boolean;
 }
 
 function buttonsForStyle(style: number): {
   buttons: DialogButtonDef[];
-  defaultResult: number;
   cancelResult: number;
 } {
   switch (style & 0x0f) {
     case MB_OK:
       return {
-        buttons: [{ label: 'OK', result: IDOK, primary: true }],
-        defaultResult: IDOK,
+        buttons: [{ label: 'Ok', result: IDOK }],
         cancelResult: IDOK,
       };
     case MB_YESNO:
       return {
         buttons: [
+          { label: 'Yes', result: IDYES },
           { label: 'No', result: IDNO },
-          { label: 'Yes', result: IDYES, primary: true },
         ],
-        defaultResult: IDYES,
         cancelResult: IDNO,
       };
     case MB_YESNOCANCEL:
       return {
         buttons: [
-          { label: 'Cancel', result: IDCANCEL },
+          { label: 'Yes', result: IDYES },
           { label: 'No', result: IDNO },
-          { label: 'Yes', result: IDYES, primary: true },
+          { label: 'Cancel', result: IDCANCEL },
         ],
-        defaultResult: IDYES,
         cancelResult: IDCANCEL,
       };
     case MB_OKCANCEL:
     default:
       return {
         buttons: [
+          { label: 'Ok', result: IDOK },
           { label: 'Cancel', result: IDCANCEL },
-          { label: 'OK', result: IDOK, primary: true },
         ],
-        defaultResult: IDOK,
         cancelResult: IDCANCEL,
       };
   }
@@ -68,7 +62,7 @@ export interface HostDialogModalProps {
 }
 
 /**
- * LV1 V17 flat dark modal for intercepted Waves plugin confirmation dialogs
+ * 1:1 LV1 native confirmation dialog for intercepted Waves plugin alerts
  * (`ServerReliableMsg::DialogPrompt` -> `ClientReliableMsg::DialogReply`).
  */
 export const HostDialogModal: React.FC<HostDialogModalProps> = ({ store }) => {
@@ -101,20 +95,38 @@ export const HostDialogModal: React.FC<HostDialogModalProps> = ({ store }) => {
       aria-describedby="yr-host-dialog-text"
     >
       <div className="lv1-dialog-panel">
-        <div id="yr-host-dialog-title" className="lv1-dialog-head">
-          {dialog.caption || 'Plugin Confirmation'}
-        </div>
-        {dialog.text && (
-          <div id="yr-host-dialog-text" className="lv1-dialog-body">
-            {dialog.text}
+        <div className="lv1-dialog-content">
+          <svg
+            className="lv1-dialog-icon"
+            viewBox="0 0 36 46"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M6.5 14.5C7.2 7.8 12.1 4 18.6 4C25.4 4 30.2 8.2 30.2 14.2C30.2 18.7 27.9 21.4 24.1 24C21.3 25.9 20.5 27.3 20.5 30.5H14.5C14.5 25.6 16.2 23.1 19.7 20.7C22.4 18.8 23.8 17.1 23.8 14.3C23.8 11.4 21.6 9.5 18.4 9.5C14.9 9.5 12.8 11.7 12.2 15.6L6.5 14.5Z"
+              fill="currentColor"
+            />
+            <circle cx="17.5" cy="38.2" r="3.9" fill="currentColor" />
+          </svg>
+          <div className="lv1-dialog-messages">
+            {dialog.caption && (
+              <div id="yr-host-dialog-title" className="lv1-dialog-caption">
+                {dialog.caption}
+              </div>
+            )}
+            {dialog.text && (
+              <div id="yr-host-dialog-text" className="lv1-dialog-text">
+                {dialog.text}
+              </div>
+            )}
           </div>
-        )}
+        </div>
         <div className="lv1-dialog-actions">
           {buttons.map((btn) => (
             <button
               key={btn.result}
               type="button"
-              className={`lv1-dialog-btn${btn.primary ? ' is-primary' : ''}`}
+              className="lv1-dialog-btn"
               onClick={() => store.replyDialog(dialog.dialog_id, btn.result)}
             >
               {btn.label}
