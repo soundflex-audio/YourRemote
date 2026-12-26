@@ -8,6 +8,8 @@ export type EqBandType =
   | 'bell'
   | 'lowshelf'
   | 'highshelf'
+  | 'reslowshelf'
+  | 'reshighshelf'
   | 'lowpass'
   | 'highpass'
   | 'notch';
@@ -151,8 +153,12 @@ export function computeBiquadCoeffs(
         a1: -2 * cosW0,
         a2: 1 - alpha / A,
       };
-    case 'lowshelf': {
-      const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
+    case 'lowshelf':
+    case 'reslowshelf': {
+      // Standard shelf uses gentle Butterworth slope; resonant shelf honors user Q (overshoot/undershoot)
+      const shelfQ = type === 'reslowshelf' ? clamp(Q, 0.5, 6) : Math.SQRT1_2;
+      const shelfAlpha = sinW0 / (2 * shelfQ);
+      const twoSqrtAAlpha = 2 * Math.sqrt(A) * shelfAlpha;
       return {
         b0: A * (A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha),
         b1: 2 * A * (A - 1 - (A + 1) * cosW0),
@@ -162,8 +168,11 @@ export function computeBiquadCoeffs(
         a2: A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha,
       };
     }
-    case 'highshelf': {
-      const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
+    case 'highshelf':
+    case 'reshighshelf': {
+      const shelfQ = type === 'reshighshelf' ? clamp(Q, 0.5, 6) : Math.SQRT1_2;
+      const shelfAlpha = sinW0 / (2 * shelfQ);
+      const twoSqrtAAlpha = 2 * Math.sqrt(A) * shelfAlpha;
       return {
         b0: A * (A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha),
         b1: -2 * A * (A - 1 + (A + 1) * cosW0),

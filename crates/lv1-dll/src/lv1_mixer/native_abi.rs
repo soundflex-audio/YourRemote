@@ -28,8 +28,9 @@ use std::ffi::{c_char, c_void, CString};
 use std::sync::OnceLock;
 
 use yourremote_core::{
-    AvailablePluginItem, PluginGraphFrame, PluginGraphPrimitive, PluginParamOption,
-    PluginPresetAction, PluginPresetItem, PluginPresetState, TrackId, WmsdValueEntry,
+    AvailablePluginItem, PluginAlgStateSnapshot, PluginGraphFrame, PluginGraphPrimitive,
+    PluginNativeCurve, PluginNativeGraphData, PluginParamOption, PluginPresetAction,
+    PluginPresetItem, PluginPresetState, TrackId, WmsdValueEntry,
 };
 
 use super::protocol::read_cstr_bounded_slice;
@@ -475,60 +476,62 @@ pub(crate) fn normalize_alg_param_state(
     }
 }
 
-pub(super) fn read_plugin_disabled_params(
-    plugin_inst: usize,
-) -> (bool, Vec<String>, BTreeMap<String, i16>, BTreeMap<String, f64>) {
-    const PARAM_STRIDE: usize = 1536;
-
-    let Some(proxy) = resolve_plugin_proxy(plugin_inst) else {
-        return (false, Vec::new(), BTreeMap::new(), BTreeMap::new());
-    };
+fn resolve_proxy_and_alg(plugin_inst: usize) -> Option<(usize, usize, VerifiedAlgTable)> {
+    let proxy = resolve_plugin_proxy(plugin_inst)?;
     let handle = if let Some(fn_ptr) = safe_vtable_fn(proxy, 0x438) {
         let fn_get_handle: unsafe extern "C" fn(*mut c_void) -> usize =
             unsafe { std::mem::transmute(fn_ptr) };
         unsafe { fn_get_handle(proxy as *mut c_void) }
     } else {
-        match safe_read_usize(proxy.saturating_add(1000)) {
-            Some(h) => h,
-            None => return (false, Vec::new(), BTreeMap::new(), BTreeMap::new()),
-        }
+        safe_read_usize(proxy.saturating_add(1000))?
     };
     if handle < 0x10000 {
-        return (false, Vec::new(), BTreeMap::new(), BTreeMap::new());
+        return None;
     }
+    let (alg, table) = resolve_alg_from_handle(handle)?;
+    Some((proxy, alg, table))
+}
 
-    let Some((alg, mut table)) = resolve_alg_from_handle(handle) else {
-        return (false, Vec::new(), BTreeMap::new(), BTreeMap::new());
-    };
-
-    // Check whether any parameter has a pending display update (`*(param + 840) >= 1`).
-    // Only tick `DoIdleAlg` when dirty so idle reads stay zero-cost.
-    let mut has_dirty_display = false;
-    for i in 0..table.count {
-        let p = table.begin + i * PARAM_STRIDE;
-        if let Some(dirty) = safe_read_u32(p + 840) {
-            if dirty >= 1 {
-                has_dirty_display = true;
-                break;
+fn tick_idle_alg_if_dirty(proxy: usize, alg: usize, table: &mut VerifiedAlgTable, force: bool) {
+    const PARAM_STRIDE: usize = 1536;
+    let mut need_tick = force;
+    if !need_tick {
+        for i in 0..table.count {
+            let p = table.begin + i * PARAM_STRIDE;
+            if let Some(dirty) = safe_read_u32(p + 840) {
+                if dirty >= 1 {
+                    need_tick = true;
+                    break;
+                }
             }
         }
     }
-    if has_dirty_display {
+    if need_tick {
         if let Some(fn_ptr) = safe_vtable_fn(proxy, 0x40) {
             let fn_do_idle_alg: unsafe extern "C" fn(*mut c_void) -> i32 =
                 unsafe { std::mem::transmute(fn_ptr) };
             let _ = unsafe { fn_do_idle_alg(proxy as *mut c_void) };
             if let Some(refreshed) = locate_alg_param_table(alg) {
-                table = refreshed;
+                *table = refreshed;
             }
         }
     }
+}
+
+pub(super) fn read_plugin_disabled_params(plugin_inst: usize) -> PluginAlgStateSnapshot {
+    const PARAM_STRIDE: usize = 1536;
+
+    let Some((proxy, alg, mut table)) = resolve_proxy_and_alg(plugin_inst) else {
+        return PluginAlgStateSnapshot::default();
+    };
+    tick_idle_alg_if_dirty(proxy, alg, &mut table, false);
 
     let dis_off = 0x498 + (table.active_setup as usize) * 4;
     let state_off = 160 + (table.active_setup as usize) * 8;
     let mut disabled = Vec::new();
     let mut sub_seq = BTreeMap::new();
     let mut alg_states = BTreeMap::new();
+    let mut image_idx = BTreeMap::new();
     for i in 0..table.count {
         let p = table.begin + i * PARAM_STRIDE;
         let Some(mode) = safe_read_u32(p + dis_off) else {
@@ -551,12 +554,214 @@ pub(super) fn read_plugin_disabled_params(
             if let Some(v) = sub_val {
                 sub_seq.insert(name.clone(), v);
             }
+            if current_img_idx >= 0 {
+                image_idx.insert(name.clone(), current_img_idx);
+            }
             if let Some(st) = state_norm {
                 alg_states.insert(name, st);
             }
         }
     }
-    (true, disabled, sub_seq, alg_states)
+    PluginAlgStateSnapshot {
+        supported: true,
+        disabled_params: disabled,
+        param_sub_seq: sub_seq,
+        param_alg_states: alg_states,
+        param_image_idx: image_idx,
+    }
+}
+
+/// Write a non-automatable `cALGORITHM` parameter by `ParamXML` name via the owning `WavesLib1`
+/// export `cALGORITHM::UpdateParamRealWorld(alg, param_idx, real_world)`, tick `DoIdleAlg`,
+/// and return the refreshed `PluginAlgStateSnapshot`.
+pub(super) fn set_plugin_alg_param(
+    plugin_inst: usize,
+    param_name: &str,
+    real_world: f64,
+    log: fn(&str),
+) -> Result<PluginAlgStateSnapshot, String> {
+    const PARAM_STRIDE: usize = 1536;
+    if !real_world.is_finite() {
+        return Err("non-finite real_world value".into());
+    }
+    let Some((proxy, alg, mut table)) = resolve_proxy_and_alg(plugin_inst) else {
+        return Err("failed to resolve plugin cALGORITHM".into());
+    };
+    let mut target_idx: Option<usize> = None;
+    for i in 0..table.count {
+        let p = table.begin + i * PARAM_STRIDE;
+        if let Some(name) = read_wc_fixed_string_ascii(p + 8) {
+            if name == param_name || name.eq_ignore_ascii_case(param_name) {
+                target_idx = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(param_idx) = target_idx else {
+        return Err(format!("cALGORITHM param not found: {param_name}"));
+    };
+    let Some(update_fn) = win_interop::resolve_update_param_real_world(alg, log) else {
+        return Err("failed to resolve WavesLib1 cALGORITHM::UpdateParamRealWorld".into());
+    };
+    unsafe {
+        let _ = update_fn(alg as *mut c_void, param_idx, real_world);
+    }
+    tick_idle_alg_if_dirty(proxy, alg, &mut table, true);
+    Ok(read_plugin_disabled_params(plugin_inst))
+}
+
+fn read_point2d_short_vec(vec_ptr: usize) -> Vec<[f32; 2]> {
+    let Some(begin) = safe_read_usize(vec_ptr) else {
+        return Vec::new();
+    };
+    let Some(end) = safe_read_usize(vec_ptr.saturating_add(8)) else {
+        return Vec::new();
+    };
+    if begin < 0x10000 || end <= begin {
+        return Vec::new();
+    }
+    let byte_len = end - begin;
+    if byte_len > 65536 || byte_len % 4 != 0 || !win_safe::is_readable(begin as *const u8, byte_len)
+    {
+        return Vec::new();
+    }
+    let count = (byte_len / 4).min(4096);
+    let raw = unsafe { std::slice::from_raw_parts(begin as *const u8, count * 4) };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let x = i16::from_le_bytes([raw[i * 4], raw[i * 4 + 1]]) as f32;
+        let y = i16::from_le_bytes([raw[i * 4 + 2], raw[i * 4 + 3]]) as f32;
+        out.push([x, y]);
+    }
+    out
+}
+
+fn read_point2d_float_vec(vec_ptr: usize) -> Vec<[f32; 2]> {
+    let Some(begin) = safe_read_usize(vec_ptr) else {
+        return Vec::new();
+    };
+    let Some(end) = safe_read_usize(vec_ptr.saturating_add(8)) else {
+        return Vec::new();
+    };
+    if begin < 0x10000 || end <= begin {
+        return Vec::new();
+    }
+    let byte_len = end - begin;
+    if byte_len > 131072
+        || byte_len % 8 != 0
+        || !win_safe::is_readable(begin as *const u8, byte_len)
+    {
+        return Vec::new();
+    }
+    let count = (byte_len / 8).min(4096);
+    let raw = unsafe { std::slice::from_raw_parts(begin as *const u8, count * 8) };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let x = f32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap());
+        let y = f32::from_le_bytes(raw[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+        if x.is_finite() && y.is_finite() {
+            out.push([x, y]);
+        }
+    }
+    out
+}
+
+/// Read all native Waves `WCGraphData` curves currently stored inside a plugin's `cALGORITHM`.
+///
+/// Verified offsets in `WavesLib1_17.9.43.dll`:
+/// - `alg + 544`: `u32` sample rate (e.g. 48000 / 96000)
+/// - `sCONTROL_PARAM + 1352 + active_setup * 8`: `WCGraphDataBase*` (`GetGraphDataObject`)
+/// - `WCGraphDataBase + 972`: `u32` `draw_class_type` (`0` LineStrip/Generic, `1` GradientPipeShort, `2` GradientPipeFloat)
+/// - `WCGraphData<T> + 984..992`: `std::vector<WCPoint2D<T>>` (begin, end)
+/// - `WCDrawGraph_GradientPipe* + 1040..1048`: bottom line vector; `+ 1064..1072`: top line vector
+pub(super) fn read_plugin_native_graph_data(plugin_inst: usize) -> PluginNativeGraphData {
+    const PARAM_STRIDE: usize = 1536;
+    let Some((proxy, alg, mut table)) = resolve_proxy_and_alg(plugin_inst) else {
+        return PluginNativeGraphData::default();
+    };
+    tick_idle_alg_if_dirty(proxy, alg, &mut table, false);
+
+    let sample_rate = safe_read_u32(alg.saturating_add(544))
+        .filter(|&sr| (8000..=384_000).contains(&sr))
+        .unwrap_or(48_000);
+    let graph_off = 1352 + (table.active_setup as usize) * 8;
+    let mut curves = Vec::new();
+    for i in 0..table.count {
+        let p = table.begin + i * PARAM_STRIDE;
+        let Some(graph_obj) = safe_read_usize(p + graph_off) else {
+            continue;
+        };
+        if graph_obj < 0x10000 || !win_safe::is_readable(graph_obj as *const u8, 1088) {
+            continue;
+        }
+        let Some(name) = read_wc_fixed_string_ascii(p + 8) else {
+            continue;
+        };
+        let draw_class_type = safe_read_u32(graph_obj + 972).unwrap_or(0);
+        match draw_class_type {
+            1 => {
+                let bottom = read_point2d_short_vec(graph_obj + 1040);
+                let top = read_point2d_short_vec(graph_obj + 1064);
+                if top.len() >= 2 || bottom.len() >= 2 {
+                    curves.push(PluginNativeCurve {
+                        param_name: name,
+                        draw_class_type,
+                        top,
+                        bottom,
+                    });
+                }
+            }
+            2 => {
+                let bottom = read_point2d_float_vec(graph_obj + 1040);
+                let top = read_point2d_float_vec(graph_obj + 1064);
+                if top.len() >= 2 || bottom.len() >= 2 {
+                    curves.push(PluginNativeCurve {
+                        param_name: name,
+                        draw_class_type,
+                        top,
+                        bottom,
+                    });
+                }
+            }
+            _ => {
+                let begin = safe_read_usize(graph_obj + 984).unwrap_or(0);
+                let end = safe_read_usize(graph_obj + 992).unwrap_or(0);
+                if begin < 0x10000 || end <= begin {
+                    continue;
+                }
+                let byte_len = end - begin;
+                let vcount = if let Some(fn_ptr) = safe_vtable_fn(graph_obj, 184) {
+                    let fn_size: unsafe extern "C" fn(*mut c_void) -> usize =
+                        unsafe { std::mem::transmute(fn_ptr) };
+                    unsafe { fn_size(graph_obj as *mut c_void) }
+                } else {
+                    0
+                };
+                let pts = if vcount >= 2 && byte_len == vcount.saturating_mul(8) {
+                    read_point2d_float_vec(graph_obj + 984)
+                } else if vcount >= 2 && byte_len == vcount.saturating_mul(4) {
+                    read_point2d_short_vec(graph_obj + 984)
+                } else if byte_len >= 8 && byte_len % 4 == 0 {
+                    read_point2d_short_vec(graph_obj + 984)
+                } else {
+                    Vec::new()
+                };
+                if pts.len() >= 2 {
+                    curves.push(PluginNativeCurve {
+                        param_name: name,
+                        draw_class_type,
+                        top: pts,
+                        bottom: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    PluginNativeGraphData {
+        supported: true,
+        sample_rate,
+        curves,
+    }
 }
 
 fn read_plugin_active_setup(plugin_inst: usize) -> String {
@@ -1384,6 +1589,8 @@ pub(super) mod win_interop {
     type MoAssign = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32;
     type MoDtor = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
     type FreeFn = unsafe extern "C" fn(*mut c_void);
+    pub type UpdateParamRealWorldFn =
+        unsafe extern "C" fn(*mut c_void, usize, f64) -> *mut c_void;
 
     #[derive(Clone, Copy)]
     pub struct MemObjFns {
@@ -1392,9 +1599,17 @@ pub(super) mod win_interop {
         pub dtor: MoDtor,
     }
 
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+        fn GetModuleHandleExW(
+            dw_flags: u32,
+            lp_module_name: *const c_void,
+            ph_module: *mut *mut c_void,
+        ) -> i32;
         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
         fn GetCurrentProcess() -> *mut c_void;
         fn K32EnumProcessModules(
@@ -1552,10 +1767,137 @@ pub(super) mod win_interop {
             None
         })
     }
+
+    unsafe fn find_imported_waveslib(plugin_mod: *mut c_void) -> Option<*mut c_void> {
+        let base = plugin_mod as *const u8;
+        if !win_safe::is_readable(base, 0x100) || *(base as *const u16) != 0x5a4d {
+            return None;
+        }
+        let e_lfanew = *(base.add(0x3c) as *const u32) as usize;
+        let nt = base.add(e_lfanew);
+        if !win_safe::is_readable(nt, 0x108) || *(nt as *const u32) != 0x0000_4550 {
+            return None;
+        }
+        let magic = *(nt.add(0x18) as *const u16);
+        let imp_dd_off = if magic == 0x20b { 0x90 } else { 0x80 };
+        let imp_rva = *(nt.add(imp_dd_off) as *const u32) as usize;
+        let imp_sz = *(nt.add(imp_dd_off + 4) as *const u32) as usize;
+        if imp_rva == 0 || imp_sz < 20 {
+            return None;
+        }
+        let mut desc = base.add(imp_rva);
+        for _ in 0..256 {
+            if !win_safe::is_readable(desc, 20) {
+                break;
+            }
+            let name_rva = *(desc.add(12) as *const u32) as usize;
+            let first_thunk = *(desc.add(16) as *const u32) as usize;
+            if name_rva == 0 && first_thunk == 0 {
+                break;
+            }
+            if name_rva != 0 {
+                let np = base.add(name_rva);
+                if win_safe::is_readable(np, 64) {
+                    let mut len = 0usize;
+                    while len < 128 && *np.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(np, len);
+                    if let Ok(dll_name) = std::str::from_utf8(slice) {
+                        if dll_name.to_ascii_lowercase().starts_with("waveslib1_") {
+                            let h = GetModuleHandleA(np);
+                            if !h.is_null() {
+                                return Some(h);
+                            }
+                        }
+                    }
+                }
+            }
+            desc = desc.add(20);
+        }
+        None
+    }
+
+    pub fn resolve_update_param_real_world(
+        alg: usize,
+        log: fn(&str),
+    ) -> Option<UpdateParamRealWorldFn> {
+        const PREFIX: &str = "?UpdateParamRealWorld@cALGORITHM@wvWavesV";
+        const SUFFIX: &str = "@@QEAAPEAUBUFFER_HEADER@WPAPI_PROCESS_MEMORY@@_KN@Z";
+        unsafe {
+            if let Some(vtable) = safe_read_usize(alg) {
+                let mut hmod: *mut c_void = std::ptr::null_mut();
+                if GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    vtable as *const c_void,
+                    &mut hmod,
+                ) != 0
+                    && !hmod.is_null()
+                {
+                    if let Some(p) = find_pe_export(hmod, PREFIX, SUFFIX) {
+                        return Some(std::mem::transmute::<*mut c_void, UpdateParamRealWorldFn>(p));
+                    }
+                    if let Some(wl) = find_imported_waveslib(hmod) {
+                        if let Some(p) = find_pe_export(wl, PREFIX, SUFFIX) {
+                            return Some(std::mem::transmute::<
+                                *mut c_void,
+                                UpdateParamRealWorldFn,
+                            >(p));
+                        }
+                    }
+                }
+            }
+            let proc = GetCurrentProcess();
+            let mut mods = vec![std::ptr::null_mut::<c_void>(); 512];
+            let mut needed = 0u32;
+            if K32EnumProcessModules(
+                proc,
+                mods.as_mut_ptr(),
+                (mods.len() * std::mem::size_of::<*mut c_void>()) as u32,
+                &mut needed,
+            ) != 0
+            {
+                let count = (needed as usize / std::mem::size_of::<*mut c_void>()).min(mods.len());
+                let mut name_buf = [0u8; 256];
+                for &h in &mods[..count] {
+                    let n = K32GetModuleBaseNameA(
+                        proc,
+                        h,
+                        name_buf.as_mut_ptr(),
+                        name_buf.len() as u32,
+                    ) as usize;
+                    if n > 0 {
+                        let nm = String::from_utf8_lossy(&name_buf[..n]);
+                        if nm.to_ascii_lowercase().starts_with("waveslib1_") {
+                            if let Some(p) = find_pe_export(h, PREFIX, SUFFIX) {
+                                log(&format!(
+                                    "Resolved cALGORITHM::UpdateParamRealWorld fallback from {nm}"
+                                ));
+                                return Some(std::mem::transmute::<
+                                    *mut c_void,
+                                    UpdateParamRealWorldFn,
+                                >(p));
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
 }
 
 #[cfg(not(windows))]
 pub(super) mod win_interop {
     use super::*;
+    pub type UpdateParamRealWorldFn =
+        unsafe extern "C" fn(*mut c_void, usize, f64) -> *mut c_void;
     pub fn ucrt_free(_ptr: *mut c_void) {}
+    pub fn resolve_update_param_real_world(
+        _alg: usize,
+        _log: fn(&str),
+    ) -> Option<UpdateParamRealWorldFn> {
+        None
+    }
 }

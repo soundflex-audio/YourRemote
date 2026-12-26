@@ -530,6 +530,41 @@ pub struct PluginParamEntry {
     pub options: Vec<PluginParamOption>,
 }
 
+/// Live `cALGORITHM` state snapshot for one plugin rack slot: disabled params,
+/// `SubSequence` indices, normalized states, and raw `AlgBitmap` `current_image_idx`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginAlgStateSnapshot {
+    pub supported: bool,
+    pub disabled_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_sub_seq: BTreeMap<String, i16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_alg_states: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_image_idx: BTreeMap<String, i32>,
+}
+
+/// One native Waves `WCGraphData` curve read directly from `sCONTROL_PARAM::GetGraphDataObject`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginNativeCurve {
+    pub param_name: String,
+    /// Waves `WCGraphDataBase::GetDrawClassType()`: 0 = LineStrip/Generic, 1 = GradientPipeShort, 2 = GradientPipeFloat.
+    pub draw_class_type: u32,
+    /// Primary curve points (or top border for GradientPipe) in native Waves coordinates.
+    pub top: Vec<[f32; 2]>,
+    /// Bottom border points for GradientPipe (empty for single-line curves).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bottom: Vec<[f32; 2]>,
+}
+
+/// Snapshot of all native `WCGraphData` curves currently stored inside a plugin's `cALGORITHM`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginNativeGraphData {
+    pub supported: bool,
+    pub sample_rate: u32,
+    pub curves: Vec<PluginNativeCurve>,
+}
+
 /// Result of enumerating all active parameters in a plugin rack slot.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WmsdPluginParamsSnapshot {
@@ -541,6 +576,8 @@ pub struct WmsdPluginParamsSnapshot {
     /// Live normalized (`0.0..=1.0`) `cALGORITHM::GetParamState` values keyed by `ParamXML` name,
     /// exposing non-automatable / `DisplayOnly` params (e.g. `PARAM_FILTER_MODE_DISPLAY`).
     pub param_alg_states: BTreeMap<String, f64>,
+    /// Live raw `sCONTROL_PARAM + 1344` (`current_image_idx >= 0`) values keyed by `ParamXML` name.
+    pub param_image_idx: BTreeMap<String, i32>,
 }
 
 /// One native plugin preset entry reported by LV1 (`Factory` or `User` section).
@@ -740,8 +777,29 @@ pub trait MixerBackend: Send + Sync + 'static {
         &self,
         _track: TrackId,
         _slot: u8,
-    ) -> Result<(bool, Vec<String>, BTreeMap<String, i16>, BTreeMap<String, f64>), String> {
-        Ok((false, Vec::new(), BTreeMap::new(), BTreeMap::new()))
+    ) -> Result<PluginAlgStateSnapshot, String> {
+        Ok(PluginAlgStateSnapshot::default())
+    }
+
+    /// Write a non-automatable `cALGORITHM` parameter by `ParamXML` name (via `UpdateParamRealWorld`)
+    /// and return the refreshed `PluginAlgStateSnapshot`.
+    fn wmsd_set_plugin_alg_param(
+        &self,
+        _track: TrackId,
+        _slot: u8,
+        _param_name: &str,
+        _real_world: f64,
+    ) -> Result<PluginAlgStateSnapshot, String> {
+        Err("Plugin cALGORITHM parameter write not supported by backend".into())
+    }
+
+    /// Read native `WCGraphData` point arrays directly from `cALGORITHM` memory for verification/RTA.
+    fn wmsd_get_plugin_graph_data(
+        &self,
+        _track: TrackId,
+        _slot: u8,
+    ) -> Result<PluginNativeGraphData, String> {
+        Ok(PluginNativeGraphData::default())
     }
 
     /// Execute a native LV1 plugin preset load, Setup A/B switch, or CopySetup action.
@@ -848,6 +906,20 @@ pub enum ClientReliableMsg {
     },
     /// Query currently disabled `ParamXML` parameter names for one plugin rack slot.
     WmsdGetPluginDisabledParams {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+    },
+    /// Write a non-automatable `cALGORITHM` parameter by `ParamXML` name (e.g. `PARAM_SELECTED_BAND`).
+    WmsdSetPluginAlgParam {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+        param_name: String,
+        real_world: f64,
+    },
+    /// Read native `WCGraphData` point arrays directly from `cALGORITHM` for one plugin rack slot.
+    WmsdGetPluginGraphData {
         req_id: u32,
         track: TrackId,
         slot: u8,
@@ -986,6 +1058,8 @@ pub enum ServerReliableMsg {
         param_sub_seq: BTreeMap<String, i16>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         param_alg_states: BTreeMap<String, f64>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        param_image_idx: BTreeMap<String, i32>,
     },
     WmsdPluginDisabledParams {
         req_id: u32,
@@ -997,6 +1071,16 @@ pub enum ServerReliableMsg {
         param_sub_seq: BTreeMap<String, i16>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         param_alg_states: BTreeMap<String, f64>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        param_image_idx: BTreeMap<String, i32>,
+    },
+    WmsdPluginGraphData {
+        req_id: u32,
+        track: TrackId,
+        slot: u8,
+        supported: bool,
+        sample_rate: u32,
+        curves: Vec<PluginNativeCurve>,
     },
     WmsdPluginPresets {
         req_id: u32,
@@ -2341,6 +2425,7 @@ impl MixerStore {
             disabled_params: Vec::new(),
             param_sub_seq: BTreeMap::new(),
             param_alg_states: BTreeMap::new(),
+            param_image_idx: BTreeMap::new(),
         })
     }
 

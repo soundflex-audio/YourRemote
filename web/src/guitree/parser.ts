@@ -290,6 +290,19 @@ export interface ParamLinkGroupControl {
   linkFunction: 'relative' | 'absolute';
 }
 
+export interface ParsedDrawClass {
+  type: string;
+  lineColor?: GuiColor;
+  fgLineColor?: GuiColor;
+  lineThickness?: number;
+  borderColorTop?: GuiColor;
+  borderColorBottom?: GuiColor;
+  fillColorTop?: GuiColor;
+  fillColorBottom?: GuiColor;
+  borderThickness?: number;
+  imageResId?: string;
+}
+
 export interface ParsedParam {
   name: string;
   label?: string;
@@ -308,6 +321,7 @@ export interface ParsedParam {
   meterType?: string;
   extensionClass?: string;
   meterOrientation?: string;
+  drawClass?: ParsedDrawClass;
   linkGroups?: number[];
   linkControls?: ParamLinkGroupControl[];
 }
@@ -2126,7 +2140,8 @@ export function parseGuiXml(xml: string, options: ParseGuiTreeOptions = {}): Par
     });
     return m;
   };
-  for (let pass = 0; pass < 3; pass++) {
+  const maxDepPasses = Math.max(8, controllers.length * 2);
+  for (let pass = 0; pass < maxDepPasses; pass++) {
     let moved = false;
     const idxMap = byNameIdx();
     for (let i = 0; i < controllers.length; i++) {
@@ -2683,6 +2698,35 @@ export function parseParamXml(xml: string, subComp?: string): ParsedParamTable {
       meterType: meterTypeNode?.text || extMeterTypeNode?.text || parentParam?.meterType,
       extensionClass: extClassNode?.attrs.Type || parentParam?.extensionClass,
       meterOrientation: extOrientationNode?.text || parentParam?.meterOrientation,
+      drawClass: (() => {
+        const dcNode = getFirstChildByTag(pNode, 'DrawClass', activeSubComp);
+        if (!dcNode) return parentParam?.drawClass;
+        const dcType = dcNode.attrs.Type?.trim() || parentParam?.drawClass?.type || '';
+        const readColor = (tag: string): GuiColor | undefined => {
+          const cNode = getFirstChildByTag(dcNode, tag, activeSubComp);
+          return cNode ? parseColorFromNode(cNode) : undefined;
+        };
+        const readOptNum = (tag: string): number | undefined => {
+          const nNode = getFirstChildByTag(dcNode, tag, activeSubComp);
+          if (!nNode) return undefined;
+          const v = parseNumber(nNode.text, Number.NaN);
+          return Number.isFinite(v) ? v : undefined;
+        };
+        const imgNode = getFirstChildByTag(dcNode, 'Image', activeSubComp);
+        const parentDc = parentParam?.drawClass;
+        return {
+          type: dcType,
+          lineColor: readColor('LineColor') ?? parentDc?.lineColor,
+          fgLineColor: readColor('FGLineColor') ?? parentDc?.fgLineColor,
+          lineThickness: readOptNum('LineThickness') ?? parentDc?.lineThickness,
+          borderColorTop: readColor('BorderLineColorTop') ?? parentDc?.borderColorTop,
+          borderColorBottom: readColor('BorderLineColorBottom') ?? parentDc?.borderColorBottom,
+          fillColorTop: readColor('FillColorTop') ?? parentDc?.fillColorTop,
+          fillColorBottom: readColor('FillColorBottom') ?? parentDc?.fillColorBottom,
+          borderThickness: readOptNum('BorderLineThickness') ?? parentDc?.borderThickness,
+          imageResId: imgNode?.attrs.ResID?.trim() ?? parentDc?.imageResId,
+        };
+      })(),
       linkGroups,
       linkControls,
     };

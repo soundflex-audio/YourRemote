@@ -283,6 +283,15 @@ export type ClientReliableMsg =
   | { type: 'wmsd_enum_plugin_params'; req_id: number; track: TrackId; slot: number }
   | { type: 'wmsd_get_plugin_presets'; req_id: number; track: TrackId; slot: number }
   | { type: 'wmsd_get_plugin_disabled_params'; req_id: number; track: TrackId; slot: number }
+  | {
+      type: 'wmsd_set_plugin_alg_param';
+      req_id: number;
+      track: TrackId;
+      slot: number;
+      param_name: string;
+      real_world: number;
+    }
+  | { type: 'wmsd_get_plugin_graph_data'; req_id: number; track: TrackId; slot: number }
   | ({ type: 'wmsd_plugin_preset_action'; req_id: number; track: TrackId; slot: number } & PluginPresetAction)
   | {
       type: 'wmsd_set';
@@ -346,6 +355,7 @@ export type ServerReliableMsg =
       disabled_params?: string[];
       param_sub_seq?: Record<string, number>;
       param_alg_states?: Record<string, number>;
+      param_image_idx?: Record<string, number>;
     }
   | {
       type: 'wmsd_plugin_disabled_params';
@@ -356,6 +366,21 @@ export type ServerReliableMsg =
       disabled_params: string[];
       param_sub_seq?: Record<string, number>;
       param_alg_states?: Record<string, number>;
+      param_image_idx?: Record<string, number>;
+    }
+  | {
+      type: 'wmsd_plugin_graph_data';
+      req_id: number;
+      track: TrackId;
+      slot: number;
+      supported: boolean;
+      sample_rate: number;
+      curves: Array<{
+        param_name: string;
+        draw_class_type: number;
+        top: [number, number][];
+        bottom?: [number, number][];
+      }>;
     }
   | {
       type: 'wmsd_plugin_presets';

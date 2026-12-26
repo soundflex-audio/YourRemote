@@ -44,6 +44,8 @@ export interface GuiTreeBinding {
   isDisabled?(name: string): boolean;
   isParamDisabled?(paramName: string): boolean;
   getParamSubSeq?(paramName: string): number;
+  getParamImageIdx?(paramName: string): number | undefined;
+  setAlgParam?(paramName: string, realWorld: number, optimisticNorm?: number): void;
   getMeter?(name: string): number;
   /** High-frequency (33 Hz) direct meter subscription so VuWidget updates DOM refs with zero React re-renders. */
   subscribeMeter?(name: string, listener: (norm: number, clip?: boolean) => void): () => void;
@@ -704,16 +706,22 @@ export const ToggleWidget: GuiWidgetComponent = ({
         )
       : 0;
 
+  const singleAlgImgIdx =
+    singleBmpParamRef?.name !== undefined
+      ? binding.getParamImageIdx?.(singleBmpParamRef.name)
+      : undefined;
   const stateIdx =
-    frameCount > 1
-      ? isFixedState && frameCount === 2
-        ? bmpIsActive
+    frameCount > 1 && singleAlgImgIdx !== undefined && singleAlgImgIdx >= 0
+      ? Math.max(0, Math.min(frameCount - 1, singleAlgImgIdx))
+      : frameCount > 1
+        ? isFixedState && frameCount === 2
+          ? bmpIsActive
+            ? 1
+            : 0
+          : Math.max(0, Math.min(frameCount - 1, curStepIdx))
+        : bmpIsActive
           ? 1
-          : 0
-        : Math.max(0, Math.min(frameCount - 1, curStepIdx))
-      : bmpIsActive
-        ? 1
-        : 0;
+          : 0;
 
   const activeBitmapFrame =
     frameCount > 0 ? inlineBitmapFrames[Math.min(stateIdx, frameCount - 1)] : undefined;
@@ -759,23 +767,29 @@ export const ToggleWidget: GuiWidgetComponent = ({
       return aSel - bSel;
     });
     for (const pRef of ordered) {
-      const pVal = binding.getValue(pRef.name);
       const pFrames = pRef.bitmapFrames;
-      const pDef = paramTable?.byName.get(pRef.name);
-      const pSteps =
-        pDef && pDef.scaleType.toLowerCase() === 'toggle' && pDef.max > pDef.min
-          ? Math.round(pDef.max - pDef.min) + 1
-          : pFrames.length;
-      const pIdx =
-        pFrames.length > 1
-          ? Math.max(
-              0,
-              Math.min(
-                pFrames.length - 1,
-                pVal > 1 ? Math.round(pVal) : Math.round(clamp01(pVal) * Math.max(1, pSteps - 1)),
-              ),
-            )
-          : 0;
+      const liveImgIdx = binding.getParamImageIdx?.(pRef.name);
+      let pIdx = 0;
+      if (pFrames.length > 1 && liveImgIdx !== undefined && liveImgIdx >= 0) {
+        pIdx = Math.max(0, Math.min(pFrames.length - 1, liveImgIdx));
+      } else {
+        const pVal = binding.getValue(pRef.name);
+        const pDef = paramTable?.byName.get(pRef.name);
+        const pSteps =
+          pDef && pDef.scaleType.toLowerCase() === 'toggle' && pDef.max > pDef.min
+            ? Math.round(pDef.max - pDef.min) + 1
+            : pFrames.length;
+        pIdx =
+          pFrames.length > 1
+            ? Math.max(
+                0,
+                Math.min(
+                  pFrames.length - 1,
+                  pVal > 1 ? Math.round(pVal) : Math.round(clamp01(pVal) * Math.max(1, pSteps - 1)),
+                ),
+              )
+            : 0;
+      }
       const bf = pFrames[pIdx];
       const rid = bf?.kind === 'image' ? bf.resId : bf?.kind === 'animation' ? bf.animation.frames[0] : undefined;
       const s = rid ? resolveSprite(rid) : undefined;
@@ -815,20 +829,34 @@ export const ToggleWidget: GuiWidgetComponent = ({
         padding: '0 2px',
       };
 
+  const fixedParamEntry = controller.params
+    .flatMap((p) => p.registerTypes.map((r) => ({ p, r })))
+    .find((x) => x.r.type.toLowerCase() === 'fixedstate' && x.r.state !== undefined);
+
   const handleClick = (e: React.MouseEvent) => {
     if (disabled || displayOnly) return;
     e.stopPropagation();
-    if (isFixedState) {
+    if (isFixedState && fixedParamEntry) {
+      const targetParamName = fixedParamEntry.p.name;
+      const targetParamDef = paramTable?.byName.get(targetParamName) ?? param;
       const toggleWithOff = controller.classType.toLowerCase().includes('withoff');
       const targetRw = toggleWithOff && isActive ? 0 : fixedState!;
-      const nextNorm = param
-        ? realWorldToNormalized(param, targetRw)
+      const nextNorm = targetParamDef
+        ? realWorldToNormalized(targetParamDef, targetRw)
         : frameCount > 1
           ? clamp01(targetRw / (frameCount - 1))
           : targetRw > 0
             ? 1
             : 0;
-      binding.setValue(bindKey, nextNorm);
+      if (
+        binding.setAlgParam &&
+        (controller.flags.Automatable !== true ||
+          targetParamName.toUpperCase().includes('SELECTED_BAND'))
+      ) {
+        binding.setAlgParam(targetParamName, targetRw, nextNorm);
+      } else {
+        binding.setValue(bindKey, nextNorm);
+      }
     } else {
       const clickHostOpts = binding.getParamOptions?.(bindKey);
       const clickHostSteps =
@@ -885,6 +913,17 @@ export const ToggleWidget: GuiWidgetComponent = ({
       }}
       onPointerUp={() => setPressed(false)}
       onClick={handleClick}
+      onDoubleClick={(e) => {
+        if (disabled || displayOnly) return;
+        if (controller.classType !== 'CDoubleClickBypassToggle') return;
+        const bypassParam = controller.params.find((p) =>
+          /state$/i.test(p.name) || /bypass/i.test(p.name),
+        );
+        if (!bypassParam) return;
+        e.stopPropagation();
+        const cur = binding.getValue(bypassParam.name);
+        binding.setValue(bypassParam.name, cur >= 0.5 ? 0 : 1);
+      }}
     >
       {multiParamLayers.length > 0 ? (
         multiParamLayers.map((layer, idx) => (
@@ -2972,7 +3011,10 @@ export const MarkerWidget: GuiWidgetComponent = ({
       const pFrames = pRef.bitmapFrames;
       const pHasHost = binding.hasParam ? binding.hasParam(pRef.name) : false;
       let pIdx = 0;
-      if (pHasHost) {
+      const pLiveImgIdx = binding.getParamImageIdx?.(pRef.name);
+      if (pFrames.length > 1 && pLiveImgIdx !== undefined && pLiveImgIdx >= 0) {
+        pIdx = Math.max(0, Math.min(pFrames.length - 1, pLiveImgIdx));
+      } else if (pHasHost) {
         const pVal = binding.getValue(pRef.name);
         pIdx =
           pFrames.length > 1
@@ -2998,12 +3040,23 @@ export const MarkerWidget: GuiWidgetComponent = ({
       markerExtraLayerResIds.push(resolvedLayers[i]);
     }
   } else if (!classResId && controller.bitmapFrames.length > 0) {
-    const bfIdx =
-      controller.bitmapFrames.length > 1
-        ? isOn
-          ? 1
-          : 0
-        : 0;
+    const singleMarkerBmpParam = markerBitmapParams.length === 1 ? markerBitmapParams[0] : undefined;
+    const liveMarkerImgIdx = singleMarkerBmpParam
+      ? binding.getParamImageIdx?.(singleMarkerBmpParam.name)
+      : undefined;
+    let bfIdx = 0;
+    if (controller.bitmapFrames.length > 1 && liveMarkerImgIdx !== undefined && liveMarkerImgIdx >= 0) {
+      bfIdx = Math.max(0, Math.min(controller.bitmapFrames.length - 1, liveMarkerImgIdx));
+    } else if (
+      singleMarkerBmpParam &&
+      /^PARAM_IMAGE_d+_STATE$/i.test(singleMarkerBmpParam.name) &&
+      controller.bitmapFrames.length >= 2
+    ) {
+      // F6 marker bitmap order: frame 0 = Stereo On (solid), frame 1 = Stereo Off (dim).
+      bfIdx = isOn ? 0 : 1;
+    } else if (controller.bitmapFrames.length > 1) {
+      bfIdx = isOn ? 1 : 0;
+    }
     const bf = controller.bitmapFrames[Math.min(bfIdx, controller.bitmapFrames.length - 1)];
     if (bf?.kind === 'image') bitmapResId = bf.resId;
     else if (bf?.kind === 'animation') bitmapResId = bf.animation.frames[0];
@@ -3026,11 +3079,25 @@ export const MarkerWidget: GuiWidgetComponent = ({
   const src = baseResId ? resolveSprite(baseResId) : undefined;
   const spriteScale = baseResId && resolveSpriteScale ? resolveSpriteScale(baseResId) : 1;
 
+  const fixedBandEntry = controller.params
+    .flatMap((p) => p.registerTypes.map((r) => ({ p, r })))
+    .find((x) => x.r.type.toLowerCase() === 'fixedstate' && x.r.state !== undefined);
+  const isBandSelected = (() => {
+    if (!fixedBandEntry) return false;
+    const pName = fixedBandEntry.p.name;
+    const pDef = paramTable?.byName.get(pName);
+    const rawNorm = binding.getValue(pName);
+    const curRw = pDef
+      ? Math.round(normalizedToRealWorld(pDef, clamp01(rawNorm)))
+      : Math.round(rawNorm);
+    return curRw === fixedBandEntry.r.state;
+  })();
+
   const selOverlayResId = usesSelAsBase
     ? undefined
     : disabled && sel.Disabled
       ? sel.Disabled
-      : dragging && !disabled
+      : (dragging || isBandSelected) && !disabled
         ? (sel.Active ?? sel.Selected)
         : (hovered || isFocused) && !disabled
           ? sel.Selected
@@ -3053,6 +3120,17 @@ export const MarkerWidget: GuiWidgetComponent = ({
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (disabled) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (fixedBandEntry && !isBandSelected) {
+      const pName = fixedBandEntry.p.name;
+      const targetRw = fixedBandEntry.r.state!;
+      const pDef = paramTable?.byName.get(pName);
+      const nextNorm = pDef ? realWorldToNormalized(pDef, targetRw) : clamp01(targetRw / 7);
+      if (binding.setAlgParam) {
+        binding.setAlgParam(pName, targetRw, nextNorm);
+      } else {
+        binding.setValue(pName, nextNorm);
+      }
+    }
 
     const isAlt = e.altKey;
     const hasAltDrag = altDragKeys.length > 0;

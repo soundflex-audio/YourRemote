@@ -2,7 +2,7 @@
 //!
 //! Architecture split:
 //! - [`protocol`]: official LV1 host API (`api[0..7]`) controls, meters, routes, scenes, custom layers.
-//! - [`native_abi`]: direct host memory/vtable interop for capabilities not exposed by the protocol
+//! - [`native_abi`]: reverse-engineered memory/vtable interop for capabilities missing from the protocol
 //!   (live discrete param translation, `cALGORITHM` disabled/sub-seq state, native presets & Setup A/B).
 //! - `mod.rs` (`Lv1Bridge`): driver-thread request serialization, delta publishing, and `MixerBackend` impl.
 //!
@@ -14,18 +14,18 @@ mod dialog_hook;
 mod native_abi;
 mod protocol;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use yourremote_core::{
     is_wmsd_write_allowed, parse_display_db, AvailablePluginItem, AuxBusInfo, CustomLayoutsState,
     GlobalControlsState, InternalRoute, MatrixInputState, MeterExtSample, MixerBackend, MixerOp,
-    MixerStore, PluginGraphFrame, PluginParamEntry, PluginPresetAction, PluginPresetState,
-    ScenesState, SendState, SpillGroup, StatePatch, StripState, TrackGroupInfo, TrackId, WmsdAddr,
-    WmsdPluginParamsSnapshot, WmsdPropsEntry, WmsdQueryItem, WmsdSubscription, WmsdValueEntry,
-    MAX_WMSD_BATCH, MUTE_GROUP_COUNT,
+    MixerStore, PluginAlgStateSnapshot, PluginGraphFrame, PluginNativeGraphData, PluginParamEntry,
+    PluginPresetAction, PluginPresetState, ScenesState, SendState, SpillGroup, StatePatch,
+    StripState, TrackGroupInfo, TrackId, WmsdAddr, WmsdPluginParamsSnapshot, WmsdPropsEntry,
+    WmsdQueryItem, WmsdSubscription, WmsdValueEntry, MAX_WMSD_BATCH, MUTE_GROUP_COUNT,
 };
 use yourremote_server::StatePublisher;
 
@@ -33,8 +33,8 @@ use crate::win_safe;
 use native_abi::{
     enumerate_plugin_param_options, exec_read_plugin_graph, exec_wmsd_get_plugin_presets,
     exec_wmsd_list_available_plugins, exec_wmsd_load_plugin, exec_wmsd_plugin_preset_action,
-    exec_wmsd_remove_plugin, read_plugin_disabled_params, resolve_plugin_instance,
-    translate_plugin_param_value,
+    exec_wmsd_remove_plugin, read_plugin_disabled_params, read_plugin_native_graph_data,
+    resolve_plugin_instance, set_plugin_alg_param, translate_plugin_param_value,
 };
 use protocol::{
     call_ctl_get, call_ctl_get_ex, call_ctl_get_name_debug, call_ctl_get_props_entry,
@@ -93,9 +93,19 @@ enum PendingWmsdReq {
     GetPluginDisabledParams {
         track: TrackId,
         slot: u8,
-        reply: mpsc::SyncSender<
-            Result<(bool, Vec<String>, BTreeMap<String, i16>, BTreeMap<String, f64>), String>,
-        >,
+        reply: mpsc::SyncSender<Result<PluginAlgStateSnapshot, String>>,
+    },
+    SetPluginAlgParam {
+        track: TrackId,
+        slot: u8,
+        param_name: String,
+        real_world: f64,
+        reply: mpsc::SyncSender<Result<PluginAlgStateSnapshot, String>>,
+    },
+    GetPluginGraphData {
+        track: TrackId,
+        slot: u8,
+        reply: mpsc::SyncSender<Result<PluginNativeGraphData, String>>,
     },
     PluginPresetAction {
         track: TrackId,
@@ -171,6 +181,9 @@ pub struct Lv1Bridge {
     host: Mutex<HostContext>,
     queues: Mutex<BridgeQueues>,
     busy: AtomicBool,
+    wake_hwnd: AtomicUsize,
+    wake_pending: AtomicBool,
+    wake_init_tried: AtomicBool,
     log: fn(&str),
 }
 
@@ -217,7 +230,37 @@ impl Lv1Bridge {
                 last_meter_scan: Instant::now() - Duration::from_secs(1),
             }),
             busy: AtomicBool::new(false),
+            wake_hwnd: AtomicUsize::new(0),
+            wake_pending: AtomicBool::new(false),
+            wake_init_tried: AtomicBool::new(false),
             log,
+        }
+    }
+
+    fn ensure_driver_wake_window(&self) {
+        if self.wake_init_tried.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hwnd = win_wake::create_wake_window(self as *const Lv1Bridge as usize, self.log);
+        if hwnd != 0 {
+            self.wake_hwnd.store(hwnd, Ordering::Release);
+            (self.log)(&format!("Created LV1 UI-thread HWND_MESSAGE wake window: 0x{hwnd:x}"));
+        }
+    }
+
+    fn post_driver_wake(&self) {
+        let hwnd = self.wake_hwnd.load(Ordering::Acquire);
+        if hwnd == 0 {
+            return;
+        }
+        if self
+            .wake_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            if !win_wake::post_drain(hwnd) {
+                self.wake_pending.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -325,6 +368,12 @@ impl Lv1Bridge {
                     PendingWmsdReq::GetPluginDisabledParams { reply, .. } => {
                         let _ = reply.send(Err(err));
                     }
+                    PendingWmsdReq::SetPluginAlgParam { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingWmsdReq::GetPluginGraphData { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
                     PendingWmsdReq::PluginPresetAction { reply, .. } => {
                         let _ = reply.send(Err(err));
                     }
@@ -386,8 +435,10 @@ impl Lv1Bridge {
         }
     }
 
-    /// Called on LV1's `WMSD_MixerParamWasChanged` thread. Runs non-reentrantly.
+    /// Called on LV1's main UI thread (`WMSD_MixerParamWasChanged` or `WM_APP_DRAIN`). Runs non-reentrantly.
     pub fn on_driver_tick(&self) {
+        self.ensure_driver_wake_window();
+        self.wake_pending.store(false, Ordering::Release);
         if self
             .busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -397,6 +448,15 @@ impl Lv1Bridge {
         }
         self.drain_on_driver_thread();
         self.busy.store(false, Ordering::Release);
+        // If new work arrived while busy, immediately schedule another wake message.
+        let has_more = self
+            .queues
+            .lock()
+            .map(|q| !q.pending_ops.is_empty() || !q.pending_wmsd.is_empty())
+            .unwrap_or(false);
+        if has_more {
+            self.post_driver_wake();
+        }
     }
 
     pub fn mark_scenes_dirty(&self) {
@@ -558,7 +618,26 @@ impl Lv1Bridge {
                 PendingWmsdReq::GetPluginDisabledParams { track, slot, reply } => {
                     let res = resolve_plugin_instance(core, track, slot)
                         .map(read_plugin_disabled_params)
-                        .unwrap_or((false, Vec::new(), BTreeMap::new(), BTreeMap::new()));
+                        .unwrap_or_default();
+                    let _ = reply.send(Ok(res));
+                }
+                PendingWmsdReq::SetPluginAlgParam {
+                    track,
+                    slot,
+                    param_name,
+                    real_world,
+                    reply,
+                } => {
+                    let res = match resolve_plugin_instance(core, track, slot) {
+                        Some(inst) => set_plugin_alg_param(inst, &param_name, real_world, self.log),
+                        None => Err("plugin slot empty or unresolved".into()),
+                    };
+                    let _ = reply.send(res);
+                }
+                PendingWmsdReq::GetPluginGraphData { track, slot, reply } => {
+                    let res = resolve_plugin_instance(core, track, slot)
+                        .map(read_plugin_native_graph_data)
+                        .unwrap_or_default();
                     let _ = reply.send(Ok(res));
                 }
                 PendingWmsdReq::PluginPresetAction {
@@ -2028,6 +2107,7 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_secs(2))
             .map_err(|_| "timed out waiting for LV1 driver callback".to_string())?
     }
@@ -2065,6 +2145,7 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_secs(2))
             .map_err(|_| "timed out waiting for LV1 WMSD batch get".to_string())?
     }
@@ -2088,6 +2169,7 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_secs(2))
             .map_err(|_| "timed out waiting for LV1 WMSD batch props".to_string())?
     }
@@ -2115,6 +2197,7 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_secs(2))
             .map_err(|_| "timed out waiting for LV1 plugin param enumeration".to_string())?
     }
@@ -2142,6 +2225,7 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_secs(3))
             .map_err(|_| "timed out waiting for LV1 plugin presets".to_string())?
     }
@@ -2150,7 +2234,7 @@ impl MixerBackend for Lv1Bridge {
         &self,
         track: TrackId,
         slot: u8,
-    ) -> Result<(bool, Vec<String>, BTreeMap<String, i16>, BTreeMap<String, f64>), String> {
+    ) -> Result<PluginAlgStateSnapshot, String> {
         if slot >= 8 {
             return Err(format!("invalid plugin rack slot {slot}"));
         }
@@ -2170,8 +2254,74 @@ impl MixerBackend for Lv1Bridge {
                     reply: tx,
                 });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_secs(2))
             .map_err(|_| "timed out waiting for LV1 plugin disabled params".to_string())?
+    }
+
+    fn wmsd_set_plugin_alg_param(
+        &self,
+        track: TrackId,
+        slot: u8,
+        param_name: &str,
+        real_world: f64,
+    ) -> Result<PluginAlgStateSnapshot, String> {
+        if slot >= 8 {
+            return Err(format!("invalid plugin rack slot {slot}"));
+        }
+        if !real_world.is_finite() {
+            return Err("non-finite real_world value".into());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD write queue busy".into());
+            }
+            q.pending_wmsd
+                .push_back(PendingWmsdReq::SetPluginAlgParam {
+                    track,
+                    slot,
+                    param_name: param_name.to_string(),
+                    real_world,
+                    reply: tx,
+                });
+        }
+        self.post_driver_wake();
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "timed out waiting for LV1 plugin alg param set".to_string())?
+    }
+
+    fn wmsd_get_plugin_graph_data(
+        &self,
+        track: TrackId,
+        slot: u8,
+    ) -> Result<PluginNativeGraphData, String> {
+        if slot >= 8 {
+            return Err(format!("invalid plugin rack slot {slot}"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self
+                .queues
+                .lock()
+                .map_err(|_| "bridge queue poisoned".to_string())?;
+            if q.pending_wmsd.len() >= 64 {
+                return Err("LV1 WMSD query queue busy".into());
+            }
+            q.pending_wmsd
+                .push_back(PendingWmsdReq::GetPluginGraphData {
+                    track,
+                    slot,
+                    reply: tx,
+                });
+        }
+        self.post_driver_wake();
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "timed out waiting for LV1 plugin graph data".to_string())?
     }
 
     fn wmsd_plugin_preset_action(
@@ -2199,6 +2349,7 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_secs(3))
             .map_err(|_| "timed out waiting for LV1 plugin preset action".to_string())?
     }
@@ -2227,6 +2378,7 @@ impl MixerBackend for Lv1Bridge {
                     reply: tx,
                 });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_secs(3))
             .map_err(|_| "timed out waiting for LV1 available plugins".to_string())?
     }
@@ -2258,6 +2410,7 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_secs(6))
             .map_err(|_| "timed out waiting for LV1 plugin load".to_string())?
     }
@@ -2281,6 +2434,7 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_secs(4))
             .map_err(|_| "timed out waiting for LV1 plugin remove".to_string())?
     }
@@ -2304,6 +2458,7 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
+        self.post_driver_wake();
         rx.recv_timeout(Duration::from_millis(80)).ok().flatten()
     }
 
@@ -2345,6 +2500,7 @@ impl MixerBackend for Lv1Bridge {
                 reply: tx,
             });
         }
+        self.post_driver_wake();
         let start = Instant::now();
         let idle_deadline = start + Duration::from_secs(2);
         let max_dialog_deadline = start + Duration::from_secs(65);
@@ -2460,7 +2616,8 @@ fn exec_wmsd_enum_plugin_params(
 
     let mut params = Vec::new();
     let mut misses = 0u32;
-    for param_idx in 0..MAX_WMSD_BATCH as u16 {
+    const MAX_PLUGIN_ENUM_PARAMS: u16 = 1024;
+    for param_idx in 0..MAX_PLUGIN_ENUM_PARAMS {
         let addr = WmsdAddr {
             tt: track.track_type,
             track: track.index,
@@ -2509,31 +2666,163 @@ fn exec_wmsd_enum_plugin_params(
         });
     }
 
-    let (dis_supported, disabled_params, param_sub_seq, param_alg_states) = plugin_inst
+    let alg_snap = plugin_inst
         .map(read_plugin_disabled_params)
-        .unwrap_or((false, Vec::new(), BTreeMap::new(), BTreeMap::new()));
+        .unwrap_or_default();
     crate::log_line(&format!(
-        "Plugin params enum: {} ({}) track={}:{} slot={} params={} disabled_supported={} disabled_count={} subseq_count={} alg_states={}",
+        "Plugin params enum: {} ({}) track={}:{} slot={} params={} disabled_supported={} disabled_count={} subseq_count={} alg_states={} image_idx={}",
         plugin_name,
         subcomp,
         track.track_type,
         track.index,
         slot,
         params.len(),
-        dis_supported,
-        disabled_params.len(),
-        param_sub_seq.len(),
-        param_alg_states.len()
+        alg_snap.supported,
+        alg_snap.disabled_params.len(),
+        alg_snap.param_sub_seq.len(),
+        alg_snap.param_alg_states.len(),
+        alg_snap.param_image_idx.len()
     ));
 
     Ok(WmsdPluginParamsSnapshot {
         plugin_name,
         subcomp,
         params,
-        disabled_params,
-        param_sub_seq,
-        param_alg_states,
+        disabled_params: alg_snap.disabled_params,
+        param_sub_seq: alg_snap.param_sub_seq,
+        param_alg_states: alg_snap.param_alg_states,
+        param_image_idx: alg_snap.param_image_idx,
     })
+}
+
+#[cfg(windows)]
+mod win_wake {
+    use super::Lv1Bridge;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const WM_APP_DRAIN: u32 = 0x8041;
+    const HWND_MESSAGE: *mut c_void = (-3isize) as *mut c_void;
+    const GWLP_USERDATA: i32 = -21;
+
+    static FIRST_WAKE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: *mut c_void,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: *mut c_void,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExW(wc: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> i32;
+        fn SetWindowLongPtrW(hwnd: *mut c_void, idx: i32, val: isize) -> isize;
+        fn GetWindowLongPtrW(hwnd: *mut c_void, idx: i32) -> isize;
+    }
+
+    unsafe extern "system" fn wake_wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wp: usize,
+        lp: isize,
+    ) -> isize {
+        if msg == WM_APP_DRAIN {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize;
+            if ptr >= 0x10000 {
+                let bridge = &*(ptr as *const Lv1Bridge);
+                if !FIRST_WAKE_LOGGED.swap(true, Ordering::AcqRel) {
+                    (bridge.log)("WM_APP_DRAIN delivered on LV1 UI thread (proactive wake active)");
+                }
+                bridge.on_driver_tick();
+            }
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+
+    pub fn create_wake_window(bridge_ptr: usize, log: fn(&str)) -> usize {
+        let class_name: Vec<u16> = "YourRemoteLv1WakeMsgWnd ".encode_utf16().collect();
+        let wc = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: wake_wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: std::ptr::null_mut(),
+            h_icon: std::ptr::null_mut(),
+            h_cursor: std::ptr::null_mut(),
+            hbr_background: std::ptr::null_mut(),
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+            h_icon_sm: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                log("CreateWindowExW(HWND_MESSAGE) failed; falling back to WMSD tick");
+                return 0;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, bridge_ptr as isize);
+            hwnd as usize
+        }
+    }
+
+    pub fn post_drain(hwnd: usize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        unsafe { PostMessageW(hwnd as *mut c_void, WM_APP_DRAIN, 0, 0) != 0 }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_wake {
+    pub fn create_wake_window(_bridge_ptr: usize, _log: fn(&str)) -> usize {
+        0
+    }
+    pub fn post_drain(_hwnd: usize) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

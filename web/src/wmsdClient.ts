@@ -188,6 +188,7 @@ export class WmsdClientStore {
   private readonly pluginDisabledParams = new Map<string, Set<string>>();
   private readonly pluginParamSubSeq = new Map<string, Map<string, number>>();
   private readonly pluginParamAlgStates = new Map<string, Map<string, number>>();
+  private readonly pluginParamImageIdx = new Map<string, Map<string, number>>();
   private readonly disabledRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Learned numeric format (suffix + decimals) per continuous WMSD key */
   private readonly displayFormats = new Map<string, GuiDisplayFormat>();
@@ -318,6 +319,52 @@ export class WmsdClientStore {
 
   getCachedParamAlgStates(track: TrackId, slot: number): ReadonlyMap<string, number> | undefined {
     return this.pluginParamAlgStates.get(pluginSlotKey(track, slot));
+  }
+
+  getCachedParamImageIdx(track: TrackId, slot: number): ReadonlyMap<string, number> | undefined {
+    return this.pluginParamImageIdx.get(pluginSlotKey(track, slot));
+  }
+
+  setPluginAlgParam(
+    track: TrackId,
+    slot: number,
+    paramName: string,
+    realWorld: number,
+    optimisticNorm?: number,
+  ): Promise<string[]> {
+    if (slot < 0 || slot >= 8) {
+      return Promise.reject(new Error(`Invalid plugin rack slot: ${slot}`));
+    }
+    if (optimisticNorm !== undefined && Number.isFinite(optimisticNorm)) {
+      const slotKey = pluginSlotKey(track, slot);
+      let algMap = this.pluginParamAlgStates.get(slotKey);
+      if (!algMap) {
+        algMap = new Map<string, number>();
+        this.pluginParamAlgStates.set(slotKey, algMap);
+      }
+      algMap.set(paramName, clamp01(optimisticNorm));
+      this.bumpVersion();
+    }
+    const reqId = this.allocReqId();
+    return new Promise<string[]>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingDisabledParams.delete(reqId);
+        reject(new Error(`wmsd_set_plugin_alg_param timed out (req_id=${reqId})`));
+      }, this.rpcTimeoutMs);
+      this.pendingDisabledParams.set(reqId, { resolve, reject, timer });
+      const sent = this.transport.sendWmsdSetPluginAlgParam(
+        reqId,
+        track,
+        slot,
+        paramName,
+        realWorld,
+      );
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingDisabledParams.delete(reqId);
+        reject(new Error('Transport disconnected'));
+      }
+    });
   }
 
   getPluginDisabledParams(track: TrackId, slot: number): Promise<string[]> {
@@ -1124,6 +1171,9 @@ export class WmsdClientStore {
         const algStatesMap = new Map<string, number>(
           Object.entries(msg.param_alg_states ?? {}),
         );
+        const imageIdxMap = new Map<string, number>(
+          Object.entries(msg.param_image_idx ?? {}),
+        );
         const slotKey = pluginSlotKey(msg.track, msg.slot);
         const snap: CachedPluginParams = {
           track: msg.track,
@@ -1139,6 +1189,7 @@ export class WmsdClientStore {
         this.pluginDisabledParams.set(slotKey, disabledSet);
         this.pluginParamSubSeq.set(slotKey, subSeqMap);
         this.pluginParamAlgStates.set(slotKey, algStatesMap);
+        this.pluginParamImageIdx.set(slotKey, imageIdxMap);
         for (const param of msg.params) {
           const addr: WmsdNormalizedAddr = {
             tt: msg.track.track_type,
@@ -1214,9 +1265,26 @@ export class WmsdClientStore {
               }
             }
           }
+          const nextImageIdx = new Map<string, number>(
+            Object.entries(msg.param_image_idx ?? {}),
+          );
+          const prevImageIdx = this.pluginParamImageIdx.get(slotKey);
+          if (!changed) {
+            if (!prevImageIdx || prevImageIdx.size !== nextImageIdx.size) {
+              changed = true;
+            } else {
+              for (const [k, v] of nextImageIdx) {
+                if (prevImageIdx.get(k) !== v) {
+                  changed = true;
+                  break;
+                }
+              }
+            }
+          }
           this.pluginDisabledParams.set(slotKey, nextSet);
           this.pluginParamSubSeq.set(slotKey, nextSubSeq);
           this.pluginParamAlgStates.set(slotKey, nextAlgStates);
+          this.pluginParamImageIdx.set(slotKey, nextImageIdx);
           const cached = this.pluginParams.get(slotKey);
           if (cached) {
             cached.disabledParams = nextSet;
@@ -1758,6 +1826,18 @@ export function createPluginGuiTreeBinding(
       const map = store.getCachedParamSubSeq(track, slot);
       if (!map || map.size === 0) return 0;
       return map.get(paramName) ?? 0;
+    },
+
+    getParamImageIdx(paramName: string): number | undefined {
+      const map = store.getCachedParamImageIdx(track, slot);
+      if (!map || map.size === 0) return undefined;
+      return map.get(paramName);
+    },
+
+    setAlgParam(paramName: string, realWorld: number, optimisticNorm?: number): void {
+      void store
+        .setPluginAlgParam(track, slot, paramName, realWorld, optimisticNorm)
+        .catch(() => {});
     },
 
     getMeter(name: string): number {

@@ -410,6 +410,31 @@ export class YourRemoteTransport {
     return true;
   }
 
+  sendWmsdSetPluginAlgParam(
+    req_id: number,
+    track: TrackId,
+    slot: number,
+    param_name: string,
+    real_world: number,
+  ): boolean {
+    if (!this.sendRaw) return false;
+    this.sendRaw({
+      type: 'wmsd_set_plugin_alg_param',
+      req_id,
+      track,
+      slot,
+      param_name,
+      real_world,
+    });
+    return true;
+  }
+
+  sendWmsdGetPluginGraphData(req_id: number, track: TrackId, slot: number): boolean {
+    if (!this.sendRaw) return false;
+    this.sendRaw({ type: 'wmsd_get_plugin_graph_data', req_id, track, slot });
+    return true;
+  }
+
   sendWmsdPluginPresetAction(
     req_id: number,
     track: TrackId,

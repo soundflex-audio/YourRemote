@@ -1,170 +1,135 @@
 import React, { useEffect, useRef } from 'react';
-import { normalizedToRealWorld } from '../../parser';
 import type { GuiWidgetProps } from '../../widgets';
-import { evaluateEqResponseDb, type FilterSpec } from '../dspMath';
+import {
+  EMO_F2_MAX_FREQ,
+  EMO_F2_MIN_FREQ,
+  computeEmoF2Curve,
+} from '../emoF2Math';
+import {
+  GraphCanvasShell,
+  colorToRgba,
+  drawLineStrip,
+  getParamDrawClass,
+  readParamBool,
+  readParamRealWorld,
+  setupHiDpiCanvas,
+  type CanvasPoint,
+} from '../graphPrimitives';
 
-const DEFAULT_MIN_FREQ = 15.625;
-const DEFAULT_MAX_FREQ = 21357.44;
-const GRAPH_MIN_DB = -18;
-const GRAPH_MAX_DB = 18;
-
-function clamp(v: number, lo: number, hi: number): number {
-  if (!Number.isFinite(v)) return lo;
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
-function readFreqHz(
-  props: GuiWidgetProps,
-  paramName: string,
-  fallbackHz: number,
-): number {
-  const norm = props.binding.getValue(paramName);
-  const p = props.paramTable?.byName.get(paramName);
-  if (p) {
-    return normalizedToRealWorld(p, norm);
+function shortsToCanvasPoints(pts: Array<[number, number]>, cw: number, ch: number): CanvasPoint[] {
+  const out: CanvasPoint[] = new Array(pts.length);
+  for (let i = 0; i < pts.length; i++) {
+    out[i] = {
+      x: (pts[i][0] / 1000) * cw,
+      y: (1 - pts[i][1] / 1000) * ch,
+    };
   }
-  if (!Number.isFinite(norm)) return fallbackHz;
-  const clamped = clamp(norm, 0, 1);
-  return DEFAULT_MIN_FREQ * Math.pow(DEFAULT_MAX_FREQ / DEFAULT_MIN_FREQ, clamped);
-}
-
-function readQValue(props: GuiWidgetProps, paramName: string): number {
-  const p = props.paramTable?.byName.get(paramName);
-  const fallbackQ = p && Number.isFinite(p.defaultValue) && p.defaultValue > 0.1 ? p.defaultValue : 1.0;
-  if (props.binding.hasParam && !props.binding.hasParam(paramName)) {
-    return fallbackQ;
-  }
-  if (!p) return fallbackQ;
-  const val = normalizedToRealWorld(p, props.binding.getValue(paramName));
-  return Number.isFinite(val) && val > 0.1 ? val : fallbackQ;
+  return out;
 }
 
 /**
- * Waves `<Class Custom="True" Type="GraphCFilters" />` component.
- * Renders the native grid background bitmap (e.g. ResID 810) and overlays real-time
- * L/R high-pass + low-pass magnitude curves aligned to the XML `<ControlRect>`.
- * Pointer interaction stays with the native `<Class Type="Marker">` controls layered above.
+ * Waves `EMO-F2` `<Class Custom="True" Type="GraphCFilters" />` component.
+ * Uses the HP/LP filter curve math from `emoF2Math.ts`.
  */
 export const GraphCFiltersWidget: React.FC<GuiWidgetProps> = (props) => {
-  const {
-    controller,
-    binding,
-    paramTable,
-    resolveSprite,
-    subComp,
-    bypassed = false,
-  } = props;
+  const { controller, binding, paramTable, resolveSprite, subComp, bypassed = false } = props;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const hasRightParams = binding.hasParam
     ? binding.hasParam('PARAM_R_HPF_FREQ') || binding.hasParam('PARAM_R_LPF_FREQ')
     : false;
   const isStereo =
-    subComp !== undefined
-      ? !subComp.toUpperCase().endsWith('M')
-      : hasRightParams;
+    subComp !== undefined ? !subComp.toUpperCase().endsWith('M') : hasRightParams;
 
   const bgResId = controller.backgroundImages[0] ?? '810';
   const bgSrc = resolveSprite(bgResId);
 
-  const hpfLOn = binding.getValue('PARAM_L_HPF_ON') >= 0.5;
-  const hpfLFreq = readFreqHz(props, 'PARAM_L_HPF_FREQ', 60);
-  const hpfLQ = readQValue(props, 'PARAM_L_HPF_Q');
+  const hpfLOn = readParamBool(props, 'PARAM_L_HPF_ON', false);
+  const hpfLFreq = readParamRealWorld(props, 'PARAM_L_HPF_FREQ', 60);
+  const hpfLQ = Math.max(0.1, readParamRealWorld(props, 'PARAM_L_HPF_Q', 1.0));
 
-  const lpfLOn = binding.getValue('PARAM_L_LPF_ON') >= 0.5;
-  const lpfLFreq = readFreqHz(props, 'PARAM_L_LPF_FREQ', 16000);
-  const lpfLQ = readQValue(props, 'PARAM_L_LPF_Q');
+  const lpfLOn = readParamBool(props, 'PARAM_L_LPF_ON', false);
+  const lpfLFreq = readParamRealWorld(props, 'PARAM_L_LPF_FREQ', 16000);
+  const lpfLQ = Math.max(0.1, readParamRealWorld(props, 'PARAM_L_LPF_Q', 1.0));
 
-  const hpfROn = isStereo ? binding.getValue('PARAM_R_HPF_ON') >= 0.5 : false;
-  const hpfRFreq = isStereo ? readFreqHz(props, 'PARAM_R_HPF_FREQ', 60) : hpfLFreq;
-  const hpfRQ = isStereo ? readQValue(props, 'PARAM_R_HPF_Q') : hpfLQ;
+  const hpfROn = isStereo ? readParamBool(props, 'PARAM_R_HPF_ON', false) : false;
+  const hpfRFreq = isStereo ? readParamRealWorld(props, 'PARAM_R_HPF_FREQ', 60) : hpfLFreq;
+  const hpfRQ = isStereo ? Math.max(0.1, readParamRealWorld(props, 'PARAM_R_HPF_Q', 1.0)) : hpfLQ;
 
-  const lpfROn = isStereo ? binding.getValue('PARAM_R_LPF_ON') >= 0.5 : false;
-  const lpfRFreq = isStereo ? readFreqHz(props, 'PARAM_R_LPF_FREQ', 16000) : lpfLFreq;
-  const lpfRQ = isStereo ? readQValue(props, 'PARAM_R_LPF_Q') : lpfLQ;
+  const lpfROn = isStereo ? readParamBool(props, 'PARAM_R_LPF_ON', false) : false;
+  const lpfRFreq = isStereo ? readParamRealWorld(props, 'PARAM_R_LPF_FREQ', 16000) : lpfLFreq;
+  const lpfRQ = isStereo ? Math.max(0.1, readParamRealWorld(props, 'PARAM_R_LPF_Q', 1.0)) : lpfLQ;
 
-  const freqParam = paramTable?.byName.get('PARAM_L_HPF_FREQ');
-  const minFreq = freqParam && freqParam.min > 0 ? freqParam.min : DEFAULT_MIN_FREQ;
-  const maxFreq = freqParam && freqParam.max > minFreq ? freqParam.max : DEFAULT_MAX_FREQ;
+  const freqParam = paramTable?.byName.get('PARAM_L_GRAPH') ?? paramTable?.byName.get('PARAM_L_HPF_FREQ');
+  const minFreq = freqParam && freqParam.min > 0 ? freqParam.min : EMO_F2_MIN_FREQ;
+  const maxFreq = freqParam && freqParam.max > minFreq ? freqParam.max : EMO_F2_MAX_FREQ;
 
-  const cw = Math.max(1, Math.round(controller.rect.w));
-  const ch = Math.max(1, Math.round(controller.rect.h));
+  const leftDc = getParamDrawClass(props, 'PARAM_L_GRAPH');
+  const rightDc = getParamDrawClass(props, 'PARAM_R_GRAPH');
+  const leftColor = bypassed ? '#8b95a5' : colorToRgba(leftDc?.lineColor, 'rgb(255, 144, 0)');
+  const leftWidth = leftDc?.lineThickness ?? 2.5;
+  const rightColor = bypassed ? '#687385' : colorToRgba(rightDc?.lineColor, 'rgb(15, 203, 80)');
+  const rightWidth = rightDc?.lineThickness ?? 1.5;
+
+  const da = controller.drawArea && controller.drawArea.w > 0 ? controller.drawArea : controller.rect;
+  const cw = Math.max(1, Math.round(da.w));
+  const ch = Math.max(1, Math.round(da.h));
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = setupHiDpiCanvas(canvas, cw, ch);
     if (!ctx) return;
 
-    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-    const targetW = Math.round(cw * dpr);
-    const targetH = Math.round(ch * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, cw, ch);
-
-    const logMin = Math.log(minFreq);
-    const logSpan = Math.log(maxFreq / minFreq);
-    const dbSpan = GRAPH_MAX_DB - GRAPH_MIN_DB;
-
-    const drawChannelCurve = (
-      hpf: FilterSpec,
-      lpf: FilterSpec,
-      strokeColor: string,
-      lineWidth: number,
-    ) => {
-      const samples = Math.max(160, Math.round(cw * 0.5));
-      ctx.beginPath();
-      for (let i = 0; i <= samples; i++) {
-        const t = i / samples;
-        const x = t * cw;
-        const freq = Math.exp(logMin + t * logSpan);
-        const db = evaluateEqResponseDb([], freq, hpf, lpf);
-        const clampedDb = clamp(db, GRAPH_MIN_DB - 6, GRAPH_MAX_DB + 6);
-        const y = ((GRAPH_MAX_DB - clampedDb) / dbSpan) * ch;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = lineWidth;
-      ctx.lineJoin = 'round';
-      ctx.stroke();
-    };
-
-    const hpfL: FilterSpec = { enabled: hpfLOn, freq: hpfLFreq, slope: 18, q: hpfLQ };
-    const lpfL: FilterSpec = { enabled: lpfLOn, freq: lpfLFreq, slope: 18, q: lpfLQ };
-    const hpfR: FilterSpec = { enabled: hpfROn, freq: hpfRFreq, slope: 18, q: hpfRQ };
-    const lpfR: FilterSpec = { enabled: lpfROn, freq: lpfRFreq, slope: 18, q: lpfRQ };
-
     if (isStereo) {
-      drawChannelCurve(
-        hpfR,
-        lpfR,
-        bypassed ? '#687385' : 'rgb(15, 203, 80)',
-        1.5,
+      const ptsR = shortsToCanvasPoints(
+        computeEmoF2Curve(
+          {
+            hpfOn: hpfROn,
+            hpfFreq: hpfRFreq,
+            hpfQ: hpfRQ,
+            lpfOn: lpfROn,
+            lpfFreq: lpfRFreq,
+            lpfQ: lpfRQ,
+          },
+          48000,
+          minFreq,
+          maxFreq,
+        ),
+        cw,
+        ch,
       );
+      drawLineStrip(ctx, ptsR, rightColor, rightWidth);
     }
 
-    drawChannelCurve(
-      hpfL,
-      lpfL,
-      bypassed ? '#8b95a5' : 'rgb(255, 144, 0)',
-      2.5,
+    const ptsL = shortsToCanvasPoints(
+      computeEmoF2Curve(
+        {
+          hpfOn: hpfLOn,
+          hpfFreq: hpfLFreq,
+          hpfQ: hpfLQ,
+          lpfOn: lpfLOn,
+          lpfFreq: lpfLFreq,
+          lpfQ: lpfLQ,
+        },
+        48000,
+        minFreq,
+        maxFreq,
+      ),
+      cw,
+      ch,
     );
-
-    ctx.restore();
+    drawLineStrip(ctx, ptsL, leftColor, leftWidth);
   }, [
     cw,
     ch,
     minFreq,
     maxFreq,
     isStereo,
-    bypassed,
+    leftColor,
+    leftWidth,
+    rightColor,
+    rightWidth,
     hpfLOn,
     hpfLFreq,
     hpfLQ,
@@ -179,48 +144,7 @@ export const GraphCFiltersWidget: React.FC<GuiWidgetProps> = (props) => {
     lpfRQ,
   ]);
 
-  return (
-    <div
-      style={{
-        position: 'absolute',
-        left: `${controller.rect.l}px`,
-        top: `${controller.rect.t}px`,
-        width: `${controller.rect.w}px`,
-        height: `${controller.rect.h}px`,
-        zIndex: controller.zIndex,
-        overflow: 'hidden',
-        pointerEvents: 'none',
-        userSelect: 'none',
-      }}
-    >
-      {bgSrc && (
-        <img
-          src={bgSrc}
-          alt=""
-          draggable={false}
-          style={{
-            position: 'absolute',
-            inset: 0,
-            width: '100%',
-            height: '100%',
-            objectFit: 'fill',
-            pointerEvents: 'none',
-          }}
-        />
-      )}
-      <canvas
-        ref={canvasRef}
-        style={{
-          position: 'absolute',
-          inset: 0,
-          width: '100%',
-          height: '100%',
-          display: 'block',
-          pointerEvents: 'none',
-        }}
-      />
-    </div>
-  );
+  return <GraphCanvasShell controller={controller} bgSrc={bgSrc} canvasRef={canvasRef} />;
 };
 
 export default GraphCFiltersWidget;

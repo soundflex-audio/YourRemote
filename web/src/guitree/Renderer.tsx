@@ -471,10 +471,21 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
     const resolveKey = (name: string): string => {
       if (bindBy === 'param' || paramBridge.paramToCandidates.size === 0) return name;
       if (binding.hasParam) {
+        // When a caller passes a raw ParamXML name (e.g. PARAM_SELECTED_1_STATE), prefer a
+        // matching automated controller candidate (e.g. "Band 1 On/Off") before falling back to
+        // raw param_alg_states (which may hold inverted AlgBitmap current_image_idx values).
+        if (paramBridge.paramToCandidates.has(name)) {
+          const candidates = paramBridge.paramToCandidates.get(name)!;
+          for (const cand of candidates) {
+            if (cand !== name && binding.hasParam(cand)) return cand;
+          }
+          if (binding.hasParam(name)) return name;
+          if (candidates.length > 0) return candidates[0];
+          return name;
+        }
         if (binding.hasParam(name)) return name;
-        const paramName = paramBridge.paramToCandidates.has(name)
-          ? name
-          : (paramBridge.ctrlToPrimaryParam.get(name) ?? paramBridge.labelToParam.get(name));
+        const paramName =
+          paramBridge.ctrlToPrimaryParam.get(name) ?? paramBridge.labelToParam.get(name);
         if (paramName) {
           const candidates = paramBridge.paramToCandidates.get(paramName);
           if (candidates) {
@@ -690,6 +701,8 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
       isDisabled: binding.isDisabled ? (name: string) => binding.isDisabled!(resolveKey(name)) : undefined,
       isParamDisabled: binding.isParamDisabled,
       getParamSubSeq: binding.getParamSubSeq,
+      getParamImageIdx: binding.getParamImageIdx,
+      setAlgParam: binding.setAlgParam,
       getMeter: binding.getMeter ? (name: string) => binding.getMeter!(resolveKey(name)) : undefined,
       subscribeMeter: binding.subscribeMeter
         ? (name: string, listener: (norm: number, clip?: boolean) => void) =>
@@ -811,6 +824,9 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
 
   const isControllerDisabled = (ctrl: GuiController, bindKey: string): boolean => {
     if (effectiveBinding.isDisabled?.(bindKey)) return true;
+    // Waves <IgnoreDisableMode /> controls (e.g. F6 Band 1..8 Markers & marker 1..8 onoff tabs)
+    // stay enabled and interactive regardless of parameter disabled notifications.
+    if (ctrl.flags.IgnoreDisableMode === true) return false;
     if (effectiveBinding.isParamDisabled && ctrl.params.length > 0) {
       // Only UpdateGraphics="true" params register via cALGORITHM::AddParamController
       // to receive UpdateDisabledMode notifications (verified in WCBaseControl::Register).
@@ -1285,10 +1301,12 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
           ? activeParams?.byName.get(ctrl.primaryParam)
           : undefined;
 
-        const WidgetComp =
+        const matchedCustomWidget =
+          customWidgets?.[`${bundle}::${ctrl.name}`] ??
+          customWidgets?.[`${bundle}::${ctrl.classType}`] ??
           customWidgets?.[ctrl.name] ??
-          customWidgets?.[ctrl.classType] ??
-          STANDARD_WIDGETS[ctrl.primitive];
+          customWidgets?.[ctrl.classType];
+        const WidgetComp = matchedCustomWidget ?? STANDARD_WIDGETS[ctrl.primitive];
 
         const isFocused = focusedCtrlKey === key;
         const allowHover = Boolean(ctrl.flags.SetOnHover);
@@ -1301,8 +1319,7 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
           ctrl.primitive !== 'NoGUI' &&
           !(ctrl.primitive === 'Custom' && !hasHostParam) &&
           !(disabled && ctrl.flags.HideTextWhenDisabled === true) &&
-          !customWidgets?.[ctrl.name] &&
-          !customWidgets?.[ctrl.classType];
+          !matchedCustomWidget;
         const externalTextWins = allowExternalText
           ? getExternalTextWins(ctrl).filter((tw) => {
               if (tw.hidden || (tw.showOnHover && !isInteracting)) return false;
@@ -1321,10 +1338,7 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
               return true;
             })
           : [];
-        const externalBitmapWins =
-          !customWidgets?.[ctrl.name] && !customWidgets?.[ctrl.classType]
-            ? getExternalBitmapWins(ctrl)
-            : [];
+        const externalBitmapWins = !matchedCustomWidget ? getExternalBitmapWins(ctrl) : [];
 
         const widgetEl = (
           <WidgetComp
