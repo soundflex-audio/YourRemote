@@ -94,82 +94,28 @@ export const HostDialogModal: React.FC<HostDialogModalProps> = ({ store }) => {
 
   return (
     <div
+      className="lv1-dialog-backdrop"
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="yr-host-dialog-title"
       aria-describedby="yr-host-dialog-text"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 10000,
-        background: 'rgba(0, 0, 0, 0.72)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 16,
-      }}
     >
-      <div
-        style={{
-          width: 'min(440px, 100%)',
-          background: '#1c1d20',
-          border: '1px solid #4d5158',
-          color: '#eceef2',
-          fontFamily: "'Montserrat', sans-serif",
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 14,
-          padding: '18px 20px',
-        }}
-      >
-        <div
-          id="yr-host-dialog-title"
-          style={{
-            fontSize: 15,
-            fontWeight: 600,
-            lineHeight: 1.35,
-            color: '#f5b841',
-          }}
-        >
+      <div className="lv1-dialog-panel">
+        <div id="yr-host-dialog-title" className="lv1-dialog-head">
           {dialog.caption || 'Plugin Confirmation'}
         </div>
         {dialog.text && (
-          <div
-            id="yr-host-dialog-text"
-            style={{
-              fontSize: 13,
-              lineHeight: 1.5,
-              color: '#d4d8df',
-              whiteSpace: 'pre-wrap',
-            }}
-          >
+          <div id="yr-host-dialog-text" className="lv1-dialog-body">
             {dialog.text}
           </div>
         )}
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'flex-end',
-            gap: 10,
-            marginTop: 6,
-          }}
-        >
+        <div className="lv1-dialog-actions">
           {buttons.map((btn) => (
             <button
               key={btn.result}
               type="button"
+              className={`lv1-dialog-btn${btn.primary ? ' is-primary' : ''}`}
               onClick={() => store.replyDialog(dialog.dialog_id, btn.result)}
-              style={{
-                minWidth: 88,
-                height: 34,
-                padding: '0 16px',
-                border: btn.primary ? '1px solid #35a7ff' : '1px solid #555961',
-                background: btn.primary ? '#1a7fd4' : '#2b2e33',
-                color: '#ffffff',
-                fontSize: 13,
-                fontWeight: 600,
-                cursor: 'pointer',
-              }}
             >
               {btn.label}
             </button>

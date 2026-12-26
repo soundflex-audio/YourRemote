@@ -1121,4 +1121,84 @@ body,
   color: #ffffff;
 }
 
+/* LV1 V17 Native Flat Host Confirmation Dialog */
+.lv1-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(8, 8, 8, 0.74);
+}
+
+.lv1-dialog-panel {
+  width: min(440px, 100%);
+  background: #1f1f1f;
+  border: 2px solid #8a8a8a;
+  border-radius: 2px;
+  color: var(--lv1-text);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.lv1-dialog-head {
+  padding: 12px 16px;
+  background: #2b2b2b;
+  border-bottom: 1px solid #484848;
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #efefef;
+}
+
+.lv1-dialog-body {
+  padding: 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #d4d4d4;
+  white-space: pre-wrap;
+}
+
+.lv1-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  background: #181818;
+  border-top: 1px solid #333333;
+}
+
+.lv1-dialog-btn {
+  min-width: 84px;
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 2px;
+  border: 1px solid #666666;
+  background: #333333;
+  color: #efefef;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.lv1-dialog-btn:hover {
+  background: #424242;
+  border-color: #8a8a8a;
+}
+
+.lv1-dialog-btn.is-primary {
+  background: var(--lv1-cyan);
+  border-color: var(--lv1-cyan);
+  color: #090909;
+}
+
+.lv1-dialog-btn.is-primary:hover {
+  background: #5fd6ff;
+  border-color: #5fd6ff;
+}
+
 /* Layout sizing is driven by .lv1-shell state classes & ResizeObserver (no conflicting @media overrides). */
