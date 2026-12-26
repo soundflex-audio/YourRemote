@@ -210,28 +210,23 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     if (!hasXmlStage) return;
     const el = stageRef.current;
     if (!el) return;
+    // Measure exact content-box synchronously (matching ResizeObserver contentRect so
+    // initial pre-paint scale never overshoots by stage padding and shrinks on frame 2).
     const measureNow = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) {
+      const cs = window.getComputedStyle(el);
+      const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+      const w = el.clientWidth - padX;
+      const h = el.clientHeight - padY;
+      if (w > 0 && h > 0) {
         setStageSize((prev) =>
-          Math.abs(prev.w - r.width) < 0.5 && Math.abs(prev.h - r.height) < 0.5
-            ? prev
-            : { w: r.width, h: r.height },
+          Math.abs(prev.w - w) < 0.5 && Math.abs(prev.h - h) < 0.5 ? prev : { w, h },
         );
       }
     };
     measureNow();
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver((entries) => {
-      const r = entries[0]?.contentRect;
-      if (r && r.width > 0 && r.height > 0) {
-        setStageSize((prev) =>
-          Math.abs(prev.w - r.width) < 0.5 && Math.abs(prev.h - r.height) < 0.5
-            ? prev
-            : { w: r.width, h: r.height },
-        );
-      }
-    });
+    const ro = new ResizeObserver(measureNow);
     ro.observe(el);
     return () => ro.disconnect();
   }, [hasXmlStage]);

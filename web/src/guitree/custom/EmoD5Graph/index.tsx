@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { GuiWidgetProps } from '../../widgets';
+import { getSpriteDimsByUrl, rememberSpriteDims } from '../../zipStore';
 import {
   computeEmoD5Eq,
   computeEmoD5Transfer,
@@ -605,13 +606,17 @@ const EmoD5MarkerShell: React.FC<D5MarkerShellProps> = ({
               onLoad={(e) => {
                 const img = e.currentTarget;
                 if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                  setImgDims({ w: img.naturalWidth, h: img.naturalHeight });
+                  rememberSpriteDims(src, img.naturalWidth, img.naturalHeight);
+                  const cur = getSpriteDimsByUrl(src) ?? imgDims;
+                  if (!cur || cur.w !== img.naturalWidth || cur.h !== img.naturalHeight) {
+                    setImgDims({ w: img.naturalWidth, h: img.naturalHeight });
+                  }
                 }
               }}
               style={{
                 display: 'block',
-                width: imgDims ? `${imgDims.w / spriteScale}px` : undefined,
-                height: imgDims ? `${imgDims.h / spriteScale}px` : undefined,
+                width: (getSpriteDimsByUrl(src) ?? imgDims) ? `${(getSpriteDimsByUrl(src) ?? imgDims)!.w / spriteScale}px` : undefined,
+                height: (getSpriteDimsByUrl(src) ?? imgDims) ? `${(getSpriteDimsByUrl(src) ?? imgDims)!.h / spriteScale}px` : undefined,
                 pointerEvents: 'none',
                 userSelect: 'none',
               }}

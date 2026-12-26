@@ -48,6 +48,83 @@ const subcompIndex = new Map<string, BundleAssetEntry>();
 
 const unpackedBundles = new Map<string, UnpackedBundle>();
 const pinnedBundles = new Set<string>();
+
+export interface SpriteDims {
+  w: number;
+  h: number;
+}
+
+/** Synchronous natural-pixel dimension cache keyed by sprite URL (populated from raw ZIP headers before first render). */
+const spriteDimsByUrl = new Map<string, SpriteDims>();
+
+function parseImageHeaderDims(bytes: Uint8Array): SpriteDims | null {
+  // PNG: 8-byte signature + IHDR chunk (width u32be @16, height u32be @20)
+  if (
+    bytes.length >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    const w = ((bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19]) >>> 0;
+    const h = ((bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23]) >>> 0;
+    if (w > 0 && h > 0) return { w, h };
+    return null;
+  }
+  // WebP: RIFF....WEBP + VP8 / VP8L / VP8X chunk
+  if (
+    bytes.length >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const c0 = bytes[12];
+    const c1 = bytes[13];
+    const c2 = bytes[14];
+    const c3 = bytes[15];
+    if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38) {
+      if (c3 === 0x20 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+        // Lossy VP8
+        const w = (bytes[26] | (bytes[27] << 8)) & 0x3fff;
+        const h = (bytes[28] | (bytes[29] << 8)) & 0x3fff;
+        if (w > 0 && h > 0) return { w, h };
+      } else if (c3 === 0x4c && bytes[20] === 0x2f) {
+        // Lossless VP8L
+        const b0 = bytes[21];
+        const b1 = bytes[22];
+        const b2 = bytes[23];
+        const b3 = bytes[24];
+        const w = 1 + (b0 | ((b1 & 0x3f) << 8));
+        const h = 1 + (((b1 & 0xc0) >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
+        if (w > 0 && h > 0) return { w, h };
+      } else if (c3 === 0x58) {
+        // Extended VP8X
+        const w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+        const h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+        if (w > 0 && h > 0) return { w, h };
+      }
+    }
+  }
+  return null;
+}
+
+export function getSpriteDimsByUrl(url: string | undefined): SpriteDims | null {
+  if (!url) return null;
+  return spriteDimsByUrl.get(url) ?? null;
+}
+
+export function rememberSpriteDims(url: string | undefined, w: number, h: number): void {
+  if (!url || w <= 0 || h <= 0) return;
+  const prev = spriteDimsByUrl.get(url);
+  if (!prev || prev.w !== w || prev.h !== h) {
+    spriteDimsByUrl.set(url, { w, h });
+  }
+}
 const inFlightBundles = new Map<string, Promise<UnpackedBundle | null>>();
 const xmlCache = new Map<string, string>();
 const inFlightXml = new Map<string, Promise<string | null>>();
@@ -242,8 +319,13 @@ async function unpackZipIntoMap(
       file.async('uint8array').then((bytes) => {
         const blob = new Blob([bytes as BlobPart], { type: mime! });
         const url = URL.createObjectURL(blob);
+        const dims = parseImageHeaderDims(bytes);
+        if (dims) {
+          spriteDimsByUrl.set(url, dims);
+        }
         const prev = out.get(key);
         if (prev) {
+          spriteDimsByUrl.delete(prev);
           URL.revokeObjectURL(prev);
         }
         out.set(key, url);
@@ -270,6 +352,7 @@ function evictPluginsLruIfNeeded(keepKey: string): void {
   for (let i = 0; i < toDrop; i++) {
     const [k, bundle] = pluginEntries[i];
     for (const url of bundle.sprites.values()) {
+      spriteDimsByUrl.delete(url);
       URL.revokeObjectURL(url);
     }
     bundle.sprites.clear();

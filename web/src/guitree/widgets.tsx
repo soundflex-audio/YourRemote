@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
+import { getSpriteDimsByUrl, rememberSpriteDims } from './zipStore';
 import {
   formatParamDisplay,
   getNormalizedParamDefault,
@@ -480,14 +481,16 @@ function NativeOverflowSpriteImg({
 }) {
   // Store raw natural pixel dimensions (NOT pre-divided by scale) so any later
   // calibration update to `resolveSpriteScale` immediately recomputes logical size.
-  const [naturalDims, setNaturalDims] = useState<{ w: number; h: number } | null>(null);
+  const cachedDims = getSpriteDimsByUrl(src);
+  const [fallbackDims, setFallbackDims] = useState<{ w: number; h: number } | null>(null);
 
   useEffect(() => {
-    setNaturalDims(null);
+    setFallbackDims(null);
   }, [src, resId]);
 
   if (!src) return null;
 
+  const naturalDims = cachedDims ?? fallbackDims;
   const spriteScale = resId && resolveSpriteScale ? Math.max(1, resolveSpriteScale(resId)) : 1;
   const lw = naturalDims ? Math.round(naturalDims.w / spriteScale) : 0;
   const lh = naturalDims ? Math.round(naturalDims.h / spriteScale) : 0;
@@ -519,7 +522,9 @@ function NativeOverflowSpriteImg({
         const nw = e.currentTarget.naturalWidth;
         const nh = e.currentTarget.naturalHeight;
         if (nw <= 0 || nh <= 0) return;
-        setNaturalDims((prev) =>
+        rememberSpriteDims(src, nw, nh);
+        if (cachedDims && cachedDims.w === nw && cachedDims.h === nh) return;
+        setFallbackDims((prev) =>
           prev && prev.w === nw && prev.h === nh ? prev : { w: nw, h: nh },
         );
       }}
@@ -548,13 +553,15 @@ export const StaticPictureWidget: React.FC<{
   zIndex?: number;
 }> = ({ image, viewRect, resolveSprite, resolveSpriteScale, onMeasure, zIndex = 0 }) => {
   const src = resolveSprite(image.resId);
-  const [nativeSize, setNativeSize] = useState<{ w: number; h: number } | null>(null);
+  const cachedSize = getSpriteDimsByUrl(src);
+  const [fallbackSize, setFallbackSize] = useState<{ w: number; h: number } | null>(null);
 
   useEffect(() => {
-    setNativeSize(null);
+    setFallbackSize(null);
   }, [src, image.resId]);
 
   if (!src) return null;
+  const nativeSize = cachedSize ?? fallbackSize;
 
   // Full-canvas Base picts (without PositionRect) in collapsible plugins like Silk Vocal
   // ship at full expanded size (e.g. 594×460 @2x = 1188×920) while collapsed ViewRect is
@@ -605,9 +612,12 @@ export const StaticPictureWidget: React.FC<{
         const nw = e.currentTarget.naturalWidth;
         const nh = e.currentTarget.naturalHeight;
         if (nw > 0 && nh > 0) {
-          setNativeSize((prev) =>
-            prev && prev.w === nw && prev.h === nh ? prev : { w: nw, h: nh },
-          );
+          rememberSpriteDims(src, nw, nh);
+          if (!cachedSize || cachedSize.w !== nw || cachedSize.h !== nh) {
+            setFallbackSize((prev) =>
+              prev && prev.w === nw && prev.h === nh ? prev : { w: nw, h: nh },
+            );
+          }
           if (onMeasure && viewRect.w > 0) {
             onMeasure(image.resId, nw, image.rect?.w || viewRect.w);
           }
@@ -1511,8 +1521,9 @@ export const SliderWidget: GuiWidgetComponent = ({
   const areaOffsetY = area.t - controller.rect.t;
   const trackW = Math.max(1, area.w);
   const trackH = Math.max(1, area.h);
-  const logicalThumbW = thumbDims ? thumbDims.w / thumbSpriteScale : undefined;
-  const logicalThumbH = thumbDims ? thumbDims.h / thumbSpriteScale : undefined;
+  const effectiveThumbDims = getSpriteDimsByUrl(thumbSrc) ?? thumbDims;
+  const logicalThumbW = effectiveThumbDims ? effectiveThumbDims.w / thumbSpriteScale : undefined;
+  const logicalThumbH = effectiveThumbDims ? effectiveThumbDims.h / thumbSpriteScale : undefined;
   const thumbW = logicalThumbW ? Math.min(logicalThumbW, trackW) : isHorizontal ? Math.min(28, trackW * 0.25) : trackW;
   const thumbH = logicalThumbH ? Math.min(logicalThumbH, trackH) : isHorizontal ? trackH : Math.min(48, trackH * 0.25);
 
@@ -1684,7 +1695,10 @@ export const SliderWidget: GuiWidgetComponent = ({
           onLoad={(e) => {
             const img = e.currentTarget;
             if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-              setThumbDims({ w: img.naturalWidth, h: img.naturalHeight });
+              rememberSpriteDims(thumbSrc, img.naturalWidth, img.naturalHeight);
+              if (!effectiveThumbDims || effectiveThumbDims.w !== img.naturalWidth || effectiveThumbDims.h !== img.naturalHeight) {
+                setThumbDims({ w: img.naturalWidth, h: img.naturalHeight });
+              }
             }
           }}
           style={{
@@ -2512,8 +2526,9 @@ export const IncDecWidget: GuiWidgetComponent = ({
   const activeResId = pressed ? pushedImg : releasedImg;
   const src = activeResId ? resolveSprite(activeResId) : undefined;
   const spriteScale = activeResId && resolveSpriteScale ? resolveSpriteScale(activeResId) : 1;
-  const logicalW = imgDims ? imgDims.w / spriteScale : undefined;
-  const logicalH = imgDims ? imgDims.h / spriteScale : undefined;
+  const effectiveImgDims = getSpriteDimsByUrl(src) ?? imgDims;
+  const logicalW = effectiveImgDims ? effectiveImgDims.w / spriteScale : undefined;
+  const logicalH = effectiveImgDims ? effectiveImgDims.h / spriteScale : undefined;
   const useNaturalSize =
     logicalW !== undefined &&
     logicalH !== undefined &&
@@ -2571,7 +2586,10 @@ export const IncDecWidget: GuiWidgetComponent = ({
           onLoad={(e) => {
             const img = e.currentTarget;
             if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-              setImgDims({ w: img.naturalWidth, h: img.naturalHeight });
+              rememberSpriteDims(src, img.naturalWidth, img.naturalHeight);
+              if (!effectiveImgDims || effectiveImgDims.w !== img.naturalWidth || effectiveImgDims.h !== img.naturalHeight) {
+                setImgDims({ w: img.naturalWidth, h: img.naturalHeight });
+              }
             }
           }}
           style={
@@ -3361,13 +3379,17 @@ export const MarkerWidget: GuiWidgetComponent = ({
               onLoad={(e) => {
                 const img = e.currentTarget;
                 if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                  setImgDims({ w: img.naturalWidth, h: img.naturalHeight });
+                  rememberSpriteDims(src, img.naturalWidth, img.naturalHeight);
+                  const cur = getSpriteDimsByUrl(src) ?? imgDims;
+                  if (!cur || cur.w !== img.naturalWidth || cur.h !== img.naturalHeight) {
+                    setImgDims({ w: img.naturalWidth, h: img.naturalHeight });
+                  }
                 }
               }}
               style={{
                 display: 'block',
-                width: imgDims ? `${imgDims.w / spriteScale}px` : undefined,
-                height: imgDims ? `${imgDims.h / spriteScale}px` : undefined,
+                width: (getSpriteDimsByUrl(src) ?? imgDims) ? `${(getSpriteDimsByUrl(src) ?? imgDims)!.w / spriteScale}px` : undefined,
+                height: (getSpriteDimsByUrl(src) ?? imgDims) ? `${(getSpriteDimsByUrl(src) ?? imgDims)!.h / spriteScale}px` : undefined,
                 pointerEvents: 'none',
                 userSelect: 'none',
               }}
@@ -3700,7 +3722,7 @@ export const DigitDisplayWidget: GuiWidgetComponent = ({
   const glyphItems = chars.map((ch) => {
     const glyph = glyphForChar(ch);
     const spriteScale = glyph && resolveSpriteScale ? resolveSpriteScale(glyph.resId) : 1;
-    const dims = glyph ? digitGlyphDimsCache.get(glyph.src) : undefined;
+    const dims = glyph ? (getSpriteDimsByUrl(glyph.src) ?? digitGlyphDimsCache.get(glyph.src)) : undefined;
     const w = dims ? Math.trunc(dims.w / spriteScale) : fallbackCharW;
     const h = dims ? Math.trunc(dims.h / spriteScale) : areaH;
     return { ch, glyph, spriteScale, w, h, hasDims: Boolean(dims) };
@@ -3784,7 +3806,8 @@ export const DigitDisplayWidget: GuiWidgetComponent = ({
     const w = img.naturalWidth;
     const h = img.naturalHeight;
     if (w <= 0 || h <= 0) return;
-    const prev = digitGlyphDimsCache.get(src);
+    const prev = getSpriteDimsByUrl(src) ?? digitGlyphDimsCache.get(src);
+    rememberSpriteDims(src, w, h);
     if (!prev || prev.w !== w || prev.h !== h) {
       digitGlyphDimsCache.set(src, { w, h });
       setDimTick((t) => t + 1);

@@ -11,6 +11,7 @@ import {
   getBundleEntry,
   getCachedBundleXml,
   getSpriteBlobUrl,
+  getSpriteDimsByUrl,
   getSpriteZipSource,
   getZipStoreVersion,
   loadBundleXml,
@@ -295,27 +296,20 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
     const el = containerRef.current;
     if (!el) return;
     const measureNow = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
+      const cs = window.getComputedStyle(el);
+      const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+      const w = el.clientWidth - padX;
+      const h = el.clientHeight - padY;
+      if (w > 0 && h > 0) {
         setContainerSize((prev) =>
-          Math.abs(prev.w - rect.width) < 0.5 && Math.abs(prev.h - rect.height) < 0.5
-            ? prev
-            : { w: rect.width, h: rect.height },
+          Math.abs(prev.w - w) < 0.5 && Math.abs(prev.h - h) < 0.5 ? prev : { w, h },
         );
       }
     };
     measureNow();
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver((entries) => {
-      const rect = entries[0]?.contentRect;
-      if (rect && rect.width > 0 && rect.height > 0) {
-        setContainerSize((prev) =>
-          Math.abs(prev.w - rect.width) < 0.5 && Math.abs(prev.h - rect.height) < 0.5
-            ? prev
-            : { w: rect.width, h: rect.height },
-        );
-      }
-    });
+    const ro = new ResizeObserver(measureNow);
     ro.observe(el);
     return () => ro.disconnect();
   }, [scaleMode]);
@@ -809,18 +803,42 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
     [scope, bundle],
   );
 
+  // Synchronous Base picture HiDPI scale calibration from parsed ZIP header dimensions
+  // (avoids frame-1 default-scale -> frame-2 onLoad snap on bundles with 1x WebP or 2x PNG).
+  const syncScaleBySource = useMemo(() => {
+    void zipVersion;
+    const out: Partial<Record<SpriteZipSource, number>> = {};
+    if (!activeTree) return out;
+    const expectedViewW = activeTree.viewRect.w;
+    for (const pic of activeTree.picts) {
+      if (pic.type && pic.type.toLowerCase() !== 'base') continue;
+      if (subComp && pic.subComp && pic.subComp.length > 0 && !pic.subComp.includes(subComp)) {
+        continue;
+      }
+      const srcKind = getSpriteZipSource(scope, bundle, pic.resId);
+      if (!srcKind || out[srcKind] !== undefined) continue;
+      const dims = getSpriteDimsByUrl(resolveSprite(pic.resId));
+      const expectedW = pic.rect?.w || expectedViewW;
+      if (!dims || expectedW <= 0) continue;
+      const ratio = dims.w / expectedW;
+      const snapped = ratio >= 1.75 && ratio <= 2.25 ? 2 : ratio >= 0.85 && ratio <= 1.15 ? 1 : 0;
+      if (snapped > 0) out[srcKind] = snapped;
+    }
+    return out;
+  }, [activeTree, scope, bundle, subComp, zipVersion, resolveSprite]);
+
   const resolveSpriteScale = useMemo(() => {
     void zipVersion;
     return (resId: string): number => {
       const srcKind = getSpriteZipSource(scope, bundle, resId);
       if (!srcKind) return 1;
-      const measured = measuredScaleBySource[srcKind];
+      const measured = measuredScaleBySource[srcKind] ?? syncScaleBySource[srcKind];
       if (measured && measured > 0) return measured;
       // Waves Webp.zip assets are 2x Retina across all scopes (plugins, emo-track, overview);
       // PNG_.zip assets are 1x.
       return srcKind === 'webp' ? 2 : 1;
     };
-  }, [scope, bundle, zipVersion, measuredScaleBySource]);
+  }, [scope, bundle, zipVersion, measuredScaleBySource, syncScaleBySource]);
 
   const isControllerDisabled = (ctrl: GuiController, bindKey: string): boolean => {
     if (effectiveBinding.isDisabled?.(bindKey)) return true;

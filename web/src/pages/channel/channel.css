@@ -291,19 +291,17 @@
 }
 
 .yr-ws-bar-menu {
-  position: absolute;
-  top: calc(100% + 2px);
-  left: 0;
-  min-width: max(100%, 240px);
+  min-width: max(var(--radix-popover-trigger-width, 240px), 240px);
   max-width: 320px;
   display: flex;
   flex-direction: column;
   background: #2b2b2b;
   border: 2px solid #8a8a8a;
   border-radius: 1px;
-  z-index: 2100;
+  z-index: 10050;
   box-sizing: border-box;
   overflow: hidden;
+  outline: none;
 }
 
 .yr-ws-bar-menu-search {

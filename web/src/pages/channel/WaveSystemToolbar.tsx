@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import * as Popover from '@radix-ui/react-popover';
 import type { PluginViewMode } from '../../plugins';
 
 export interface WaveSystemPresetItem {
@@ -146,7 +147,6 @@ export const WaveSystemToolbar: React.FC<WaveSystemToolbarProps> = ({
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const presetWrapRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const normalizedPresets = useMemo<NormalizedPresetItem[]>(() => {
@@ -179,7 +179,7 @@ export const WaveSystemToolbar: React.FC<WaveSystemToolbarProps> = ({
     const tokens = searchQuery
       .trim()
       .toLowerCase()
-      .split(/s+/)
+      .split(/\s+/)
       .filter((tok) => tok.length > 0);
     if (tokens.length === 0) return normalizedPresets;
     return normalizedPresets.filter((item) => {
@@ -196,28 +196,7 @@ export const WaveSystemToolbar: React.FC<WaveSystemToolbarProps> = ({
   useEffect(() => {
     if (!menuOpen) {
       setSearchQuery('');
-      return;
     }
-    const focusTimer = window.setTimeout(() => {
-      searchInputRef.current?.focus();
-    }, 0);
-    const handlePointerDown = (e: PointerEvent) => {
-      if (presetWrapRef.current && !presetWrapRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setMenuOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.clearTimeout(focusTimer);
-      document.removeEventListener('pointerdown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
   }, [menuOpen]);
 
   return (
@@ -256,106 +235,119 @@ export const WaveSystemToolbar: React.FC<WaveSystemToolbarProps> = ({
 
       {/* Center: Preset Recessed Display + Step Arrows */}
       <div className="yr-ws-bar-center">
-        <div ref={presetWrapRef} className="yr-ws-bar-preset-wrap">
-          <button
-            type="button"
-            className={`yr-ws-bar-preset${hasPresetMenu ? ' is-interactive' : ' is-readonly'}${menuOpen ? ' is-open' : ''}`}
-            tabIndex={hasPresetMenu ? 0 : -1}
-            aria-label={`Preset: ${displayPresetText}`}
-            aria-haspopup={hasPresetMenu ? 'listbox' : undefined}
-            aria-expanded={hasPresetMenu ? menuOpen : undefined}
-            aria-disabled={!hasPresetMenu}
-            onClick={() => {
-              if (hasPresetMenu) {
-                setMenuOpen((prev) => !prev);
-              }
+        <div className="yr-ws-bar-preset-wrap">
+          <Popover.Root
+            open={menuOpen && hasPresetMenu}
+            onOpenChange={(next) => {
+              if (hasPresetMenu) setMenuOpen(next);
             }}
           >
-            <span className="yr-ws-bar-preset-label">{displayPresetText}</span>
-            <span className="yr-ws-bar-preset-caret" aria-hidden="true">
-              <CaretDownIcon />
-            </span>
-          </button>
-
-          {menuOpen && hasPresetMenu && (
-            <div className="yr-ws-bar-menu" role="dialog" aria-label="Presets">
-              <div className="yr-ws-bar-menu-search">
-                <span className="yr-ws-bar-menu-search-icon" aria-hidden="true">
-                  <SearchIcon />
+            <Popover.Trigger asChild>
+              <button
+                type="button"
+                className={`yr-ws-bar-preset${hasPresetMenu ? ' is-interactive' : ' is-readonly'}${menuOpen ? ' is-open' : ''}`}
+                tabIndex={hasPresetMenu ? 0 : -1}
+                aria-label={`Preset: ${displayPresetText}`}
+                aria-haspopup={hasPresetMenu ? 'listbox' : undefined}
+                aria-disabled={!hasPresetMenu}
+                disabled={!hasPresetMenu}
+              >
+                <span className="yr-ws-bar-preset-label">{displayPresetText}</span>
+                <span className="yr-ws-bar-preset-caret" aria-hidden="true">
+                  <CaretDownIcon />
                 </span>
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  className="yr-ws-bar-menu-search-input"
-                  value={searchQuery}
-                  placeholder="Search presets..."
-                  aria-label="Search presets"
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      const first = filteredPresets.find((it) => !it.disabled);
-                      if (first) {
-                        onSelectPreset?.(first.id);
-                        setMenuOpen(false);
-                      }
-                    } else if (e.key === 'Escape') {
-                      e.stopPropagation();
-                      setMenuOpen(false);
-                    }
+              </button>
+            </Popover.Trigger>
+
+            {hasPresetMenu && (
+              <Popover.Portal>
+                <Popover.Content
+                  className="yr-ws-bar-menu"
+                  align="start"
+                  sideOffset={2}
+                  collisionPadding={8}
+                  aria-label="Presets"
+                  onOpenAutoFocus={(e) => {
+                    e.preventDefault();
+                    searchInputRef.current?.focus();
                   }}
-                />
-                {searchQuery.length > 0 && (
-                  <button
-                    type="button"
-                    className="yr-ws-bar-menu-search-clear"
-                    aria-label="Clear preset search"
-                    onClick={() => {
-                      setSearchQuery('');
-                      searchInputRef.current?.focus();
-                    }}
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-              <div className="yr-ws-bar-menu-list" role="listbox" aria-label="Preset List">
-                {filteredPresets.length === 0 ? (
-                  <div className="yr-ws-bar-menu-empty">No matching presets</div>
-                ) : (
-                  filteredPresets.map((item, idx) => {
-                    const prevGroup = idx > 0 ? filteredPresets[idx - 1].group : undefined;
-                    const showGroup = Boolean(item.group && item.group !== prevGroup);
-                    const isSelected = Boolean(
-                      presetName && (item.id === presetName || item.label === presetName),
-                    );
-                    return (
-                      <React.Fragment key={`${item.group ?? ''}:${item.id}`}>
-                        {showGroup && (
-                          <div className="yr-ws-bar-menu-group" role="presentation">
-                            {item.group}
-                          </div>
-                        )}
-                        <button
-                          type="button"
-                          role="option"
-                          aria-selected={isSelected}
-                          disabled={item.disabled}
-                          className={`yr-ws-bar-menu-item${isSelected ? ' is-selected' : ''}`}
-                          onClick={() => {
-                            if (item.disabled) return;
-                            onSelectPreset?.(item.id);
+                >
+                  <div className="yr-ws-bar-menu-search">
+                    <span className="yr-ws-bar-menu-search-icon" aria-hidden="true">
+                      <SearchIcon />
+                    </span>
+                    <input
+                      ref={searchInputRef}
+                      type="text"
+                      className="yr-ws-bar-menu-search-input"
+                      value={searchQuery}
+                      placeholder="Search presets..."
+                      aria-label="Search presets"
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          const first = filteredPresets.find((it) => !it.disabled);
+                          if (first) {
+                            onSelectPreset?.(first.id);
                             setMenuOpen(false);
-                          }}
-                        >
-                          {item.label}
-                        </button>
-                      </React.Fragment>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          )}
+                          }
+                        }
+                      }}
+                    />
+                    {searchQuery.length > 0 && (
+                      <button
+                        type="button"
+                        className="yr-ws-bar-menu-search-clear"
+                        aria-label="Clear preset search"
+                        onClick={() => {
+                          setSearchQuery('');
+                          searchInputRef.current?.focus();
+                        }}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                  <div className="yr-ws-bar-menu-list" role="listbox" aria-label="Preset List">
+                    {filteredPresets.length === 0 ? (
+                      <div className="yr-ws-bar-menu-empty">No matching presets</div>
+                    ) : (
+                      filteredPresets.map((item, idx) => {
+                        const prevGroup = idx > 0 ? filteredPresets[idx - 1].group : undefined;
+                        const showGroup = Boolean(item.group && item.group !== prevGroup);
+                        const isSelected = Boolean(
+                          presetName && (item.id === presetName || item.label === presetName),
+                        );
+                        return (
+                          <React.Fragment key={`${item.group ?? ''}:${item.id}`}>
+                            {showGroup && (
+                              <div className="yr-ws-bar-menu-group" role="presentation">
+                                {item.group}
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              disabled={item.disabled}
+                              className={`yr-ws-bar-menu-item${isSelected ? ' is-selected' : ''}`}
+                              onClick={() => {
+                                if (item.disabled) return;
+                                onSelectPreset?.(item.id);
+                                setMenuOpen(false);
+                              }}
+                            >
+                              {item.label}
+                            </button>
+                          </React.Fragment>
+                        );
+                      })
+                    )}
+                  </div>
+                </Popover.Content>
+              </Popover.Portal>
+            )}
+          </Popover.Root>
         </div>
 
         <div className="yr-ws-bar-steps">
