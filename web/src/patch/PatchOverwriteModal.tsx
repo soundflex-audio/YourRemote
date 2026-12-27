@@ -24,8 +24,8 @@ export const PatchOverwriteModal: React.FC<PatchOverwriteModalProps> = ({
   const isBatch = count > 1;
   const heading = request.title?.trim() || 'Confirm Patch Reassignment';
   const subtitle = isBatch
-    ? `${count} active connections will be replaced by this patch operation.`
-    : 'This destination is already assigned. Reassigning will disconnect the current source.';
+    ? `Replace ${count} active connections?`
+    : 'Destination already assigned. Replace current connection?';
 
   return (
     <AlertDialog.Root open>
@@ -68,7 +68,7 @@ export const PatchOverwriteModal: React.FC<PatchOverwriteModalProps> = ({
               </AlertDialog.Description>
             </div>
             {isBatch && (
-              <span className="yr-patch-modal-count-badge">{count} overwrites</span>
+              <span className="yr-patch-modal-count-badge">{count} conflicts</span>
             )}
           </div>
 

@@ -101,7 +101,7 @@ export const AutoGuiTreePanel: React.FC<AutoGuiTreePanelProps> = ({
   if (!effectiveSubcomp && hookRes.loading && params.length === 0) {
     return (
       <div className="yr-plg-root">
-        <div className="yr-plg-empty">Loading {bundleEntry.name} parameters...</div>
+        <div className="yr-plg-empty">Loading...</div>
       </div>
     );
   }

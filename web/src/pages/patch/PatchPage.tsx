@@ -345,7 +345,7 @@ export const PatchPage: React.FC<PatchPageProps> = ({
           {view.needsColDevices ? (
             <div className="lv1-patch-cards-strip">
               {topCardDevices.length === 0 ? (
-                <span className="lv1-patch-top-hint">No SoundGrid devices assigned</span>
+                <span className="lv1-patch-top-hint">No I/O devices</span>
               ) : (
                 topCardDevices.map((dev) => {
                   const selected = activeColDevs.includes(dev.assign_idx);

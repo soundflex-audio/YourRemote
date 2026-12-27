@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { unpackMergedZipsInWorker } from './zipWorkerPool';
 
 export type AssetScope = 'overview' | 'emo-track' | 'plugins';
 
@@ -27,11 +28,19 @@ export interface AssetCatalog {
 
 export type SpriteZipSource = 'png' | 'webp';
 
+interface RawSpriteSlice {
+  bytes: Uint8Array;
+  mime: string;
+  dims: SpriteDims | null;
+}
+
 export interface UnpackedBundle {
   scope: AssetScope;
   name: string;
-  /** Map from trimmed ResID stem (e.g. "14207") -> Blob object URL */
+  /** Lazily populated map from trimmed ResID stem (e.g. "14207") -> Blob object URL */
   sprites: Map<string, string>;
+  /** Raw decompressed sprite bytes waiting for lazy Blob URL creation on first render */
+  rawSprites: Map<string, RawSpriteSlice>;
   /** Source ZIP kind per ResID ("png" = typically 1x, "webp" = typically 2x Retina) */
   spriteSources: Map<string, SpriteZipSource>;
   /** Total raw zip bytes fetched for this bundle */
@@ -131,6 +140,7 @@ const inFlightXml = new Map<string, Promise<string | null>>();
 
 type StoreListener = () => void;
 const listeners = new Set<StoreListener>();
+const demandedBundles = new Set<string>();
 let storeVersion = 0;
 
 function bundleKey(scope: AssetScope, name: string): string {
@@ -285,54 +295,80 @@ export function rawAssetUrl(scope: AssetScope, bundle: string, file: string): st
   return `/lv1-assets/raw/${encodeURIComponent(scope)}/${encodeURIComponent(bundle)}/${encodeURIComponent(file)}`;
 }
 
-async function unpackZipIntoMap(
-  arrayBuffer: ArrayBuffer,
-  out: Map<string, string>,
+async function unpackMergedZipsIntoMap(
+  archives: ReadonlyArray<{ buf: ArrayBuffer; kind: SpriteZipSource }>,
+  rawOut: Map<string, RawSpriteSlice>,
   sourcesOut: Map<string, SpriteZipSource>,
-  sourceKind: SpriteZipSource,
 ): Promise<void> {
-  const zip = await JSZip.loadAsync(arrayBuffer);
-  const tasks: Promise<void>[] = [];
+  if (archives.length === 0) return;
 
-  zip.forEach((relPath, file) => {
-    if (file.dir) return;
-    const base = relPath.split(/[/\\]/).pop() ?? relPath;
-    if (!base || base.startsWith('._') || relPath.includes('__MACOSX')) return;
-
-    const lower = base.toLowerCase();
-    let mime: string | null = null;
-    let stem = base;
-    if (lower.endsWith('.webp')) {
-      mime = 'image/webp';
-      stem = base.slice(0, -5);
-    } else if (lower.endsWith('.png')) {
-      mime = 'image/png';
-      stem = base.slice(0, -4);
-    } else {
-      return;
+  const workerResult = await unpackMergedZipsInWorker(archives);
+  if (workerResult) {
+    const packed = new Uint8Array(workerResult.packed);
+    for (const entry of workerResult.entries) {
+      rawOut.set(entry.key, {
+        bytes: packed.subarray(entry.offset, entry.offset + entry.length),
+        mime: entry.mime,
+        dims: entry.dims,
+      });
+      sourcesOut.set(entry.key, entry.kind);
     }
+    return;
+  }
 
-    const key = stem.trim();
-    if (!key) return;
+  await unpackMergedZipsMainThread(archives, rawOut, sourcesOut);
+}
 
+async function unpackMergedZipsMainThread(
+  archives: ReadonlyArray<{ buf: ArrayBuffer; kind: SpriteZipSource }>,
+  rawOut: Map<string, RawSpriteSlice>,
+  sourcesOut: Map<string, SpriteZipSource>,
+): Promise<void> {
+  if (archives.length === 0) return;
+  const zips = await Promise.all(
+    archives.map(async ({ buf, kind }) => ({ zip: await JSZip.loadAsync(buf), kind })),
+  );
+
+  // Merge entries in base->override order BEFORE decompressing so overridden PNGs are skipped.
+  const winners = new Map<
+    string,
+    { file: JSZip.JSZipObject; mime: string; kind: SpriteZipSource }
+  >();
+  for (const { zip, kind } of zips) {
+    zip.forEach((relPath, file) => {
+      if (file.dir) return;
+      const base = relPath.split(/[/\\]/).pop() ?? relPath;
+      if (!base || base.startsWith('._') || relPath.includes('__MACOSX')) return;
+
+      const lower = base.toLowerCase();
+      let mime: string | null = null;
+      let stem = base;
+      if (lower.endsWith('.webp')) {
+        mime = 'image/webp';
+        stem = base.slice(0, -5);
+      } else if (lower.endsWith('.png')) {
+        mime = 'image/png';
+        stem = base.slice(0, -4);
+      } else {
+        return;
+      }
+
+      const key = stem.trim();
+      if (!key) return;
+      winners.set(key, { file, mime, kind });
+    });
+  }
+
+  const tasks: Promise<void>[] = [];
+  for (const [key, { file, mime, kind }] of winners.entries()) {
     tasks.push(
       file.async('uint8array').then((bytes) => {
-        const blob = new Blob([bytes as BlobPart], { type: mime! });
-        const url = URL.createObjectURL(blob);
         const dims = parseImageHeaderDims(bytes);
-        if (dims) {
-          spriteDimsByUrl.set(url, dims);
-        }
-        const prev = out.get(key);
-        if (prev) {
-          spriteDimsByUrl.delete(prev);
-          URL.revokeObjectURL(prev);
-        }
-        out.set(key, url);
-        sourcesOut.set(key, sourceKind);
+        rawOut.set(key, { bytes, mime, dims });
+        sourcesOut.set(key, kind);
       }),
     );
-  });
+  }
 
   await Promise.all(tasks);
 }
@@ -356,15 +392,16 @@ function evictPluginsLruIfNeeded(keepKey: string): void {
       URL.revokeObjectURL(url);
     }
     bundle.sprites.clear();
+    bundle.rawSprites.clear();
     unpackedBundles.delete(k);
   }
 }
 
 /**
  * Lazily fetch untouched raw `.zip` file(s) for a single LV1 / Waves bundle and unpack
- * them in browser memory via `JSZip`. When a plugin bundle contains both `PNG_.zip` and
- * `Webp.zip` (e.g. `F6`, `MaxxBass`), `PNG_.zip` is applied first as base and `Webp.zip`
- * overrides matching ResIDs client-side — zero server-side repacking on the LV1 host PC.
+ * them in browser memory via Web Worker + `DecompressionStream` (with `JSZip` fallback).
+ * When a plugin bundle contains both `PNG_.zip` and `Webp.zip` (e.g. `F6`, `MaxxBass`),
+ * `PNG_.zip` is applied first as base and `Webp.zip` overrides matching ResIDs client-side.
  */
 export async function ensureBundleSprites(
   scope: AssetScope,
@@ -398,11 +435,13 @@ export async function ensureBundleSprites(
     }
 
     const sprites = new Map<string, string>();
+    const rawSprites = new Map<string, RawSpriteSlice>();
     const spriteSources = new Map<string, SpriteZipSource>();
     let totalBytes = 0;
 
     try {
-      // Fetch raw untouched ZIP files in parallel, then unpack sequentially in base->override order
+      // Fetch raw untouched ZIP files in parallel, merge directories before decompressing
+      // so Webp.zip overrides PNG_.zip without wasting CPU or Blob URL allocations.
       const buffers = await Promise.all(
         zipFiles.map(async ({ fname, kind }) => {
           const res = await fetch(rawAssetUrl(scope, name, fname));
@@ -411,13 +450,15 @@ export async function ensureBundleSprites(
         }),
       );
 
-      for (const item of buffers) {
-        if (!item) continue;
+      const loadedArchives = buffers.filter(
+        (item): item is { buf: ArrayBuffer; kind: SpriteZipSource } => item !== null,
+      );
+      for (const item of loadedArchives) {
         totalBytes += item.buf.byteLength;
-        await unpackZipIntoMap(item.buf, sprites, spriteSources, item.kind);
       }
+      await unpackMergedZipsIntoMap(loadedArchives, rawSprites, spriteSources);
 
-      if (sprites.size === 0) {
+      if (rawSprites.size === 0) {
         return null;
       }
 
@@ -429,12 +470,15 @@ export async function ensureBundleSprites(
         scope,
         name,
         sprites,
+        rawSprites,
         spriteSources,
         rawBytes: totalBytes,
         lastUsedAt: Date.now(),
       };
       unpackedBundles.set(key, bundle);
-      notifyListeners();
+      if (scope !== 'plugins' || demandedBundles.has(key)) {
+        notifyListeners();
+      }
       return bundle;
     } catch {
       for (const url of sprites.values()) {
@@ -459,10 +503,26 @@ export function getSpriteBlobUrl(
   bundle: string,
   resid: number | string,
 ): string | undefined {
-  const b = unpackedBundles.get(bundleKey(scope, bundle));
-  if (!b) return undefined;
+  const key = bundleKey(scope, bundle);
+  const b = unpackedBundles.get(key);
+  if (!b) {
+    demandedBundles.add(key);
+    return undefined;
+  }
   b.lastUsedAt = Date.now();
-  return b.sprites.get(String(resid).trim());
+  const id = String(resid).trim();
+  const existing = b.sprites.get(id);
+  if (existing) return existing;
+  const raw = b.rawSprites.get(id);
+  if (!raw) return undefined;
+  const blob = new Blob([raw.bytes as BlobPart], { type: raw.mime });
+  const url = URL.createObjectURL(blob);
+  if (raw.dims) {
+    spriteDimsByUrl.set(url, raw.dims);
+  }
+  b.sprites.set(id, url);
+  b.rawSprites.delete(id);
+  return url;
 }
 
 export function getSpriteZipSource(

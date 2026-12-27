@@ -359,6 +359,11 @@ export type ClientReliableMsg =
   | { type: 'subscribe_plugin_graph'; track: TrackId | null; slot: number | null }
   | { type: 'dialog_reply'; dialog_id: number; result: number };
 
+export interface SessionPluginInfo {
+  name: string;
+  subcomp?: string;
+}
+
 export type StatePatch =
   | { kind: 'strip_updated'; strip: StripState }
   | { kind: 'mute_group_updated'; group: number; muted: boolean }
@@ -368,13 +373,16 @@ export type StatePatch =
   | { kind: 'spill_groups_updated'; spill_groups: SpillGroup[] }
   | { kind: 'aux_buses_updated'; aux_buses: AuxBusInfo[] }
   | { kind: 'routes_updated'; routes: InternalRoute[] }
-  | { kind: 'patch_updated'; patch: PatchSnapshot };
+  | { kind: 'patch_updated'; patch: PatchSnapshot }
+  | { kind: 'lv1_ready_updated'; ready: boolean }
+  | { kind: 'session_plugins_updated'; session_plugins: SessionPluginInfo[] };
 
 export type ServerReliableMsg =
   | { type: 'hello'; protocol_version: number; transport: string; rev: number }
   | {
       type: 'snapshot';
       rev: number;
+      lv1_ready?: boolean;
       strips: StripState[];
       mute_groups?: boolean[];
       global?: GlobalControlsState;
@@ -384,6 +392,7 @@ export type ServerReliableMsg =
       aux_buses?: AuxBusInfo[];
       routes?: InternalRoute[];
       patch?: PatchSnapshot;
+      session_plugins?: SessionPluginInfo[];
     }
   | { type: 'delta'; rev: number; patch: StatePatch }
   | { type: 'ack'; cmd_id: number; ok: boolean; rev: number; error: string | null }

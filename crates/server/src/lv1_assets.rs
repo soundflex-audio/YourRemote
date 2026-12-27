@@ -116,11 +116,13 @@ pub struct Lv1AssetStore {
     emo_track_dir: Option<PathBuf>,
     plugins_dir: Option<PathBuf>,
     fonts_dir: Option<PathBuf>,
+    lv1_exe_path: Option<PathBuf>,
     layout: Lv1LayoutMetrics,
     /// Map `(scope, bundle_name)` -> absolute bundle root directory (e.g. `.../OVVInput.bundle`).
     bundle_dirs: BTreeMap<(String, String), PathBuf>,
     catalog: AssetCatalog,
     font_cache: RwLock<HashMap<String, Option<Vec<u8>>>>,
+    splash_png: std::sync::OnceLock<Option<Vec<u8>>>,
 }
 
 impl Lv1AssetStore {
@@ -200,15 +202,18 @@ impl Lv1AssetStore {
             bundles: entries,
         };
 
+        let lv1_exe_path = locate_lv1_exe(overview_dir.as_deref());
         Self {
             overview_dir,
             emo_track_dir,
             plugins_dir,
             fonts_dir,
+            lv1_exe_path,
             layout,
             bundle_dirs,
             catalog,
             font_cache: RwLock::new(HashMap::new()),
+            splash_png: std::sync::OnceLock::new(),
         }
     }
 
@@ -222,6 +227,16 @@ impl Lv1AssetStore {
 
     pub fn catalog(&self) -> &AssetCatalog {
         &self.catalog
+    }
+
+    /// Lazily extract the native `800×427` eMotion LV1 splash PNG directly from `eMotion LV1.exe`.
+    pub fn get_splash_png(&self) -> Option<&[u8]> {
+        self.splash_png
+            .get_or_init(|| {
+                let exe = self.lv1_exe_path.as_deref()?;
+                extract_embedded_png(exe, 800, 427)
+            })
+            .as_deref()
     }
 
     /// Resolve a raw untouched disk file for direct passthrough (`Webp.zip`, `PNG_.zip`, or XML).
@@ -543,6 +558,69 @@ fn locate_emo_track_bundle(overview: Option<&Path>) -> Option<PathBuf> {
         if cand.join("Contents").join("Webp.zip").is_file() {
             return Some(cand);
         }
+    }
+    None
+}
+
+fn locate_lv1_exe(overview: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("eMotion LV1.exe"))
+        {
+            candidates.push(exe);
+        }
+    }
+    if let Some(ovv) = overview {
+        if let Some(lv1_root) = ovv.parent().and_then(|p| p.parent()) {
+            candidates.push(lv1_root.join("eMotion LV1.exe"));
+        }
+    }
+    candidates.push(PathBuf::from(
+        r"C:\Program Files (x86)\Waves\eMotion LV1\eMotion LV1.exe",
+    ));
+    candidates.push(PathBuf::from(
+        r"C:\Program Files\Waves\eMotion LV1\eMotion LV1.exe",
+    ));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn extract_embedded_png(path: &Path, want_w: u32, want_h: u32) -> Option<Vec<u8>> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const IEND_CHUNK: &[u8; 12] = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+    let bytes = std::fs::read(path).ok()?;
+    let mut pos = 0usize;
+    while pos + 24 <= bytes.len() {
+        let rel = bytes[pos..]
+            .windows(PNG_SIG.len())
+            .position(|w| w == PNG_SIG)?;
+        let start = pos + rel;
+        if start + 24 <= bytes.len() && &bytes[start + 12..start + 16] == b"IHDR" {
+            let w = u32::from_be_bytes([
+                bytes[start + 16],
+                bytes[start + 17],
+                bytes[start + 18],
+                bytes[start + 19],
+            ]);
+            let h = u32::from_be_bytes([
+                bytes[start + 20],
+                bytes[start + 21],
+                bytes[start + 22],
+                bytes[start + 23],
+            ]);
+            if w == want_w && h == want_h {
+                if let Some(end_rel) = bytes[start..]
+                    .windows(IEND_CHUNK.len())
+                    .position(|w| w == IEND_CHUNK)
+                {
+                    let end = start + end_rel + IEND_CHUNK.len();
+                    return Some(bytes[start..end].to_vec());
+                }
+            }
+        }
+        pos = start + PNG_SIG.len();
     }
     None
 }

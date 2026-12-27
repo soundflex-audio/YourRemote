@@ -26,7 +26,7 @@ export function finishCommand(
 ): Set<string> {
   pending.delete(ack.cmd_id);
   if (!ack.ok) {
-    report(ack.error || '调音台未确认操作，正在重新同步。');
+    report(ack.error || 'Command failed. Resyncing...');
     sync();
   }
   return new Set([...pending.values()].filter(Boolean));
@@ -238,14 +238,14 @@ export class CommandCoalescer {
           }
           this.inFlightByKey.delete(ck);
           this.overlaysByKey.delete(ck);
-          report('未连接调音台，操作未发送。');
+          report('Not connected.');
           return this.getPendingTracks();
         }
 
         this.inFlightByKey.delete(ck);
         if (!ack.ok) {
           this.overlaysByKey.delete(ck);
-          report(ack.error || '调音台未确认操作，正在重新同步。');
+          report(ack.error || 'Command failed. Resyncing...');
           sync();
           return this.getPendingTracks();
         }
@@ -261,7 +261,7 @@ export class CommandCoalescer {
     }
 
     if (!ack.ok) {
-      report(ack.error || '调音台未确认操作，正在重新同步。');
+      report(ack.error || 'Command failed. Resyncing...');
       sync();
     }
     return this.getPendingTracks();

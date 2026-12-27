@@ -14,6 +14,7 @@ import {
   type PatchSnapshot,
   type ScenesState,
   type ServerReliableMsg,
+  type SessionPluginInfo,
   type SpillGroup,
   type StatePatch,
   type StripState,
@@ -25,6 +26,7 @@ export interface MixerStoreState {
   skin: Lv1SkinManifest | null;
   status: ConnectionStatus;
   mode: TransportMode;
+  lv1Ready: boolean;
   rttMs: number | null;
   meterStale: boolean;
   commandError: string | null;
@@ -38,6 +40,7 @@ export interface MixerStoreState {
   auxBuses: AuxBusInfo[];
   routes: InternalRoute[];
   patchSnapshot: PatchSnapshot;
+  sessionPlugins: SessionPluginInfo[];
 
   setSkin: (skin: Lv1SkinManifest) => void;
   setConnectionStatus: (status: ConnectionStatus, mode: TransportMode) => void;
@@ -69,6 +72,7 @@ function createInitialData() {
     skin: null as Lv1SkinManifest | null,
     status: 'connecting' as ConnectionStatus,
     mode: 'disconnected' as TransportMode,
+    lv1Ready: false,
     rttMs: null as number | null,
     meterStale: false,
     commandError: null as string | null,
@@ -86,6 +90,7 @@ function createInitialData() {
     auxBuses: [] as AuxBusInfo[],
     routes: [] as InternalRoute[],
     patchSnapshot: EMPTY_PATCH_SNAPSHOT,
+    sessionPlugins: [] as SessionPluginInfo[],
   };
 }
 
@@ -123,6 +128,7 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
         stripsMap.set(trackKey(nextStrip.id), nextStrip);
       }
       return {
+        lv1Ready: msg.lv1_ready ?? true,
         stripsMap,
         muteGroups:
           msg.mute_groups && msg.mute_groups.length === 8
@@ -135,6 +141,7 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
         auxBuses: msg.aux_buses ?? prev.auxBuses,
         routes: msg.routes ?? prev.routes,
         patchSnapshot: msg.patch ?? prev.patchSnapshot,
+        sessionPlugins: msg.session_plugins ?? prev.sessionPlugins,
       };
     }),
 
@@ -168,6 +175,10 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
           return { routes: patch.routes };
         case 'patch_updated':
           return { patchSnapshot: patch.patch };
+        case 'lv1_ready_updated':
+          return { lv1Ready: patch.ready };
+        case 'session_plugins_updated':
+          return { sessionPlugins: patch.session_plugins };
         default:
           return prev;
       }

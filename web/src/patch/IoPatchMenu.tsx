@@ -415,7 +415,7 @@ export const IoPatchMenu: React.FC<IoPatchMenuProps> = (props) => {
         <div className="yr-io-menu-sep" />
 
         {inputDevices.length === 0 ? (
-          <div className="yr-io-menu-empty">No I/O input devices assigned</div>
+          <div className="yr-io-menu-empty">No input devices</div>
         ) : (
           inputDevices.map((dev) => {
             const entries: ChannelMenuEntry[] = [];
@@ -653,7 +653,7 @@ export const IoPatchMenu: React.FC<IoPatchMenuProps> = (props) => {
         )}
 
         {outputDevices.length === 0 ? (
-          <div className="yr-io-menu-empty">No I/O output devices assigned</div>
+          <div className="yr-io-menu-empty">No output devices</div>
         ) : (
           outputDevices.map((dev) => {
             const entries: ChannelMenuEntry[] = [];
@@ -807,7 +807,7 @@ export const IoPatchMenu: React.FC<IoPatchMenuProps> = (props) => {
         <div className="yr-io-menu-sep" />
 
         {sideChainGroups.length === 0 ? (
-          <div className="yr-io-menu-empty">No available key sources</div>
+          <div className="yr-io-menu-empty">No key sources</div>
         ) : (
           sideChainGroups.map((group) => (
             <DropdownMenu.Sub key={group.id}>

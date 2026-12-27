@@ -89,7 +89,7 @@ export const PluginPickerMenu: React.FC<PluginPickerMenuProps> = ({
       })
       .catch((err) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Failed to load plugin list');
+          setError(err instanceof Error ? err.message : 'Failed to load plugins.');
         }
       })
       .finally(() => {
@@ -214,7 +214,7 @@ export const PluginPickerMenu: React.FC<PluginPickerMenuProps> = ({
                 onSelect={handleRemove}
                 style={{ color: '#ff8a8a' }}
               >
-                <span className="lv1-menu-item-label">No Plugin (Remove)</span>
+                <span className="lv1-menu-item-label">No Plugin</span>
               </DropdownMenu.Item>
               <div style={{ height: '1px', background: '#4a4a4a', margin: '2px 0' }} />
             </>
@@ -247,7 +247,7 @@ export const PluginPickerMenu: React.FC<PluginPickerMenuProps> = ({
             )
           ) : grouped.length === 0 ? (
             <div style={{ padding: '8px 10px', fontSize: '12px', color: '#9ca3af' }}>
-              No Plugins Available
+              No plugins available
             </div>
           ) : (
             grouped.map((grp) => (

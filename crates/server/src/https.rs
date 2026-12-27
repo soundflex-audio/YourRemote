@@ -45,6 +45,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/lv1-assets/catalog", get(lv1_assets_catalog))
         .route("/lv1-assets/raw/{scope}/{bundle}/{file}", get(lv1_raw_asset))
         .route("/lv1-assets/font/{file}", get(lv1_font))
+        .route("/lv1-assets/splash", get(lv1_splash))
         .route("/ws", get(ws_upgrade))
         .with_state(state)
 }
@@ -189,6 +190,21 @@ async fn lv1_font(
                 (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
             ],
             bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn lv1_splash(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.lv1_assets.get_splash_png() {
+        Some(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            bytes.to_vec(),
         )
             .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),

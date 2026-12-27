@@ -23,9 +23,9 @@ use yourremote_core::{
     is_wmsd_write_allowed, parse_display_db, AvailablePluginItem, MatrixInputState, MeterExtSample,
     MixerBackend, MixerOp, MixerStore, PatchSnapshot, PluginAlgStateSnapshot, PluginGraphFrame,
     PluginNativeGraphData, PluginParamEntry, PluginPresetAction, PluginPresetState, ScenesState,
-    SendState, StatePatch, TrackGroupInfo, TrackId, WmsdAddr, WmsdPluginParamsSnapshot,
-    WmsdPropsEntry, WmsdQueryItem, WmsdSubscription, WmsdValueEntry, MAX_WMSD_BATCH,
-    MUTE_GROUP_COUNT,
+    SendState, SessionPluginInfo, StatePatch, TrackGroupInfo, TrackId, WmsdAddr,
+    WmsdPluginParamsSnapshot, WmsdPropsEntry, WmsdQueryItem, WmsdSubscription, WmsdValueEntry,
+    MAX_WMSD_BATCH, MUTE_GROUP_COUNT,
 };
 use yourremote_server::StatePublisher;
 
@@ -215,6 +215,10 @@ struct BridgeQueues {
     refresh_strip: VecDeque<TrackId>,
     refresh_send: VecDeque<(TrackId, u16)>,
     sends_sync_queue: VecDeque<TrackId>,
+    plugin_scan_queue: VecDeque<TrackId>,
+    plugin_scan_acc: BTreeSet<SessionPluginInfo>,
+    plugin_scan_dirty: bool,
+    plugin_scan_due: Instant,
     scenes_dirty: bool,
     spill_dirty: bool,
     patch_dirty: bool,
@@ -247,6 +251,7 @@ pub struct Lv1Bridge {
 
 impl Lv1Bridge {
     pub fn new(store: Arc<MixerStore>, log: fn(&str)) -> Self {
+        let _ = store.set_lv1_ready(false);
         Self {
             store,
             publisher: Mutex::new(None),
@@ -277,6 +282,10 @@ impl Lv1Bridge {
                 refresh_strip: VecDeque::new(),
                 refresh_send: VecDeque::new(),
                 sends_sync_queue: VecDeque::new(),
+                plugin_scan_queue: VecDeque::new(),
+                plugin_scan_acc: BTreeSet::new(),
+                plugin_scan_dirty: false,
+                plugin_scan_due: Instant::now(),
                 scenes_dirty: false,
                 spill_dirty: false,
                 patch_dirty: false,
@@ -310,14 +319,14 @@ impl Lv1Bridge {
         let claimed = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + timeout;
         {
-            let host = self.host.lock().map_err(|_| "host lock poisoned")?;
+            let host = self.host.lock().map_err(|_| "Console unavailable.")?;
             if !host.attached {
-                return Err("LV1 controller detached".into());
+                return Err("LV1 offline.".into());
             }
-            let mut queues = self.queues.lock().map_err(|_| "bridge queue poisoned")?;
+            let mut queues = self.queues.lock().map_err(|_| "Console unavailable.")?;
             let q = queue(&mut queues);
             if q.len() >= limit {
-                return Err("LV1 request queue busy".into());
+                return Err("Console busy.".into());
             }
             q.push_back(Queued {
                 payload: build(tx),
@@ -331,17 +340,17 @@ impl Lv1Bridge {
             match rx.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
                 Ok(value) => return Ok(value),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("LV1 request expired or detached".into())
+                    return Err("LV1 offline.".into())
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if !claimed.swap(true, Ordering::AcqRel) {
-                        return Err("LV1 request expired before execution".into());
+                        return Err("Command timed out.".into());
                     }
                     if wait_until == deadline && dialog_hook::has_active_dialog() {
                         wait_until += Duration::from_secs(63);
                         continue;
                     }
-                    return Err("LV1 request timed out during execution, result unknown".into());
+                    return Err("Command timed out.".into());
                 }
             }
         }
@@ -446,10 +455,16 @@ impl Lv1Bridge {
             q.spill_dirty = false;
             q.patch_dirty = false;
             q.patch_devices_dirty = false;
+            q.plugin_scan_dirty = false;
+            q.plugin_scan_queue.clear();
+            q.plugin_scan_acc.clear();
             q.custom_dirty_mask = 0;
             q.logged_im_msgs = 0;
             q.registered_meters.clear();
             q.meters_dirty = !q.desired_meters.is_empty();
+        }
+        if let Some(rev) = self.store.set_lv1_ready(false) {
+            self.emit_delta(rev, StatePatch::Lv1ReadyUpdated { ready: false });
         }
         (self.log)(&format!(
             "Lv1Bridge attached ({total} candidate strips, waiting for WMSD_InitControllerForType)"
@@ -484,7 +499,13 @@ impl Lv1Bridge {
             q.sync_seen.clear();
             q.sync_in_progress = false;
             q.resync_pending = false;
+            q.plugin_scan_dirty = false;
+            q.plugin_scan_queue.clear();
+            q.plugin_scan_acc.clear();
             q.registered_meters.clear();
+        }
+        if let Some(rev) = self.store.set_lv1_ready(false) {
+            self.emit_delta(rev, StatePatch::Lv1ReadyUpdated { ready: false });
         }
         if let Ok(mut evs) = self.pending_wmsd_events.lock() {
             evs.clear();
@@ -598,6 +619,14 @@ impl Lv1Bridge {
         }
         if let Ok(mut q) = self.queues.lock() {
             q.scenes_dirty = true;
+        }
+        self.mark_plugin_scan_dirty(Duration::from_millis(350));
+    }
+
+    pub fn mark_plugin_scan_dirty(&self, delay: Duration) {
+        if let Ok(mut q) = self.queues.lock() {
+            q.plugin_scan_dirty = true;
+            q.plugin_scan_due = Instant::now() + delay;
         }
     }
 
@@ -820,12 +849,18 @@ impl Lv1Bridge {
                     if let Ok(mut q) = self.queues.lock() {
                         q.refresh_strip.push_back(track);
                     }
+                    if res.is_ok() {
+                        self.mark_plugin_scan_dirty(Duration::from_millis(120));
+                    }
                     let _ = reply.send(res);
                 }
                 PendingWmsdReq::RemovePlugin { track, slot, reply } => {
                     let res = exec_wmsd_remove_plugin(core, track, slot);
                     if let Ok(mut q) = self.queues.lock() {
                         q.refresh_strip.push_back(track);
+                    }
+                    if res.is_ok() {
+                        self.mark_plugin_scan_dirty(Duration::from_millis(120));
                     }
                     let _ = reply.send(res);
                 }
@@ -1194,6 +1229,23 @@ impl Lv1Bridge {
                     snap.global.mute_all,
                     snap.rev,
                 ));
+                let (is_settled, auto_retries) = self
+                    .queues
+                    .lock()
+                    .map(|q| (q.settled_passes >= 1, q.auto_retry_count))
+                    .unwrap_or((false, 0));
+                if !snap.strips.is_empty()
+                    && (is_settled || auto_retries >= MAX_STARTUP_RESCAN_ATTEMPTS)
+                {
+                    if let Some(rev) = self.store.set_lv1_ready(true) {
+                        self.emit_delta(rev, StatePatch::Lv1ReadyUpdated { ready: true });
+                        (self.log)(&format!(
+                            "LV1 startup settled and ready ({} strips, rev={rev})",
+                            snap.strips.len()
+                        ));
+                    }
+                    self.mark_plugin_scan_dirty(Duration::ZERO);
+                }
                 if !snap.strips.is_empty() {
                     if let Ok(g) = self.publisher.lock() {
                         if let Some(pub_h) = g.as_ref() {
@@ -1204,6 +1256,117 @@ impl Lv1Bridge {
                 if rerun_immediately {
                     self.enqueue_full_sync(false);
                 }
+            }
+        }
+
+        // 6. Incrementally scan active session plugins (16 tracks/tick) for fast browser preloading.
+        if initialized && self.store.lv1_ready() {
+            self.step_session_plugin_scan(core, api_get);
+        }
+    }
+
+    fn step_session_plugin_scan(&self, core: usize, api_get: usize) {
+        let start_new = {
+            let Ok(mut q) = self.queues.lock() else {
+                return;
+            };
+            if q.plugin_scan_queue.is_empty()
+                && q.plugin_scan_dirty
+                && Instant::now() >= q.plugin_scan_due
+            {
+                q.plugin_scan_dirty = false;
+                q.plugin_scan_acc.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if start_new {
+            let tracks: Vec<TrackId> = self
+                .store
+                .strips_snapshot()
+                .into_iter()
+                .filter(|s| s.id.track_type != 12)
+                .map(|s| s.id)
+                .collect();
+            if let Ok(mut q) = self.queues.lock() {
+                q.plugin_scan_queue = tracks.into();
+            }
+        }
+
+        let batch: Vec<TrackId> = {
+            let Ok(mut q) = self.queues.lock() else {
+                return;
+            };
+            let mut out = Vec::new();
+            for _ in 0..16 {
+                if let Some(id) = q.plugin_scan_queue.pop_front() {
+                    out.push(id);
+                } else {
+                    break;
+                }
+            }
+            out
+        };
+        if batch.is_empty() {
+            return;
+        }
+
+        let mut found: Vec<SessionPluginInfo> = Vec::new();
+        for track in batch {
+            for slot in 0..8i32 {
+                let addr6 = WmsdAddr {
+                    tt: track.track_type,
+                    track: track.index,
+                    group: 4,
+                    sec_type: slot,
+                    sec_idx: -1,
+                    cid: 6,
+                };
+                let e6 = call_ctl_get_value_entry(core, api_get, addr6, 0);
+                let mut name = if e6.ok { e6.text.trim().to_string() } else { String::new() };
+                if name.is_empty() {
+                    let addr0 = WmsdAddr { cid: 0, ..addr6 };
+                    let e0 = call_ctl_get_value_entry(core, api_get, addr0, 0);
+                    if e0.ok {
+                        name = e0.text.trim().to_string();
+                    }
+                }
+                if name.is_empty() {
+                    continue;
+                }
+                let addr1 = WmsdAddr { cid: 1, ..addr6 };
+                let e1 = call_ctl_get_value_entry(core, api_get, addr1, 0);
+                let subcomp = if e1.ok { e1.text.trim().to_string() } else { String::new() };
+                found.push(SessionPluginInfo { name, subcomp });
+            }
+        }
+
+        let finished: Option<Vec<SessionPluginInfo>> = {
+            let Ok(mut q) = self.queues.lock() else {
+                return;
+            };
+            for item in found {
+                q.plugin_scan_acc.insert(item);
+            }
+            if q.plugin_scan_queue.is_empty() {
+                Some(std::mem::take(&mut q.plugin_scan_acc).into_iter().collect())
+            } else {
+                None
+            }
+        };
+        if let Some(plugins) = finished {
+            if let Some((rev, updated)) = self.store.set_session_plugins(plugins) {
+                (self.log)(&format!(
+                    "Session plugin scan updated: {} unique plugins (rev={rev})",
+                    updated.len()
+                ));
+                self.emit_delta(
+                    rev,
+                    StatePatch::SessionPluginsUpdated {
+                        session_plugins: updated,
+                    },
+                );
             }
         }
     }
@@ -1553,6 +1716,7 @@ impl Lv1Bridge {
                     q.scenes_dirty = true;
                 }
                 let (_, patches) = self.store.apply_op(&MixerOp::RecallScene { index: cur })?;
+                self.mark_plugin_scan_dirty(Duration::from_millis(350));
                 return Ok(patches);
             }
             MixerOp::ApplyPatchChanges { unassign, assign } => {
@@ -1859,6 +2023,11 @@ impl Lv1Bridge {
             return;
         }
         let tt_u8 = tt as u8;
+
+        // Keep session plugin list fresh whenever a rack slot plugin is changed locally on LV1.
+        if group == 4 && (0..8).contains(&sec_type) && matches!(cid, 0 | 1 | 6) {
+            self.mark_plugin_scan_dirty(Duration::from_millis(350));
+        }
 
         // Forward live WSMixerControl updates to any client subscribed via `WmsdSubscribe`.
         let sub_mask = self.wmsd_sub_group_mask.load(Ordering::Acquire);
@@ -2307,11 +2476,11 @@ impl MixerBackend for Lv1Bridge {
         let claimed = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + timeout;
         let coalesced_into_existing = {
-            let host = self.host.lock().map_err(|_| "host lock poisoned")?;
+            let host = self.host.lock().map_err(|_| "Console unavailable.")?;
             if !host.attached {
-                return Err("LV1 controller detached".into());
+                return Err("LV1 offline.".into());
             }
-            let mut queues = self.queues.lock().map_err(|_| "bridge queue poisoned")?;
+            let mut queues = self.queues.lock().map_err(|_| "Console unavailable.")?;
             let q = &mut queues.pending_ops;
             let now = Instant::now();
             let mut merged = false;
@@ -2334,7 +2503,7 @@ impl MixerBackend for Lv1Bridge {
             }
             if !merged {
                 if q.len() >= 128 {
-                    return Err("LV1 request queue busy".into());
+                    return Err("Console busy.".into());
                 }
                 q.push_back(Queued {
                     payload: PendingOp {
@@ -2354,17 +2523,17 @@ impl MixerBackend for Lv1Bridge {
             match rx.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
                 Ok(value) => return value,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("LV1 request expired or detached".into())
+                    return Err("LV1 offline.".into())
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if !claimed.swap(true, Ordering::AcqRel) {
-                        return Err("LV1 request expired before execution".into());
+                        return Err("Command timed out.".into());
                     }
                     if wait_until == deadline && dialog_hook::has_active_dialog() {
                         wait_until += Duration::from_secs(63);
                         continue;
                     }
-                    return Err("LV1 request timed out during execution, result unknown".into());
+                    return Err("Command timed out.".into());
                 }
             }
         }
@@ -2969,7 +3138,7 @@ mod tests {
                 replies: vec![reply],
             },
         );
-        assert!(result.unwrap_err().contains("before execution"));
+        assert!(result.unwrap_err().contains("timed out"));
         let queued = bridge
             .queues
             .lock()

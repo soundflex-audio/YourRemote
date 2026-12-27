@@ -386,13 +386,13 @@ export const FallbackPageTablePanel: React.FC<PluginPanelProps> = ({
   const activePage = pages[safePageIdx];
 
   if (!paramsOverride && hookRes.loading && params.length === 0) {
-    return <div className="yr-plg-empty">Loading parameters for {effectiveName}...</div>;
+    return <div className="yr-plg-empty">Loading...</div>;
   }
 
   if (params.length === 0) {
     return (
       <div className="yr-plg-empty">
-        <div>No automated parameters reported for {effectiveName}.</div>
+        <div>No parameters available.</div>
       </div>
     );
   }

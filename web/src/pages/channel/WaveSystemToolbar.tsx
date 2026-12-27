@@ -431,7 +431,7 @@ export const WaveSystemToolbar: React.FC<WaveSystemToolbarProps> = ({
               <button
                 type="button"
                 className={`yr-ws-bar-seg-btn${viewMode === 'native' ? ' is-active' : ''}`}
-                aria-label="Native Skin View"
+                aria-label="Skin View"
                 aria-pressed={viewMode === 'native'}
                 onClick={() => onChangeViewMode('native')}
               >
@@ -440,11 +440,11 @@ export const WaveSystemToolbar: React.FC<WaveSystemToolbarProps> = ({
               <button
                 type="button"
                 className={`yr-ws-bar-seg-btn${viewMode === 'pagetable' ? ' is-active' : ''}`}
-                aria-label="PageTable View"
+                aria-label="Parameter List View"
                 aria-pressed={viewMode === 'pagetable'}
                 onClick={() => onChangeViewMode('pagetable')}
               >
-                PT
+                Params
               </button>
             </div>
           )}

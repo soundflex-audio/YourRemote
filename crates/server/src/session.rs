@@ -289,7 +289,7 @@ impl Requests {
 }
 
 fn expired_write_reply(msg: &ClientReliableMsg, rev: u64) -> Option<ServerReliableMsg> {
-    let err = Some("Command expired while waiting in queue".to_string());
+    let err = Some("Command timed out.".to_string());
     match *msg {
         ClientReliableMsg::Command { cmd_id, .. } => Some(ServerReliableMsg::Ack {
             cmd_id,
@@ -443,6 +443,7 @@ impl AppState {
         let snap = self.store.full_snapshot();
         ServerReliableMsg::Snapshot {
             rev: snap.rev,
+            lv1_ready: snap.lv1_ready,
             strips: snap.strips,
             mute_groups: snap.mute_groups,
             global: snap.global,
@@ -452,6 +453,7 @@ impl AppState {
             aux_buses: snap.aux_buses,
             routes: snap.routes,
             patch: snap.patch,
+            session_plugins: snap.session_plugins,
         }
     }
 
@@ -741,7 +743,7 @@ impl AppState {
                         return vec![ServerReliableMsg::WmsdSetResult {
                             req_id,
                             ok: false,
-                            error: Some("WMSD write rejected: non-finite value".into()),
+                            error: Some("Invalid parameter value.".into()),
                             entry: None,
                         }];
                     }
@@ -750,7 +752,7 @@ impl AppState {
                     return vec![ServerReliableMsg::WmsdSetResult {
                         req_id,
                         ok: false,
-                        error: Some("WMSD write requires either value or text".into()),
+                        error: Some("Missing parameter value.".into()),
                         entry: None,
                     }];
                 }

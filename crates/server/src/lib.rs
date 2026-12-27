@@ -35,6 +35,7 @@ impl StatePublisher {
         let snap = self.store.full_snapshot();
         let _ = self.delta_tx.send(ServerReliableMsg::Snapshot {
             rev: snap.rev,
+            lv1_ready: snap.lv1_ready,
             strips: snap.strips,
             mute_groups: snap.mute_groups,
             global: snap.global,
@@ -44,6 +45,7 @@ impl StatePublisher {
             aux_buses: snap.aux_buses,
             routes: snap.routes,
             patch: snap.patch,
+            session_plugins: snap.session_plugins,
         });
     }
 

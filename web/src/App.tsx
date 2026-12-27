@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CommandCoalescer } from './commandAck';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
-import { runSessionAssetPreload, type PreloadProgress } from './assetPreloader';
+import {
+  preloadAdditionalPlugins,
+  runSessionAssetPreload,
+  type PreloadProgress,
+} from './assetPreloader';
 import { ChannelMenu } from './components/ChannelMenu';
 import { ChannelStrip, EmptyChannelSlot } from './components/ChannelStrip';
 import { HostDialogModal } from './components/HostDialogModal';
 import { LayerPanel } from './components/LayerPanel';
+import { Lv1SplashScreen } from './components/Lv1SplashScreen';
 import { getContrastText, getLv1PaletteColor } from './faderCurve';
 import {
   DEFAULT_SKIN_MANIFEST,
@@ -97,7 +102,11 @@ const TopbarClock = React.memo(function TopbarClock() {
   const statusDotClass =
     status === 'connected' ? (mode === 'webtransport' ? 'ok' : 'warn') : 'err';
   const statusAriaLabel =
-    status === 'connected' ? (mode === 'webtransport' ? '连接正常' : '备用通道') : '已断开';
+    status === 'connected'
+      ? mode === 'webtransport'
+        ? 'Connected'
+        : 'Connected (WebSocket)'
+      : 'Disconnected';
 
   return (
     <div className="lv1-clock-brand" aria-label={statusAriaLabel}>
@@ -120,7 +129,7 @@ const CommandErrorBanner = React.memo(function CommandErrorBanner() {
     <div className="lv1-command-error" role="alert">
       <span>{commandError}</span>
       <button type="button" onClick={() => setCommandError(null)}>
-        关闭
+        Dismiss
       </button>
     </div>
   );
@@ -132,8 +141,10 @@ export function App() {
   // Authoritative console mirror state (zustand mixerStore)
   const skin = useMixerStore((s) => s.skin) ?? DEFAULT_SKIN_MANIFEST;
   const status = useMixerStore((s) => s.status);
+  const lv1Ready = useMixerStore((s) => s.lv1Ready);
   const meterStale = useMixerStore((s) => s.meterStale);
   const stripsMap = useMixerStore((s) => s.stripsMap);
+  const sessionPlugins = useMixerStore((s) => s.sessionPlugins);
   const muteGroups = useMixerStore((s) => s.muteGroups);
   const globalControls = useMixerStore((s) => s.globalControls);
   const scenes = useMixerStore((s) => s.scenes);
@@ -195,15 +206,15 @@ export function App() {
   const currentView: MixerViewState = mixerViews[activeMixer];
 
   const [preloadProgress, setPreloadProgress] = useState<PreloadProgress | null>(null);
-  const [preloadDismissed, setPreloadDismissed] = useState<boolean>(false);
   const [preloadDone, setPreloadDone] = useState<boolean>(false);
   const liveSessionRef = useRef<{
     store: WmsdClientStore | null;
     strips: ReadonlyArray<StripState>;
-  }>({ store: null, strips: [] });
+    sessionPlugins: ReadonlyArray<import('./types').SessionPluginInfo>;
+  }>({ store: null, strips: [], sessionPlugins: [] });
 
-  // Discover runtime LV1 native assets and run full startup preload into browser memory
-  // (fonts + all Overview bundles + EMO-Track Channel + all plugins currently loaded in the session)
+  // Discover runtime LV1 native assets and run parallel startup preload into browser memory
+  // (fonts + Overview bundles + EMO-Track Channel + all plugins currently loaded in the session)
   useEffect(() => {
     let active = true;
     let hideTimer: number | null = null;
@@ -223,7 +234,7 @@ export function App() {
           if (p.phase === 'done') {
             hideTimer = window.setTimeout(() => {
               if (active) setPreloadDone(true);
-            }, 320);
+            }, 350);
           }
         },
         isCancelled: () => !active,
@@ -295,7 +306,7 @@ export function App() {
         const mixer = useMixerStore.getState();
         if (st === 'reconnecting') {
           if (commandCoalescerRef.current.hasPending()) {
-            mixer.setCommandError('连接中断，部分操作结果未知。重连后请核对调音台状态。');
+            mixer.setCommandError('Connection lost. Reconnecting...');
           }
           mixer.setPendingTracks(commandCoalescerRef.current.resetOnDisconnect());
         }
@@ -361,8 +372,15 @@ export function App() {
   }, []);
 
   const allStrips = useMemo(() => Array.from(stripsMap.values()), [stripsMap]);
-  liveSessionRef.current = { store: wmsdStore, strips: allStrips };
+  liveSessionRef.current = { store: wmsdStore, strips: allStrips, sessionPlugins };
   const masterStrip = useMemo(() => stripsMap.get('3:0') ?? null, [stripsMap]);
+
+  // Incrementally pre-warm newly loaded plugins whenever LV1 updates session_plugins
+  // (e.g. local or remote plugin insert/remove, or Scene recall).
+  useEffect(() => {
+    if (!preloadDone || sessionPlugins.length === 0) return;
+    void preloadAdditionalPlugins(sessionPlugins);
+  }, [preloadDone, sessionPlugins]);
 
   const factoryLayers = useMemo(
     () => buildLv1Layers(allStrips, masterStrip !== null),
@@ -396,11 +414,11 @@ export function App() {
 
 
   useEffect(() => {
-    if (layers.length === 0) return;
+    if (!lv1Ready || layers.length === 0) return;
     if (!layers.some((l) => l.id === activeLayerId)) {
       setActiveLayerId(layers[0].id);
     }
-  }, [layers, activeLayerId, setActiveLayerId]);
+  }, [lv1Ready, layers, activeLayerId, setActiveLayerId]);
 
   const activeLayer = useMemo(
     () => layers.find((l) => l.id === activeLayerId) ?? layers[0] ?? null,
@@ -431,6 +449,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (!lv1Ready) return;
     if (selectedKey && stripsMap.has(selectedKey)) return;
     if (visibleStrips.length > 0) {
       setSelectedKey(trackKey(visibleStrips[0].id));
@@ -439,7 +458,7 @@ export function App() {
     } else if (allStrips.length > 0) {
       setSelectedKey(trackKey(allStrips[0].id));
     }
-  }, [selectedKey, stripsMap, visibleStrips, masterStrip, allStrips, setSelectedKey]);
+  }, [lv1Ready, selectedKey, stripsMap, visibleStrips, masterStrip, allStrips, setSelectedKey]);
 
   const selectedStrip = useMemo(
     () => (selectedKey ? stripsMap.get(selectedKey) ?? null : null),
@@ -806,7 +825,7 @@ export function App() {
     const mixer = useMixerStore.getState();
     const res = commandCoalescerRef.current.submit(op, (nextOp) => tr.sendCommand(nextOp));
     if (!res.ok) {
-      mixer.setCommandError('未连接调音台，操作未发送。');
+      mixer.setCommandError('Not connected.');
       return;
     }
     mixer.setPendingTracks(res.pendingTracks);
@@ -977,7 +996,7 @@ export function App() {
             className="lv1-nav-arrow"
             style={{ color: selectedFg }}
             onClick={() => stepSelectedStrip(-1)}
-            aria-label="上一通道"
+            aria-label="Previous Channel"
           >
             ‹
           </button>
@@ -994,7 +1013,7 @@ export function App() {
             className="lv1-nav-arrow"
             style={{ color: selectedFg }}
             onClick={() => stepSelectedStrip(1)}
-            aria-label="下一通道"
+            aria-label="Next Channel"
           >
             ›
           </button>
@@ -1030,7 +1049,7 @@ export function App() {
                     disabled={!canStepPrevScene}
                     onClick={() => stepScene(-1)}
                   >
-                    ‹ 上一场
+                    ‹ Prev
                   </button>
                   <button
                     type="button"
@@ -1038,7 +1057,7 @@ export function App() {
                     disabled={!canStepNextScene}
                     onClick={() => stepScene(1)}
                   >
-                    下一场 ›
+                    Next ›
                   </button>
                   <button
                     type="button"
@@ -1051,7 +1070,7 @@ export function App() {
                 </div>
                 <div className="lv1-scene-list">
                   {scenes.list.length === 0 ? (
-                    <div className="lv1-scene-empty">当前 LV1 会话暂无已保存场景</div>
+                    <div className="lv1-scene-empty">No scenes saved</div>
                   ) : (
                     scenes.list.map((sc) => {
                       const isCur = scenes.current === sc.index;
@@ -1123,6 +1142,28 @@ export function App() {
 
         <div className="lv1-topbar-spacer" />
 
+        {preloadProgress && !preloadDone && (
+          <div
+            className="lv1-topbar-preload"
+            role="status"
+            aria-live="polite"
+            aria-label={`${preloadProgress.currentLabel} ${preloadProgress.percent}%`}
+          >
+            <div className="lv1-topbar-preload-row">
+              <span className="lv1-topbar-preload-label">
+                {preloadProgress.phase === 'plugins' ? 'Plugins' : 'Assets'}
+              </span>
+              <span className="lv1-topbar-preload-pct">{preloadProgress.percent}%</span>
+            </div>
+            <span className="lv1-topbar-preload-track" aria-hidden="true">
+              <span
+                className="lv1-topbar-preload-fill"
+                style={{ width: `${preloadProgress.percent}%` }}
+              />
+            </span>
+          </div>
+        )}
+
         {isDevicePortrait && (
           <button
             type="button"
@@ -1131,7 +1172,7 @@ export function App() {
               setPortraitMode((m) => (m === 'vertical' ? 'horizontal' : 'vertical'))
             }
           >
-            {rotateToLandscape ? '竖屏' : '横屏'}
+            {rotateToLandscape ? 'Portrait' : 'Landscape'}
           </button>
         )}
 
@@ -1141,7 +1182,7 @@ export function App() {
             className={`lv1-drawer-btn ${layerDrawerOpen ? 'active' : ''}`}
             onClick={() => setLayerDrawerOpen((v) => !v)}
           >
-            {activeLayer ? activeLayer.label : '图层'}
+            {activeLayer ? activeLayer.label : 'Layers'}
           </button>
         )}
 
@@ -1284,14 +1325,7 @@ export function App() {
             >
               {allStrips.length === 0 ? (
                 <div className="lv1-empty-stage">
-                  <div className="lv1-empty-title">
-                    {status === 'connected'
-                      ? '正在同步 LV1 轨道状态...'
-                      : '正在连接 YourRemote 引擎...'}
-                  </div>
-                  <div className="lv1-empty-sub">
-                    主路径 WebTransport（QUIC）与实时电平表数据报就绪后自动呈现 1:1 混音台界面
-                  </div>
+                  <div className="lv1-empty-title">Loading mixer session...</div>
                 </div>
               ) : (
                 <div
@@ -1502,41 +1536,16 @@ export function App() {
         )}
       </main>
 
-      {preloadProgress && !preloadDone && !preloadDismissed && (
-        <div className="lv1-preload-backdrop" role="status" aria-live="polite">
-          <div className="lv1-preload-card">
-            <div className="lv1-preload-head">
-              <div className="lv1-preload-title">正在预加载现场资源</div>
-              <div className="lv1-preload-pct">{preloadProgress.percent}%</div>
-            </div>
-            <div className="lv1-preload-track">
-              <div
-                className="lv1-preload-fill"
-                style={{ width: `${preloadProgress.percent}%` }}
-              />
-            </div>
-            <div className="lv1-preload-meta">
-              <span className="lv1-preload-label">{preloadProgress.currentLabel}</span>
-              <span className="lv1-preload-stats">
-                {preloadProgress.totalBytes > 0
-                  ? `${(preloadProgress.loadedBytes / (1024 * 1024)).toFixed(1)} / ${(preloadProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB`
-                  : `${preloadProgress.completed} / ${preloadProgress.total}`}
-              </span>
-            </div>
-            <div className="lv1-preload-foot">
-              <span className="lv1-preload-hint">
-                已将首页、Channel 及会话内全部已加载插件缓存至内存
-              </span>
-              <button
-                type="button"
-                className="lv1-preload-skip"
-                onClick={() => setPreloadDismissed(true)}
-              >
-                后台继续
-              </button>
-            </div>
-          </div>
-        </div>
+      {(status !== 'connected' || !lv1Ready || allStrips.length === 0) && (
+        <Lv1SplashScreen
+          statusText={
+            status !== 'connected'
+              ? 'Connecting to eMotion LV1...'
+              : !lv1Ready
+                ? 'Waiting for eMotion LV1 initialization...'
+                : 'Loading mixer session...'
+          }
+        />
       )}
 
       <CommandErrorBanner />

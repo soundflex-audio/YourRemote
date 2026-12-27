@@ -1062,6 +1062,18 @@ pub enum ClientReliableMsg {
 }
 
 /// Incremental state mutation broadcast with a monotonic revision number.
+/// Unique plugin currently loaded in the active LV1 session (used for fast asset preloading).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SessionPluginInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subcomp: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StatePatch {
@@ -1074,6 +1086,8 @@ pub enum StatePatch {
     AuxBusesUpdated { aux_buses: Vec<AuxBusInfo> },
     RoutesUpdated { routes: Vec<InternalRoute> },
     PatchUpdated { patch: PatchSnapshot },
+    Lv1ReadyUpdated { ready: bool },
+    SessionPluginsUpdated { session_plugins: Vec<SessionPluginInfo> },
 }
 
 /// Server -> Client reliable JSON message.
@@ -1088,6 +1102,8 @@ pub enum ServerReliableMsg {
     },
     Snapshot {
         rev: u64,
+        #[serde(default = "default_true")]
+        lv1_ready: bool,
         strips: Vec<StripState>,
         #[serde(default)]
         mute_groups: [bool; MUTE_GROUP_COUNT],
@@ -1105,6 +1121,8 @@ pub enum ServerReliableMsg {
         routes: Vec<InternalRoute>,
         #[serde(default)]
         patch: PatchSnapshot,
+        #[serde(default)]
+        session_plugins: Vec<SessionPluginInfo>,
     },
     Delta {
         rev: u64,
@@ -1574,6 +1592,7 @@ pub fn decode_plugin_graph_datagram(buf: &[u8]) -> Option<(u32, PluginGraphFrame
 #[derive(Debug, Clone)]
 pub struct StoreSnapshot {
     pub rev: u64,
+    pub lv1_ready: bool,
     pub strips: Vec<StripState>,
     pub mute_groups: [bool; MUTE_GROUP_COUNT],
     pub global: GlobalControlsState,
@@ -1583,10 +1602,12 @@ pub struct StoreSnapshot {
     pub aux_buses: Vec<AuxBusInfo>,
     pub routes: Vec<InternalRoute>,
     pub patch: PatchSnapshot,
+    pub session_plugins: Vec<SessionPluginInfo>,
 }
 
 struct StoreInner {
     rev: u64,
+    lv1_ready: bool,
     strips: BTreeMap<TrackId, StripState>,
     mute_groups: [bool; MUTE_GROUP_COUNT],
     global: GlobalControlsState,
@@ -1596,6 +1617,7 @@ struct StoreInner {
     aux_buses: Vec<AuxBusInfo>,
     routes: BTreeSet<InternalRoute>,
     patch: PatchSnapshot,
+    session_plugins: Vec<SessionPluginInfo>,
     meters: BTreeMap<TrackId, MeterSample>,
     ext_meters: BTreeMap<TrackId, MeterExtSample>,
     wmsd_values: BTreeMap<(WmsdAddr, i32), (f64, String)>,
@@ -1634,6 +1656,7 @@ impl MixerStore {
         Self {
             inner: RwLock::new(StoreInner {
                 rev: 1,
+                lv1_ready: true,
                 strips: BTreeMap::new(),
                 mute_groups: [false; MUTE_GROUP_COUNT],
                 global: GlobalControlsState::default(),
@@ -1643,6 +1666,7 @@ impl MixerStore {
                 aux_buses: Vec::new(),
                 routes: BTreeSet::new(),
                 patch: PatchSnapshot::default(),
+                session_plugins: Vec::new(),
                 meters: BTreeMap::new(),
                 ext_meters: BTreeMap::new(),
                 wmsd_values: BTreeMap::new(),
@@ -1757,6 +1781,7 @@ impl MixerStore {
         let g = self.inner.read().expect("mixer store poisoned");
         StoreSnapshot {
             rev: g.rev,
+            lv1_ready: g.lv1_ready,
             strips: g.strips.values().cloned().collect(),
             mute_groups: g.mute_groups,
             global: g.global.clone(),
@@ -1766,7 +1791,44 @@ impl MixerStore {
             aux_buses: g.aux_buses.clone(),
             routes: g.routes.iter().copied().collect(),
             patch: g.patch.clone(),
+            session_plugins: g.session_plugins.clone(),
         }
+    }
+
+    pub fn lv1_ready(&self) -> bool {
+        self.inner.read().map(|g| g.lv1_ready).unwrap_or(false)
+    }
+
+    pub fn set_lv1_ready(&self, ready: bool) -> Option<u64> {
+        let mut g = self.inner.write().ok()?;
+        if g.lv1_ready == ready {
+            return None;
+        }
+        g.lv1_ready = ready;
+        g.rev += 1;
+        Some(g.rev)
+    }
+
+    pub fn session_plugins(&self) -> Vec<SessionPluginInfo> {
+        self.inner
+            .read()
+            .map(|g| g.session_plugins.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_session_plugins(
+        &self,
+        mut plugins: Vec<SessionPluginInfo>,
+    ) -> Option<(u64, Vec<SessionPluginInfo>)> {
+        plugins.sort();
+        plugins.dedup();
+        let mut g = self.inner.write().ok()?;
+        if g.session_plugins == plugins {
+            return None;
+        }
+        g.session_plugins = plugins.clone();
+        g.rev += 1;
+        Some((g.rev, plugins))
     }
 
     pub fn strips_snapshot(&self) -> Vec<StripState> {

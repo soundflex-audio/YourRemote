@@ -806,7 +806,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
   if (!strip) {
     return (
       <div className="yr-ch-page" style={{ alignItems: 'center', justifyContent: 'center' }}>
-        <div className="yr-ch-pill">No tracks available</div>
+        <div className="yr-ch-pill">No channels</div>
       </div>
     );
   }
