@@ -131,7 +131,7 @@ body,
   height: 0;
 }
 
-.lv1-shell.narrow-portrait .lv1-clr-solo-btn,
+.lv1-shell.narrow-portrait .lv1-clr-solo-group,
 .lv1-shell.narrow-portrait .lv1-talk-group,
 .lv1-shell.narrow-portrait .lv1-mute-all-btn,
 .lv1-shell.narrow-portrait .lv1-mute-groups-box,
@@ -176,7 +176,7 @@ body,
   order: 6;
 }
 
-.lv1-shell.narrow-portrait .lv1-clr-solo-btn,
+.lv1-shell.narrow-portrait .lv1-clr-solo-group,
 .lv1-shell.narrow-portrait .lv1-talk-group,
 .lv1-shell.narrow-portrait .lv1-mute-all-btn,
 .lv1-shell.narrow-portrait .lv1-mute-groups-box,
@@ -204,10 +204,23 @@ body,
   height: 2px;
 }
 
-.lv1-shell.narrow-portrait .lv1-clr-solo-btn,
+.lv1-shell.narrow-portrait .lv1-clr-solo-btn {
+  width: 34px;
+  font-size: 9px;
+}
+
 .lv1-shell.narrow-portrait .lv1-mute-all-btn {
   width: 34px;
   font-size: 9px;
+}
+
+.lv1-shell.narrow-portrait .lv1-topbar-gear-btn {
+  width: 22px;
+}
+
+.lv1-shell.narrow-portrait .lv1-topbar-gear-svg {
+  width: 12px;
+  height: 12px;
 }
 
 .lv1-shell.narrow-portrait .lv1-talk-btn {
@@ -253,10 +266,23 @@ body,
   font-size: 11px;
 }
 
-.lv1-shell.compact-bar .lv1-clr-solo-btn,
+.lv1-shell.compact-bar .lv1-clr-solo-btn {
+  width: 38px;
+  font-size: 9.5px;
+}
+
 .lv1-shell.compact-bar .lv1-mute-all-btn {
   width: 38px;
   font-size: 9.5px;
+}
+
+.lv1-shell.compact-bar .lv1-topbar-gear-btn {
+  width: 26px;
+}
+
+.lv1-shell.compact-bar .lv1-topbar-gear-svg {
+  width: 13px;
+  height: 13px;
 }
 
 .lv1-shell.compact-bar .lv1-talk-btn {
@@ -297,7 +323,7 @@ body,
 
 .lv1-shell.compact-bar .lv1-orient-btn,
 .lv1-shell.compact-bar .lv1-drawer-btn,
-.lv1-shell.compact-bar .lv1-clr-solo-btn,
+.lv1-shell.compact-bar .lv1-clr-solo-group,
 .lv1-shell.compact-bar .lv1-talk-group,
 .lv1-shell.compact-bar .lv1-mute-all-btn,
 .lv1-shell.compact-bar .lv1-mute-groups-box,
@@ -498,10 +524,6 @@ body,
   padding: 0;
 }
 
-.lv1-talk-preset-menu {
-  min-width: 112px;
-}
-
 .lv1-menu-item {
   position: relative;
   display: flex;
@@ -635,7 +657,8 @@ body,
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
 }
 
-/* Talkback Split Pill (LV1 native light-gray button + dark preset cap) */
+/* Clr Solo & Talkback Split Pills (LV1 native light-gray button + dark gear settings cap) */
+.lv1-clr-solo-group,
 .lv1-talk-group {
   position: relative;
   height: 34px;
@@ -645,23 +668,19 @@ body,
   border-radius: 7px;
   border: 1px solid #b5b5b5;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  overflow: hidden;
 }
 
 .lv1-talk-btn {
   height: 100%;
   padding: 0 12px;
   border: none;
-  border-radius: 6px;
+  border-radius: 6px 0 0 6px;
   background: #e5e5e5;
   color: #090909;
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
-}
-
-.lv1-talk-group.has-preset .lv1-talk-btn {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
 }
 
 .lv1-talk-btn:hover {
@@ -673,22 +692,35 @@ body,
   color: #090909;
 }
 
-.lv1-talk-preset-btn {
+.lv1-topbar-gear-btn {
+  width: 30px;
   height: 100%;
-  padding: 0 8px;
+  padding: 0;
   border: none;
   border-left: 1px solid #353535;
   border-radius: 0 6px 6px 0;
   background: #0b0b0b;
-  color: #f0f0f0;
-  font-size: 11px;
-  font-weight: 700;
+  color: #e8e8e8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
 }
 
-.lv1-talk-preset-btn:hover,
-.lv1-talk-preset-btn[data-state='open'] {
+.lv1-topbar-gear-btn:hover {
   background: #1b1b1b;
+  color: #ffffff;
+}
+
+.lv1-topbar-gear-btn.active {
+  background: #15252e;
+  color: #33c7ff;
+}
+
+.lv1-topbar-gear-svg {
+  width: 15px;
+  height: 15px;
+  display: block;
 }
 
 /* Global Mute All Button */
@@ -726,8 +758,8 @@ body,
 }
 
 .lv1-clr-solo-btn {
-  height: 34px;
-  width: 48px;
+  height: 100%;
+  width: 44px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -735,18 +767,16 @@ body,
   line-height: 1.02;
   font-size: 12px;
   font-weight: 700;
-  border-radius: 7px;
+  border-radius: 6px 0 0 6px;
   border: none;
   background: #e5e5e5;
   color: #090909;
   cursor: pointer;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
 }
 
 .lv1-clr-solo-btn:disabled {
-  background: #b8b8b8;
+  background: #c8c8c8;
   color: #363636;
-  opacity: 0.72;
   cursor: default;
 }
 

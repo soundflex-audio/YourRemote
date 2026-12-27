@@ -139,7 +139,6 @@ const INPUT_LIST_DRAWER_CTRLS = new Set([
 const ALWAYS_HIDDEN_CTRLS = new Set([
   // Superseded or unimplemented LV1 C++ overlays that would occlude live controls
   'Output Main Out Gain Ghost',
-  'Output Main Cue GUI',
   'Pan Others',
   'Pan L',
   'Pan R',

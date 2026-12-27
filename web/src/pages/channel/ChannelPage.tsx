@@ -17,6 +17,7 @@ import {
   type ParsedParamTable,
 } from '../../guitree';
 import { useZipAssetsVersion } from '../../lv1Skin';
+import { useMixerStore } from '../../stores/mixerStore';
 import {
   resolvePluginRenderer,
   selectComponentForViewMode,
@@ -100,7 +101,12 @@ const emoTrackParamCache = new Map<string, ParsedParamTable>();
 
 
 function stripCanSendTo(strip: StripState, bus: AuxBusInfo): boolean {
-  if (strip.id.track_type !== 0 && strip.id.track_type !== 1 && strip.id.track_type !== 2) {
+  if (
+    strip.id.track_type !== 0 &&
+    strip.id.track_type !== 1 &&
+    strip.id.track_type !== 2 &&
+    strip.id.track_type !== 8
+  ) {
     return false;
   }
   return !(strip.id.track_type === bus.track.track_type && strip.id.index === bus.track.index);
@@ -143,6 +149,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
   const effectivePatch = patch ?? EMPTY_PATCH_SNAPSHOT;
   const zipVersion = useZipAssetsVersion();
   const isMobile = useIsMobileViewport();
+  const globalControls = useMixerStore((s) => s.globalControls);
 
   const [mobileZone, setMobileZone] = useState<MobileChannelZoneId>('input');
   const [selectedPluginSlot, setSelectedPluginSlot] = useState<number | null>(() =>
@@ -758,6 +765,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
       routeTargets,
       activeRouteKeys,
       muteGroups,
+      globalControls,
       meterSnap,
       mixBussActive,
       auxPage,
@@ -782,6 +790,7 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     routeTargets,
     activeRouteKeys,
     muteGroups,
+    globalControls,
     meterSnap,
     mixBussActive,
     auxPage,

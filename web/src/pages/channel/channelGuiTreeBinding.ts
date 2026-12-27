@@ -11,6 +11,7 @@ import {
   routeKey,
   stripShortNumber,
   type AuxBusInfo,
+  type GlobalControlsState,
   type MeterExtReading,
   type MixerOp,
   type PatchSnapshot,
@@ -119,17 +120,35 @@ export function buildChannelWmsdQueryItems(
     ...getRackSlotWmsdItems(track),
   ];
 
-  // Aux send tap points
+  // Aux send tap points (and Talkback Aux routing On/Off state on group=5 cid=0)
   for (const bus of eligibleAuxBuses) {
-    items.push({
-      tt,
-      track: tr,
-      group: 5,
-      sec_type: bus.aux_index,
-      sec_idx: -1,
-      cid: 8,
-      mode: 0,
-    });
+    if (tt === 8) {
+      items.push({
+        tt,
+        track: tr,
+        group: 5,
+        sec_type: bus.aux_index,
+        sec_idx: -1,
+        cid: 0,
+        mode: 0,
+      });
+    } else {
+      items.push({
+        tt,
+        track: tr,
+        group: 5,
+        sec_type: bus.aux_index,
+        sec_idx: -1,
+        cid: 8,
+        mode: 0,
+      });
+    }
+  }
+  if (tt === 8) {
+    items.push(
+      { tt, track: tr, group: 14, sec_type: -1, sec_idx: -1, cid: 0, mode: 0 },
+      { tt, track: tr, group: 14, sec_type: -1, sec_idx: -1, cid: 1, mode: 0 },
+    );
   }
 
   return items;
@@ -145,6 +164,7 @@ export interface ChannelGuiTreeBindingContext {
   routeTargets: RouteTargets;
   activeRouteKeys: ReadonlySet<string>;
   muteGroups: ReadonlyArray<boolean>;
+  globalControls?: GlobalControlsState;
   meterSnap: MeterExtReading | null;
   mixBussActive: boolean;
   auxPage: number;
@@ -179,6 +199,7 @@ export function createChannelGuiTreeBinding(
     routeTargets,
     activeRouteKeys,
     muteGroups,
+    globalControls,
     meterSnap,
     mixBussActive,
     auxPage,
@@ -478,9 +499,15 @@ export function createChannelGuiTreeBinding(
       if (idx >= 0 && idx < 8) return { track_type: 13, index: idx };
       return null;
     }
-    if (key === 'Output LR') return routeTargets.mains.find((m) => m.id.track_type === 3)?.id ?? null;
-    if (key === 'Output C') return routeTargets.mains.find((m) => m.id.track_type === 4)?.id ?? null;
-    if (key === 'Output M') return routeTargets.mains.find((m) => m.id.track_type === 5)?.id ?? null;
+    if (key === 'Output LR' || key === 'TB L/R') {
+      return routeTargets.mains.find((m) => m.id.track_type === 3)?.id ?? null;
+    }
+    if (key === 'Output C' || key === 'TB C') {
+      return routeTargets.mains.find((m) => m.id.track_type === 4)?.id ?? null;
+    }
+    if (key === 'Output M' || key === 'TB M') {
+      return routeTargets.mains.find((m) => m.id.track_type === 5)?.id ?? null;
+    }
     return null;
   };
 
@@ -494,6 +521,12 @@ export function createChannelGuiTreeBinding(
         if (!bus) return 0;
         const st = sendByAuxIndex.get(bus.aux_index);
         if (base === 'Aux Send OnOff') {
+          if (tt === 8) {
+            // Talkback (MCTB) uses 2 bitmap frames (0=off, 1=on) backed by group=5 cid=0
+            const live = readWmsd(5, bus.aux_index, 0);
+            const on = live?.ok ? readBool(live) : Boolean(st?.on);
+            return on ? 1 : 0;
+          }
           // 3 bitmap frames: 0=off, 1(0.5)=on, 2(1.0)=disabled
           return st?.on ? 0.5 : 0;
         }
@@ -728,6 +761,24 @@ export function createChannelGuiTreeBinding(
         const entry = readWmsd(0, -1, 17);
         return entry?.ok ? (readBool(entry) ? 1 : 0) : 1;
       }
+      case 'TB Presets':
+      case 'PARAM_TB_PRESET': {
+        const live = readWmsd(14, -1, 1);
+        const preset =
+          globalControls?.talk_preset != null
+            ? globalControls.talk_preset
+            : live?.ok
+              ? Math.round(readNum(live, 0))
+              : 0;
+        return clamp(preset, 0, 7) / 7;
+      }
+      case 'TB Talk':
+      case 'PARAM_TB_TALK': {
+        const live = readWmsd(14, -1, 0);
+        const active =
+          globalControls !== undefined ? globalControls.talk : live?.ok ? readBool(live) : false;
+        return active ? 1 : 0;
+      }
 
       default:
         return 0;
@@ -743,6 +794,7 @@ export function createChannelGuiTreeBinding(
         if (!bus) return '';
         const st = sendByAuxIndex.get(bus.aux_index);
         if (base === 'Aux Send Name') return bus.name || `Aux ${bus.aux_index + 1}`;
+        if (base === 'Aux Send OnOff' && tt === 8) return bus.name || `Aux ${bus.aux_index + 1}`;
         if (base === 'Aux Send Gain GUI') return formatLv1Db(st?.level_db ?? -144);
         if (base === 'Aux Send Source') {
           const liveTap = readWmsd(5, bus.aux_index, 8);
@@ -942,8 +994,34 @@ export function createChannelGuiTreeBinding(
         const slot = ctx.selectedPluginSlot ?? 0;
         return `SideChain Key: ${formatSideChainLabel(patch, allStrips, strip.id, slot)}`;
       }
-      default:
+      case 'TB L/R':
+      case 'Output LR': {
+        const name = routeTargets.mains.find((m) => m.id.track_type === 3)?.name;
+        return name || 'LR';
+      }
+      case 'TB C':
+      case 'Output C': {
+        const name = routeTargets.mains.find((m) => m.id.track_type === 4)?.name;
+        return name || 'Center';
+      }
+      case 'TB M':
+      case 'Output M': {
+        const name = routeTargets.mains.find((m) => m.id.track_type === 5)?.name;
+        return name || 'Mono';
+      }
+      default: {
+        const mGrp = key.match(/^(?:Output|TB) Group (\d+)$/);
+        if (mGrp) {
+          const idx = Number(mGrp[1]) - 1;
+          return routeTargets.groups.find((g) => g.id.index === idx)?.name ?? '';
+        }
+        const mMtx = key.match(/^(?:Output Matrix|TB MTX) (\d+)$/);
+        if (mMtx) {
+          const idx = Number(mMtx[1]) - 1;
+          return routeTargets.matrices.find((m) => m.id.index === idx)?.name ?? '';
+        }
         return '';
+      }
     }
   };
 
@@ -959,6 +1037,12 @@ export function createChannelGuiTreeBinding(
         if (!bus) return;
         const st = sendByAuxIndex.get(bus.aux_index);
         if (base === 'Aux Send OnOff') {
+          if (tt === 8) {
+            const live = readWmsd(5, bus.aux_index, 0);
+            const curOn = live?.ok ? readBool(live) : Boolean(st?.on);
+            writeWmsd(5, bus.aux_index, 0, curOn ? 0 : 1, 0);
+            return;
+          }
           onOp({ op: 'set_send_on', track: strip.id, aux_index: bus.aux_index, on: !st?.on });
           return;
         }
@@ -1252,6 +1336,34 @@ export function createChannelGuiTreeBinding(
       case 'PARAM_OUTPUT_MAIN_SOLO_GUI':
         onOp({ op: 'set_solo', track: strip.id, solo: !strip.solo });
         return;
+      case 'TB Presets':
+      case 'PARAM_TB_PRESET': {
+        const nextPreset = clamp(Math.round(norm * 7), 0, 7);
+        onOp({ op: 'set_talk_preset', preset: nextPreset });
+        if (wmsdStore) {
+          const refreshItems: WmsdQueryItem[] = eligibleAuxBuses.map((bus) => ({
+            tt: 8,
+            track: tr,
+            group: 5,
+            sec_type: bus.aux_index,
+            sec_idx: -1,
+            cid: 0,
+            mode: 0,
+          }));
+          window.setTimeout(() => {
+            if (wmsdStore.isConnected() && refreshItems.length > 0) {
+              void wmsdStore.batchGet(refreshItems).catch(() => {});
+            }
+          }, 120);
+        }
+        return;
+      }
+      case 'TB Talk':
+      case 'PARAM_TB_TALK': {
+        const curTalk = globalControls?.talk ?? readBool(readWmsd(14, -1, 0));
+        onOp({ op: 'set_talk', active: !curTalk });
+        return;
+      }
       case 'Pan':
       case 'Pan Arc':
       case 'PARAM_OUTPUT_BALANCE':
@@ -1318,8 +1430,10 @@ export function createChannelGuiTreeBinding(
         }
       }
 
-      // Hide preamp controls on channels without preamp hardware state
+      // Hide preamp controls on non-input/non-talkback tracks without preamp hardware state
       if (
+        tt !== 0 &&
+        tt !== 8 &&
         (key === 'IN Bank' ||
           key.startsWith('A Gain') ||
           key.startsWith('B Gain') ||
@@ -1341,7 +1455,14 @@ export function createChannelGuiTreeBinding(
 
       // Keep Group 1..16, Matrix 1..8, DCA 1..16 visible (dimmed via isDisabled when absent)
       // matching LV1's fixed output routing grid; only hide absent LR/C/M on non-applicable buses.
-      if (key === 'Output LR' || key === 'Output C' || key === 'Output M') {
+      if (
+        key === 'Output LR' ||
+        key === 'Output C' ||
+        key === 'Output M' ||
+        key === 'TB L/R' ||
+        key === 'TB C' ||
+        key === 'TB M'
+      ) {
         return resolveRouteTarget(key) !== null;
       }
 

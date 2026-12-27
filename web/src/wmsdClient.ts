@@ -87,6 +87,7 @@ interface InFlightSetState {
   reqId: number;
   key: string;
   norm: WmsdNormalizedAddr;
+  sentValue: number | null;
   basePrev: WmsdCachedValue | undefined;
   waiters: SetWaiter[];
   timer: ReturnType<typeof setTimeout>;
@@ -826,6 +827,7 @@ export class WmsdClientStore {
       reqId,
       key,
       norm,
+      sentValue: value,
       basePrev,
       waiters,
       timer,
@@ -877,8 +879,13 @@ export class WmsdClientStore {
     }
 
     if (ok && entry) {
-      if (isAsyncPluginParamAddr(flight.norm)) {
-        // LV1 synchronous readback inside exec_wmsd_set lags by 1 plugin tick (~42ms).
+      const staleReadback =
+        flight.sentValue !== null &&
+        flight.basePrev !== undefined &&
+        Math.abs(entry.value - flight.sentValue) > 1e-4 &&
+        Math.abs(entry.value - flight.basePrev.value) < 1e-4;
+      if (isAsyncPluginParamAddr(flight.norm) || staleReadback) {
+        // LV1 synchronous readback inside exec_wmsd_set lags by 1 engine tick (~43ms).
         // Never overwrite the newly accepted value with the stale pre-write readback;
         // instead reconcile authoritatively once gesture + settle window complete.
         this.pendingReconcileAddrs.set(key, flight.norm);

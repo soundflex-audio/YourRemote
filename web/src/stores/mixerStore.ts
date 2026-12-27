@@ -18,6 +18,7 @@ import {
   type SpillGroup,
   type StatePatch,
   type StripState,
+  type TrackId,
 } from '../types.ts';
 
 type SnapshotMsg = Extract<ServerReliableMsg, { type: 'snapshot' }>;
@@ -53,6 +54,43 @@ export interface MixerStoreState {
   applyDelta: (patch: StatePatch, filterStrip?: (strip: StripState) => StripState) => void;
   applyOptimisticOp: (op: MixerOp) => void;
   reset: () => void;
+}
+
+const ROUTE_SETTLE_MS = 300;
+
+interface PendingRouteGuard {
+  src: TrackId;
+  dst: TrackId;
+  assigned: boolean;
+  expiresAt: number;
+}
+
+const pendingRouteGuards = new Map<string, PendingRouteGuard>();
+
+function mergePendingRoutes(serverRoutes: InternalRoute[]): InternalRoute[] {
+  if (pendingRouteGuards.size === 0) return serverRoutes;
+  const now = Date.now();
+  let merged: InternalRoute[] | null = null;
+  for (const [rk, guard] of pendingRouteGuards) {
+    if (now >= guard.expiresAt) {
+      pendingRouteGuards.delete(rk);
+      continue;
+    }
+    const list = merged ?? serverRoutes;
+    const hasInServer = list.some((r) => routeKey(r.src, r.dst) === rk);
+    if (hasInServer === guard.assigned) {
+      // Keep guard alive through ROUTE_SETTLE_MS because LV1's same-tick refresh_spill_groups
+      // can emit a stale pre-commit RoutesUpdated right after the optimistic store echo.
+      continue;
+    }
+    if (!merged) merged = [...serverRoutes];
+    if (guard.assigned) {
+      merged.push({ src: guard.src, dst: guard.dst });
+    } else {
+      merged = merged.filter((r) => routeKey(r.src, r.dst) !== rk);
+    }
+  }
+  return merged ?? serverRoutes;
 }
 
 function sameEndpoint(a: PatchEndpoint, b: PatchEndpoint): boolean {
@@ -139,7 +177,10 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
         customLayouts: msg.custom_layouts ?? prev.customLayouts,
         spillGroups: msg.spill_groups ?? prev.spillGroups,
         auxBuses: msg.aux_buses ?? prev.auxBuses,
-        routes: msg.routes ?? prev.routes,
+        routes: (() => {
+          pendingRouteGuards.clear();
+          return msg.routes ?? prev.routes;
+        })(),
         patchSnapshot: msg.patch ?? prev.patchSnapshot,
         sessionPlugins: msg.session_plugins ?? prev.sessionPlugins,
       };
@@ -172,7 +213,7 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
         case 'aux_buses_updated':
           return { auxBuses: patch.aux_buses };
         case 'routes_updated':
-          return { routes: patch.routes };
+          return { routes: mergePendingRoutes(patch.routes) };
         case 'patch_updated':
           return { patchSnapshot: patch.patch };
         case 'lv1_ready_updated':
@@ -220,6 +261,12 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
       }
       if (op.op === 'set_internal_route') {
         const rk = routeKey(op.src, op.dst);
+        pendingRouteGuards.set(rk, {
+          src: op.src,
+          dst: op.dst,
+          assigned: op.assigned,
+          expiresAt: Date.now() + ROUTE_SETTLE_MS,
+        });
         const filtered = prev.routes.filter((r) => routeKey(r.src, r.dst) !== rk);
         return {
           routes: op.assigned ? [...filtered, { src: op.src, dst: op.dst }] : filtered,

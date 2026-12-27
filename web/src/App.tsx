@@ -88,6 +88,17 @@ function isAuxBayMode(mode: OverviewBayMode): boolean {
 }
 
 // Isolated so 1s clock ticks and RTT pings never re-render the full App shell.
+const TopbarGearIcon: React.FC = () => (
+  <svg viewBox="0 0 24 24" className="lv1-topbar-gear-svg" aria-hidden="true">
+    <path
+      fill="currentColor"
+      fillRule="evenodd"
+      clipRule="evenodd"
+      d="M10.4 2.5h3.2l.55 2.45a7.5 7.5 0 0 1 1.72.71l2.13-1.34 2.26 2.26-1.34 2.13c.29.54.53 1.12.71 1.72l2.45.55v3.2l-2.45.55a7.5 7.5 0 0 1-.71 1.72l1.34 2.13-2.26 2.26-2.13-1.34a7.5 7.5 0 0 1-1.72.71l-.55 2.45h-3.2l-.55-2.45a7.5 7.5 0 0 1-1.72-.71l-2.13 1.34-2.26-2.26 1.34-2.13a7.5 7.5 0 0 1-.71-1.72l-2.45-.55v-3.2l2.45-.55c.18-.6.42-1.18.71-1.72L3.74 6.58 6 4.32l2.13 1.34c.54-.29 1.12-.53 1.72-.71l.55-2.45ZM12 8.75a3.25 3.25 0 1 0 0 6.5 3.25 3.25 0 0 0 0-6.5Z"
+    />
+  </svg>
+);
+
 const TopbarClock = React.memo(function TopbarClock() {
   const status = useMixerStore((s) => s.status);
   const mode = useMixerStore((s) => s.mode);
@@ -1188,20 +1199,32 @@ export function App() {
 
         <div className="lv1-topbar-break" aria-hidden="true" />
 
-        <button
-          type="button"
-          className={`lv1-clr-solo-btn ${anySoloActive ? 'active' : ''}`}
-          disabled={!anySoloActive}
-          onClick={() => handleOp({ op: 'clear_all_solos' })}
-        >
-          <span>Clr</span>
-          <span>Solo</span>
-        </button>
+        <div className="lv1-clr-solo-group">
+          <button
+            type="button"
+            className={`lv1-clr-solo-btn ${anySoloActive ? 'active' : ''}`}
+            disabled={!anySoloActive}
+            onClick={() => handleOp({ op: 'clear_all_solos' })}
+          >
+            <span>Clr</span>
+            <span>Solo</span>
+          </button>
+          <button
+            type="button"
+            className={`lv1-topbar-gear-btn${activePage === 'channel' && selectedStrip?.id.track_type === 7 ? ' active' : ''}`}
+            aria-label="Cue Channel Settings"
+            onClick={() => {
+              const cue =
+                stripsMap.get('7:0') ?? allStrips.find((s) => s.id.track_type === 7) ?? null;
+              if (cue) setSelectedKey(trackKey(cue.id));
+              selectConsolePage('channel');
+            }}
+          >
+            <TopbarGearIcon />
+          </button>
+        </div>
 
-        {/* Pure-WMSD Talkback Toggle + Preset Selector */}
-        <div
-          className={`lv1-talk-group ${globalControls.talk_preset != null ? 'has-preset' : ''}`}
-        >
+        <div className="lv1-talk-group">
           <button
             type="button"
             className={`lv1-talk-btn ${globalControls.talk ? 'active' : ''}`}
@@ -1209,33 +1232,19 @@ export function App() {
           >
             Talk
           </button>
-          {globalControls.talk_preset != null && (
-            <DropdownMenu.Root modal={false}>
-              <DropdownMenu.Trigger asChild>
-                <button type="button" className="lv1-talk-preset-btn">
-                  P{globalControls.talk_preset + 1}
-                </button>
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal container={shellEl ?? undefined}>
-                <DropdownMenu.Content
-                  className="lv1-menu-content lv1-talk-preset-menu"
-                  align="end"
-                  sideOffset={2}
-                  collisionPadding={8}
-                >
-                  {[0, 1, 2, 3, 4, 5, 6, 7].map((p) => (
-                    <DropdownMenu.Item
-                      key={p}
-                      className={`lv1-menu-item${globalControls.talk_preset === p ? ' is-current' : ''}`}
-                      onSelect={() => handleOp({ op: 'set_talk_preset', preset: p })}
-                    >
-                      <span className="lv1-menu-item-label">Preset {p + 1}</span>
-                    </DropdownMenu.Item>
-                  ))}
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
-          )}
+          <button
+            type="button"
+            className={`lv1-topbar-gear-btn${activePage === 'channel' && selectedStrip?.id.track_type === 8 ? ' active' : ''}`}
+            aria-label="Talkback Channel Settings"
+            onClick={() => {
+              const tb =
+                stripsMap.get('8:0') ?? allStrips.find((s) => s.id.track_type === 8) ?? null;
+              if (tb) setSelectedKey(trackKey(tb.id));
+              selectConsolePage('channel');
+            }}
+          >
+            <TopbarGearIcon />
+          </button>
         </div>
 
         {/* Pure-WMSD Global Mute All Outputs */}
