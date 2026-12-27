@@ -7,7 +7,7 @@ import {
   type ModePresetId,
   type OverviewBayConfig,
   type OverviewBayMode,
-} from './pages/overview/modes';
+} from './pages/overview/modes.ts';
 import type { PatchTabId } from './patch/contract';
 import type { BankMode, TrackId } from './types';
 

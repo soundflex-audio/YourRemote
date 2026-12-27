@@ -11,23 +11,24 @@ import {
   DEFAULT_SKIN_MANIFEST,
   fetchLv1Skin,
   useZipAssetsVersion,
-  type Lv1SkinManifest,
 } from './lv1Skin';
+import {
+  useMixerStore,
+  useUiStore,
+  type MixerViewState,
+} from './stores';
 import { AllPage } from './pages/all';
 import { ChannelPage } from './pages/channel';
 import { PatchPage } from './pages/patch';
 import {
-  EMPTY_PATCH_SNAPSHOT,
   PatchOverwriteModal,
   type PatchChangeRequest,
   type PatchOverwriteRequest,
-  type PatchTabId,
 } from './patch';
 import {
   ChFocusBay,
   OverviewLeftSidebar,
   bayNeedsExtMeters,
-  defaultOverviewBayConfig,
   getActiveBayModes,
   getPresetDef,
   getVisibleBayWmsdItems,
@@ -38,16 +39,8 @@ import {
   type OverviewBayConfig,
   type OverviewBayMode,
 } from './pages/overview';
-import {
-  readRouteFromLocation,
-  replaceRouteInLocation,
-  type ConsolePageId,
-} from './router';
-import {
-  YourRemoteTransport,
-  type ConnectionStatus,
-  type TransportMode,
-} from './transport';
+import { replaceRouteInLocation } from './router';
+import { YourRemoteTransport } from './transport';
 import {
   buildCustomLayers,
   buildLv1Layers,
@@ -57,16 +50,10 @@ import {
   trackKey,
   type AuxBusInfo,
   type BankMode,
-  type CustomLayoutsState,
-  type GlobalControlsState,
-  type InternalRoute,
   type MeterReading,
   type MixerOp,
   type MixerViewId,
-  type PatchSnapshot,
   type RouteTargets,
-  type ScenesState,
-  type SpillGroup,
   type StripState,
   type TopBayMode,
   type TrackId,
@@ -77,47 +64,6 @@ const LEFT_LABELS_W = 128;
 const LEFT_GAP_W = 2;
 const STRIP_GAP_W = 1;
 const MASTER_SEP_W = 4;
-
-interface ChannelPluginRequest {
-  track: TrackId;
-  slot: number;
-  seq: number;
-}
-
-interface MixerViewState {
-  bankMode: BankMode;
-  prevBankMode: 'factory' | 'custom';
-  factoryLayerId: string;
-  customLayerId: string;
-  spillLayerId: string;
-  spillOwnerKey: string;
-  selectedKey: string;
-  bayConfig: OverviewBayConfig;
-  lastActiveTopBay: Exclude<OverviewBayMode, 'off'>;
-  flippedAuxIndex: number | null;
-}
-
-function makeInitialView(
-  initialLayer: string,
-  initialMode: BankMode,
-  initialBayConfig: OverviewBayConfig,
-  initialSof: number | null,
-  initialSelectedKey: string,
-  mixerIdx: MixerViewId,
-): MixerViewState {
-  return {
-    bankMode: initialMode,
-    prevBankMode: initialMode === 'custom' ? 'custom' : 'factory',
-    factoryLayerId: initialLayer,
-    customLayerId: `custom-m${mixerIdx + 1}-0`,
-    spillLayerId: 'spill-p0',
-    spillOwnerKey: '',
-    selectedKey: initialSelectedKey,
-    bayConfig: initialBayConfig,
-    lastActiveTopBay: initialBayConfig.top === 'off' ? 'input' : initialBayConfig.top,
-    flippedAuxIndex: initialSof,
-  };
-}
 
 function readWindowSize(): { w: number; h: number } {
   const w = window.visualViewport?.width ?? window.innerWidth;
@@ -136,106 +82,107 @@ function isAuxBayMode(mode: OverviewBayMode): boolean {
   return mode === 'fx' || mode === 'mon1' || mode === 'mon2' || mode === 'mon3';
 }
 
+// Isolated so 1s clock ticks and RTT pings never re-render the full App shell.
+const TopbarClock = React.memo(function TopbarClock() {
+  const status = useMixerStore((s) => s.status);
+  const mode = useMixerStore((s) => s.mode);
+  const rttMs = useMixerStore((s) => s.rttMs);
+  const [clockText, setClockText] = useState<string>(() => formatClock(new Date()));
+
+  useEffect(() => {
+    const id = window.setInterval(() => setClockText(formatClock(new Date())), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const statusDotClass =
+    status === 'connected' ? (mode === 'webtransport' ? 'ok' : 'warn') : 'err';
+  const statusAriaLabel =
+    status === 'connected' ? (mode === 'webtransport' ? '连接正常' : '备用通道') : '已断开';
+
+  return (
+    <div className="lv1-clock-brand" aria-label={statusAriaLabel}>
+      <span className="lv1-clock">{clockText}</span>
+      <span className="lv1-clock-status">
+        <span className={`lv1-status-dot ${statusDotClass}`} />
+        <span className="lv1-clock-rtt">
+          {status === 'connected' && rttMs !== null ? `${Math.round(rttMs)}ms` : '--'}
+        </span>
+      </span>
+    </div>
+  );
+});
+
+const CommandErrorBanner = React.memo(function CommandErrorBanner() {
+  const commandError = useMixerStore((s) => s.commandError);
+  const setCommandError = useMixerStore((s) => s.setCommandError);
+  if (!commandError) return null;
+  return (
+    <div className="lv1-command-error" role="alert">
+      <span>{commandError}</span>
+      <button type="button" onClick={() => setCommandError(null)}>
+        关闭
+      </button>
+    </div>
+  );
+});
+
 export function App() {
   useZipAssetsVersion();
-  const [skin, setSkin] = useState<Lv1SkinManifest>(DEFAULT_SKIN_MANIFEST);
-  const [status, setStatus] = useState<ConnectionStatus>('connecting');
-  const [mode, setMode] = useState<TransportMode>('disconnected');
-  const [rttMs, setRttMs] = useState<number | null>(null);
-  const [meterStale, setMeterStale] = useState<boolean>(false);
-  const [stripsMap, setStripsMap] = useState<Map<string, StripState>>(() => new Map());
-  const [muteGroups, setMuteGroups] = useState<boolean[]>(() => Array(8).fill(false));
-  const [globalControls, setGlobalControls] = useState<GlobalControlsState>({
-    talk: false,
-    talk_preset: null,
-    mute_all: false,
-  });
-  const [scenes, setScenes] = useState<ScenesState>({ list: [], current: null });
-  const [customLayouts, setCustomLayouts] = useState<CustomLayoutsState>({
-    mixer1: [],
-    mixer2: [],
-  });
-  const [spillGroups, setSpillGroups] = useState<SpillGroup[]>([]);
-  const [auxBuses, setAuxBuses] = useState<AuxBusInfo[]>([]);
-  const [routes, setRoutes] = useState<InternalRoute[]>([]);
-  const [patchSnapshot, setPatchSnapshot] = useState<PatchSnapshot>(EMPTY_PATCH_SNAPSHOT);
+
+  // Authoritative console mirror state (zustand mixerStore)
+  const skin = useMixerStore((s) => s.skin) ?? DEFAULT_SKIN_MANIFEST;
+  const status = useMixerStore((s) => s.status);
+  const meterStale = useMixerStore((s) => s.meterStale);
+  const stripsMap = useMixerStore((s) => s.stripsMap);
+  const muteGroups = useMixerStore((s) => s.muteGroups);
+  const globalControls = useMixerStore((s) => s.globalControls);
+  const scenes = useMixerStore((s) => s.scenes);
+  const customLayouts = useMixerStore((s) => s.customLayouts);
+  const spillGroups = useMixerStore((s) => s.spillGroups);
+  const auxBuses = useMixerStore((s) => s.auxBuses);
+  const routes = useMixerStore((s) => s.routes);
+  const patchSnapshot = useMixerStore((s) => s.patchSnapshot);
+  const pendingTracks = useMixerStore((s) => s.pendingTracks);
+
+  // Strictly web-local navigation & view state (zustand uiStore, seeded from URL)
+  const activePage = useUiStore((s) => s.activePage);
+  const activePatchTab = useUiStore((s) => s.activePatchTab);
+  const patchTopDevs = useUiStore((s) => s.patchTopDevs);
+  const patchLeftDevs = useUiStore((s) => s.patchLeftDevs);
+  const patchOverwriteWarning = useUiStore((s) => s.patchOverwriteWarning);
+  const pendingPatchOverwrite = useUiStore((s) => s.pendingPatchOverwrite);
+  const lastMixerView = useUiStore((s) => s.lastMixerView);
+  const mixBussFlips = useUiStore((s) => s.mixBussFlips);
+  const defaultMixBussFlip = useUiStore((s) => s.defaultMixBussFlip);
+  const mixerViews = useUiStore((s) => s.mixerViews);
+  const channelPluginTarget = useUiStore((s) => s.channelPluginTarget);
+  const activeChannelPluginSlot = useUiStore((s) => s.activeChannelPluginSlot);
+  const portraitMode = useUiStore((s) => s.portraitMode);
+  const layerDrawerOpen = useUiStore((s) => s.layerDrawerOpen);
+
+  const selectConsolePage = useUiStore((s) => s.selectConsolePage);
+  const setActivePatchTab = useUiStore((s) => s.setActivePatchTab);
+  const setPatchOverwriteWarning = useUiStore((s) => s.setPatchOverwriteWarning);
+  const setPendingPatchOverwrite = useUiStore((s) => s.setPendingPatchOverwrite);
+  const setActiveChannelPluginSlot = useUiStore((s) => s.setActiveChannelPluginSlot);
+  const setPortraitMode = useUiStore((s) => s.setPortraitMode);
+  const setLayerDrawerOpen = useUiStore((s) => s.setLayerDrawerOpen);
+  const updateCurrentView = useUiStore((s) => s.updateCurrentView);
+  const setActiveLayerId = useUiStore((s) => s.setActiveLayerId);
+  const handleOpenChannel = useUiStore((s) => s.openChannel);
+  const handleOpenPlugin = useUiStore((s) => s.openPlugin);
+  const handleOpenPatchTab = useUiStore((s) => s.openPatchTab);
+  const handlePatchDeviceSelectionChange = useUiStore((s) => s.setPatchDeviceSelection);
+
   const [wmsdStore, setWmsdStore] = useState<WmsdClientStore | null>(null);
-
-  // Parse startup route state strictly from URL (no localStorage/sessionStorage)
-  const initialRoute = useMemo(() => readRouteFromLocation(), []);
-
-  const [activePage, setActivePage] = useState<ConsolePageId>(initialRoute.page);
-  const [activePatchTab, setActivePatchTab] = useState<PatchTabId>(initialRoute.patchTab);
-  const [patchTopDevs, setPatchTopDevs] = useState<number[]>(initialRoute.patchTopDevs);
-  const [patchLeftDevs, setPatchLeftDevs] = useState<number[]>(initialRoute.patchLeftDevs);
-  const [patchOverwriteWarning, setPatchOverwriteWarning] = useState<boolean>(true);
-  const [pendingPatchOverwrite, setPendingPatchOverwrite] =
-    useState<PatchOverwriteRequest | null>(null);
-  const [lastMixerView, setLastMixerView] = useState<MixerViewId>(
-    initialRoute.page === 'mixer2' ? 1 : 0,
-  );
-
-  // Strictly web-local Mix Buss overrides per trackKey (NEVER written to LV1 group=0 cid=21)
-  const [mixBussFlips, setMixBussFlips] = useState<Record<string, boolean>>({});
-  const defaultMixBussFlip = initialRoute.mixBuss;
-
-  const [mixerViews, setMixerViews] = useState<[MixerViewState, MixerViewState]>(() => {
-    const buildConfig = (idx: MixerViewId): OverviewBayConfig => {
-      const isInitialTarget =
-        (idx === 0 && initialRoute.page !== 'mixer2') ||
-        (idx === 1 && initialRoute.page === 'mixer2');
-      if (isInitialTarget && initialRoute.bayConfig) {
-        return initialRoute.bayConfig;
-      }
-      return defaultOverviewBayConfig();
-    };
-    const initialSelKey = initialRoute.track ? trackKey(initialRoute.track) : '';
-    return [
-      makeInitialView(
-        initialRoute.layer,
-        initialRoute.mode,
-        buildConfig(0),
-        initialRoute.page === 'mixer2' ? null : initialRoute.sof,
-        initialSelKey,
-        0,
-      ),
-      makeInitialView(
-        initialRoute.layer,
-        initialRoute.mode,
-        buildConfig(1),
-        initialRoute.page === 'mixer2' ? initialRoute.sof : null,
-        initialSelKey,
-        1,
-      ),
-    ];
-  });
-
-  const [channelPluginTarget, setChannelPluginTarget] = useState<ChannelPluginRequest | null>(() => {
-    if (initialRoute.pluginSlot !== null && initialRoute.track) {
-      return { track: initialRoute.track, slot: initialRoute.pluginSlot, seq: 1 };
-    }
-    return null;
-  });
-  const [activeChannelPluginSlot, setActiveChannelPluginSlot] = useState<number | null>(
-    initialRoute.page === 'channel' ? initialRoute.pluginSlot : null,
-  );
-  const pendingAutoPluginSlotRef = useRef<number | null>(
-    initialRoute.pluginSlot !== null && !initialRoute.track ? initialRoute.pluginSlot : null,
-  );
   const [channelExtMeterTracks, setChannelExtMeterTracks] = useState<TrackId[]>([]);
-
-  const [pendingTracks, setPendingTracks] = useState<Set<string>>(() => new Set());
-  const [clockText, setClockText] = useState<string>(() => formatClock(new Date()));
   const [winSize, setWinSize] = useState<{ w: number; h: number }>(readWindowSize);
-  const [portraitMode, setPortraitMode] = useState<'vertical' | 'horizontal'>('vertical');
-  const [layerDrawerOpen, setLayerDrawerOpen] = useState<boolean>(false);
   const [viewportBox, setViewportBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [shellEl, setShellEl] = useState<HTMLDivElement | null>(null);
 
   const mixerViewportRef = useRef<HTMLDivElement | null>(null);
   const transportRef = useRef<YourRemoteTransport | null>(null);
   const pendingCmdMap = useRef(new Map<number, string>());
-  const [commandError, setCommandError] = useState<string | null>(null);
   const stripMeterListenersRef = useRef<Map<string, (m: MeterReading) => void>>(new Map());
   const miniMeterListenersRef = useRef<Map<string, Map<string, (m: MeterReading) => void>>>(
     new Map(),
@@ -245,25 +192,7 @@ export function App() {
   const activeMixer: MixerViewId =
     activePage === 'mixer2' ? 1 : activePage === 'mixer1' ? 0 : lastMixerView;
   const isOverviewPage = activePage === 'mixer1' || activePage === 'mixer2';
-  const currentView = mixerViews[activeMixer];
-
-  const selectConsolePage = useCallback((page: ConsolePageId) => {
-    setActivePage(page);
-    if (page === 'mixer1') setLastMixerView(0);
-    else if (page === 'mixer2') setLastMixerView(1);
-    setLayerDrawerOpen(false);
-  }, []);
-
-  const updateCurrentView = useCallback(
-    (updater: (prev: MixerViewState) => MixerViewState) => {
-      setMixerViews((prev) => {
-        const nextView = updater(prev[activeMixer]);
-        if (nextView === prev[activeMixer]) return prev;
-        return activeMixer === 0 ? [nextView, prev[1]] : [prev[0], nextView];
-      });
-    },
-    [activeMixer],
-  );
+  const currentView: MixerViewState = mixerViews[activeMixer];
 
   const [preloadProgress, setPreloadProgress] = useState<PreloadProgress | null>(null);
   const [preloadDismissed, setPreloadDismissed] = useState<boolean>(false);
@@ -280,7 +209,7 @@ export function App() {
     let hideTimer: number | null = null;
     fetchLv1Skin().then((manifest) => {
       if (!active) return;
-      setSkin(manifest);
+      useMixerStore.getState().setSkin(manifest);
       if (!manifest.available && !manifest.fonts_available) {
         setPreloadDone(true);
         return;
@@ -359,91 +288,30 @@ export function App() {
     return () => window.removeEventListener('resize', measure);
   }, [isOverviewPage, rotateToLandscape, isVerticalScrollMode, useLayerDrawer, isNarrowPortrait]);
 
-  useEffect(() => {
-    const id = window.setInterval(() => setClockText(formatClock(new Date())), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
   // Initialize WebTransport-first + automatic WSS fallback transport and WmsdClientStore once
   useEffect(() => {
     const tr = new YourRemoteTransport({
       onStatusChange: (st, m) => {
+        const mixer = useMixerStore.getState();
         if (st === 'reconnecting') {
-          if (pendingCmdMap.current.size) setCommandError('连接中断，部分操作结果未知。重连后请核对调音台状态。');
+          if (pendingCmdMap.current.size) {
+            mixer.setCommandError('连接中断，部分操作结果未知。重连后请核对调音台状态。');
+          }
           pendingCmdMap.current.clear();
-          setPendingTracks(new Set());
+          mixer.setPendingTracks(new Set());
         }
-        setStatus(st);
-        setMode(m);
+        mixer.setConnectionStatus(st, m);
       },
       onReliableMsg: (msg) => {
+        const mixer = useMixerStore.getState();
         if (msg.type === 'snapshot') {
-          const next = new Map<string, StripState>();
-          for (const s of msg.strips) {
-            next.set(trackKey(s.id), s);
-          }
-          setStripsMap(next);
-          if (msg.mute_groups && msg.mute_groups.length === 8) {
-            setMuteGroups([...msg.mute_groups]);
-          }
-          if (msg.global) {
-            setGlobalControls(msg.global);
-          }
-          if (msg.scenes) {
-            setScenes(msg.scenes);
-          }
-          if (msg.custom_layouts) {
-            setCustomLayouts(msg.custom_layouts);
-          }
-          if (msg.spill_groups) {
-            setSpillGroups(msg.spill_groups);
-          }
-          if (msg.aux_buses) {
-            setAuxBuses(msg.aux_buses);
-          }
-          if (msg.routes) {
-            setRoutes(msg.routes);
-          }
-          if (msg.patch) {
-            setPatchSnapshot(msg.patch);
-          }
+          mixer.applySnapshot(msg);
         } else if (msg.type === 'delta') {
-          const patch = msg.patch;
-          if (patch.kind === 'strip_updated') {
-            const updated = patch.strip;
-            const k = trackKey(updated.id);
-            setStripsMap((prev) => {
-              const next = new Map(prev);
-              next.set(k, updated);
-              return next;
-            });
-          } else if (patch.kind === 'mute_group_updated') {
-            const { group, muted } = patch;
-            if (group >= 0 && group < 8) {
-              setMuteGroups((prev) => {
-                if (prev[group] === muted) return prev;
-                const next = [...prev];
-                next[group] = muted;
-                return next;
-              });
-            }
-          } else if (patch.kind === 'global_updated') {
-            setGlobalControls(patch.global);
-          } else if (patch.kind === 'scenes_updated') {
-            setScenes(patch.scenes);
-          } else if (patch.kind === 'custom_layouts_updated') {
-            setCustomLayouts(patch.custom_layouts);
-          } else if (patch.kind === 'spill_groups_updated') {
-            setSpillGroups(patch.spill_groups);
-          } else if (patch.kind === 'aux_buses_updated') {
-            setAuxBuses(patch.aux_buses);
-          } else if (patch.kind === 'routes_updated') {
-            setRoutes(patch.routes);
-          } else if (patch.kind === 'patch_updated') {
-            setPatchSnapshot(patch.patch);
-          }
+          mixer.applyDelta(msg.patch);
         } else if (msg.type === 'ack') {
-          setPendingTracks(finishCommand(pendingCmdMap.current, msg, setCommandError, () => tr.requestSync()));
+          mixer.setPendingTracks(
+            finishCommand(pendingCmdMap.current, msg, mixer.setCommandError, () => tr.requestSync()),
+          );
         }
       },
       onMeterPacket: (samples) => {
@@ -466,7 +334,7 @@ export function App() {
           }
         }
       },
-      onRtt: (rtt) => setRttMs(rtt),
+      onRtt: (rtt) => useMixerStore.getState().setRttMs(rtt),
     });
     const store = new WmsdClientStore(tr);
     transportRef.current = tr;
@@ -475,7 +343,7 @@ export function App() {
 
     const meterMonitor = window.setInterval(() => {
       const elapsed = performance.now() - lastMeterAtRef.current;
-      setMeterStale(lastMeterAtRef.current > 0 && elapsed > 1200);
+      useMixerStore.getState().setMeterStale(lastMeterAtRef.current > 0 && elapsed > 1200);
     }, 1000);
 
     return () => {
@@ -520,20 +388,7 @@ export function App() {
         ? currentView.customLayerId
         : currentView.spillLayerId;
 
-  const setActiveLayerId = useCallback(
-    (id: string) => {
-      updateCurrentView((prev) => {
-        if (prev.bankMode === 'factory') {
-          return prev.factoryLayerId === id ? prev : { ...prev, factoryLayerId: id };
-        }
-        if (prev.bankMode === 'custom') {
-          return prev.customLayerId === id ? prev : { ...prev, customLayerId: id };
-        }
-        return prev.spillLayerId === id ? prev : { ...prev, spillLayerId: id };
-      });
-    },
-    [updateCurrentView],
-  );
+
 
   useEffect(() => {
     if (layers.length === 0) return;
@@ -554,46 +409,9 @@ export function App() {
   );
 
   const selectedKey = currentView.selectedKey;
-  const resolveSpillOwner = useCallback(
-    (candidateKey: string, fallbackOwner: string): string => {
-      const st = candidateKey ? stripsMap.get(candidateKey) : undefined;
-      if (st && (st.id.track_type === 12 || st.id.track_type === 1)) {
-        return candidateKey;
-      }
-      if (candidateKey) {
-        const dcaGroup = spillGroups.find(
-          (g) => g.owner.track_type === 12 && g.members.some((m) => trackKey(m) === candidateKey),
-        );
-        if (dcaGroup) return trackKey(dcaGroup.owner);
-        const busGroup = spillGroups.find(
-          (g) => g.owner.track_type === 1 && g.members.some((m) => trackKey(m) === candidateKey),
-        );
-        if (busGroup) return trackKey(busGroup.owner);
-      }
-      return fallbackOwner && stripsMap.has(fallbackOwner) ? fallbackOwner : '';
-    },
-    [stripsMap, spillGroups],
-  );
-
-  const setSelectedKey = useCallback(
-    (key: string) => {
-      updateCurrentView((prev) => {
-        const st = key ? stripsMap.get(key) : undefined;
-        const nextOwner =
-          prev.bankMode === 'spill' && st && (st.id.track_type === 12 || st.id.track_type === 1)
-            ? key
-            : prev.spillOwnerKey;
-        if (prev.selectedKey === key && prev.spillOwnerKey === nextOwner) return prev;
-        return {
-          ...prev,
-          selectedKey: key,
-          spillOwnerKey: nextOwner,
-          spillLayerId: nextOwner !== prev.spillOwnerKey ? 'spill-p0' : prev.spillLayerId,
-        };
-      });
-    },
-    [updateCurrentView, stripsMap],
-  );
+  const setSelectedKey = useCallback((key: string) => {
+    useUiStore.getState().setSelectedKey(key, useMixerStore.getState().stripsMap);
+  }, []);
 
   const handleSelectTrackId = useCallback(
     (track: TrackId) => {
@@ -602,53 +420,10 @@ export function App() {
     [setSelectedKey],
   );
 
-  const handleOpenChannel = useCallback(
-    (track: TrackId) => {
-      setSelectedKey(trackKey(track));
-      setChannelPluginTarget(null);
-      setActiveChannelPluginSlot(null);
-      setActivePage('channel');
-      setLayerDrawerOpen(false);
-    },
-    [setSelectedKey],
-  );
-
-  const handleOpenPlugin = useCallback(
-    (track: TrackId, slot: number) => {
-      setSelectedKey(trackKey(track));
-      setActivePage('channel');
-      setActiveChannelPluginSlot(slot);
-      setLayerDrawerOpen(false);
-      setChannelPluginTarget((prev) => ({
-        track,
-        slot,
-        seq: (prev?.seq ?? 0) + 1,
-      }));
-    },
-    [setSelectedKey],
-  );
-
-  const handleChangeBankMode = useCallback(
-    (bankMode: BankMode) => {
-      updateCurrentView((prev) => {
-        if (bankMode === 'spill') {
-          if (prev.bankMode === 'spill') {
-            return { ...prev, bankMode: prev.prevBankMode };
-          }
-          const ownerKey = resolveSpillOwner(prev.selectedKey, prev.spillOwnerKey);
-          return {
-            ...prev,
-            prevBankMode: prev.bankMode === 'custom' ? 'custom' : 'factory',
-            bankMode: 'spill',
-            spillOwnerKey: ownerKey,
-            spillLayerId: 'spill-p0',
-          };
-        }
-        return { ...prev, bankMode, prevBankMode: bankMode };
-      });
-    },
-    [updateCurrentView, resolveSpillOwner],
-  );
+  const handleChangeBankMode = useCallback((bankMode: BankMode) => {
+    const { stripsMap: strips, spillGroups: spills } = useMixerStore.getState();
+    useUiStore.getState().changeBankMode(bankMode, strips, spills);
+  }, []);
 
   useEffect(() => {
     if (selectedKey && stripsMap.has(selectedKey)) return;
@@ -668,15 +443,8 @@ export function App() {
 
   // If URL passed ?plugin=N without ?track=, jump into Channel plugin view once first selected strip arrives
   useEffect(() => {
-    if (pendingAutoPluginSlotRef.current !== null && selectedStrip) {
-      const slot = pendingAutoPluginSlotRef.current;
-      pendingAutoPluginSlotRef.current = null;
-      setActivePage('channel');
-      setChannelPluginTarget((prev) => ({
-        track: selectedStrip.id,
-        slot,
-        seq: (prev?.seq ?? 0) + 1,
-      }));
+    if (selectedStrip) {
+      useUiStore.getState().consumePendingAutoPluginSlot(selectedStrip.id);
     }
   }, [selectedStrip]);
 
@@ -761,22 +529,9 @@ export function App() {
     [mixBussFlips, defaultMixBussFlip],
   );
 
-  const toggleMixBussFlip = useCallback(
-    (stripKey: string) => {
-      setMixBussFlips((prev) => {
-        const st = stripsMap.get(stripKey);
-        const curEffective =
-          prev[stripKey] !== undefined
-            ? prev[stripKey]
-            : defaultMixBussFlip || st?.mix_buss_mode === true;
-        return {
-          ...prev,
-          [stripKey]: !curEffective,
-        };
-      });
-    },
-    [stripsMap, defaultMixBussFlip],
-  );
+  const toggleMixBussFlip = useCallback((stripKey: string) => {
+    useUiStore.getState().toggleMixBussFlip(stripKey, useMixerStore.getState().stripsMap);
+  }, []);
 
   // Overview 3-Bay + 8 Modes mutations (strictly web-local, persisted in URL route)
   const applyBayConfig = useCallback(
@@ -1030,187 +785,18 @@ export function App() {
   const handleOp = useCallback((op: MixerOp) => {
     const tr = transportRef.current;
     if (!tr) return;
+    const mixer = useMixerStore.getState();
     const cmdId = tr.sendCommand(op);
     if (cmdId === null) {
-      setCommandError('未连接调音台，操作未发送。');
+      mixer.setCommandError('未连接调音台，操作未发送。');
       return;
     }
-    pendingCmdMap.current.set(cmdId, 'track' in op ? trackKey(op.track) : '');
-
-    if ('track' in op && op.track) {
-      const tk = trackKey(op.track);
-      setPendingTracks((prev) => {
-        const next = new Set(prev);
-        next.add(tk);
-        return next;
-      });
+    const tk = 'track' in op && op.track ? trackKey(op.track) : '';
+    pendingCmdMap.current.set(cmdId, tk);
+    if (tk) {
+      mixer.addPendingTrack(tk);
     }
-
-    if (op.op === 'set_mute_group') {
-      setMuteGroups((prev) => {
-        const next = [...prev];
-        if (op.group >= 0 && op.group < 8) next[op.group] = op.muted;
-        return next;
-      });
-      return;
-    }
-    if (op.op === 'clear_all_solos') {
-      setStripsMap((prev) => {
-        const next = new Map(prev);
-        for (const [k, cur] of next.entries()) {
-          if (cur.solo) next.set(k, { ...cur, solo: false });
-        }
-        return next;
-      });
-      return;
-    }
-    if (op.op === 'set_talk') {
-      setGlobalControls((prev) => ({ ...prev, talk: op.active }));
-      return;
-    }
-    if (op.op === 'set_talk_preset') {
-      setGlobalControls((prev) => ({ ...prev, talk_preset: op.preset }));
-      return;
-    }
-    if (op.op === 'set_mute_all') {
-      setGlobalControls((prev) => ({ ...prev, mute_all: op.muted }));
-      return;
-    }
-    if (op.op === 'recall_scene') {
-      setScenes((prev) => ({ ...prev, current: op.index }));
-      return;
-    }
-    if (op.op === 'store_scene') {
-      return;
-    }
-    if (op.op === 'set_internal_route') {
-      const rk = routeKey(op.src, op.dst);
-      setRoutes((prev) => {
-        const filtered = prev.filter((r) => routeKey(r.src, r.dst) !== rk);
-        return op.assigned ? [...filtered, { src: op.src, dst: op.dst }] : filtered;
-      });
-      return;
-    }
-    if (op.op === 'apply_patch_changes') {
-      setPatchSnapshot((prev) => {
-        const eqEp = (a: typeof op.assign[number]['src'], b: typeof op.assign[number]['src']) =>
-          a.track_type === b.track_type &&
-          a.track_idx === b.track_idx &&
-          a.group === b.group &&
-          a.sec_type === b.sec_type &&
-          a.sec_idx === b.sec_idx &&
-          a.cid === b.cid &&
-          a.extra === b.extra;
-        const nextAssignments = prev.assignments.filter(
-          (a) => !op.unassign.some((rm) => eqEp(a.src, rm.src) && eqEp(a.dst, rm.dst)),
-        );
-        for (const add of op.assign) {
-          const idx = nextAssignments.findIndex(
-            (a) => eqEp(a.src, add.src) && eqEp(a.dst, add.dst),
-          );
-          if (idx >= 0) {
-            nextAssignments[idx] = add;
-          } else {
-            nextAssignments.push(add);
-          }
-        }
-        return { ...prev, assignments: nextAssignments };
-      });
-      return;
-    }
-
-    const tk = trackKey(op.track);
-    setStripsMap((prev) => {
-      const cur = prev.get(tk);
-      if (!cur) return prev;
-      const updated: StripState = { ...cur, input: cur.input ? { ...cur.input } : undefined };
-      switch (op.op) {
-        case 'set_fader':
-          updated.fader_db = op.db;
-          break;
-        case 'set_mute':
-          updated.mute = op.muted;
-          break;
-        case 'set_solo':
-          updated.solo = op.solo;
-          break;
-        case 'set_pan':
-          updated.pan = op.pan;
-          break;
-        case 'set_pan_width':
-          updated.pan_width = op.width;
-          break;
-        case 'set_pan_rotate':
-          updated.pan_rotate = op.rotate;
-          break;
-        case 'set_strip_name':
-          updated.name = op.name;
-          break;
-        case 'set_input_fader':
-          updated.input_fader_db = op.db;
-          break;
-        case 'set_matrix_input_bypass':
-        case 'set_matrix_input_gain': {
-          const list = [...(cur.matrix_inputs ?? [])];
-          const idx = list.findIndex((m) => m.slot === op.slot);
-          const base =
-            idx >= 0 ? { ...list[idx] } : { slot: op.slot, bypass: false, gain_db: -144.0 };
-          if (op.op === 'set_matrix_input_bypass') base.bypass = op.bypass;
-          else base.gain_db = op.db;
-          if (idx >= 0) list[idx] = base;
-          else list.push(base);
-          updated.matrix_inputs = list;
-          break;
-        }
-        case 'set_input_bank':
-          updated.input = { ...(updated.input ?? {}), bank: op.bank };
-          break;
-        case 'set_preamp_gain':
-          updated.input = {
-            ...(updated.input ?? {}),
-            ...(op.leg === 0 ? { preamp_gain_l: op.db } : { preamp_gain_r: op.db }),
-          };
-          break;
-        case 'set_phantom':
-          updated.input = {
-            ...(updated.input ?? {}),
-            ...(op.leg === 0 ? { phantom_l: op.enabled } : { phantom_r: op.enabled }),
-          };
-          break;
-        case 'set_polarity':
-          updated.input = {
-            ...(updated.input ?? {}),
-            ...(op.leg === 0 ? { polarity_l: op.inverted } : { polarity_r: op.inverted }),
-          };
-          break;
-        case 'set_trim':
-          updated.input = {
-            ...(updated.input ?? {}),
-            ...(op.leg === 0 ? { trim_l: op.db } : { trim_r: op.db }),
-          };
-          break;
-        case 'set_send_on':
-        case 'set_send_level':
-        case 'set_send_pan': {
-          const list = [...(cur.sends ?? [])];
-          const idx = list.findIndex((s) => s.aux_index === op.aux_index);
-          const base =
-            idx >= 0
-              ? { ...list[idx] }
-              : { aux_index: op.aux_index, on: false, level_db: -144.0, pan: 0.0 };
-          if (op.op === 'set_send_on') base.on = op.on;
-          else if (op.op === 'set_send_level') base.level_db = op.db;
-          else base.pan = op.pan;
-          if (idx >= 0) list[idx] = base;
-          else list.push(base);
-          updated.sends = list;
-          break;
-        }
-      }
-      const next = new Map(prev);
-      next.set(tk, updated);
-      return next;
-    });
+    mixer.applyOptimisticOp(op);
   }, []);
 
   const handleRequestPatchChange = useCallback(
@@ -1246,19 +832,7 @@ export function App() {
     [handleOp],
   );
 
-  const handleOpenPatchTab = useCallback((tab: PatchTabId) => {
-    setActivePatchTab(tab);
-    setActivePage('patch');
-  }, []);
 
-  const handlePatchDeviceSelectionChange = useCallback((top: number[], left: number[]) => {
-    setPatchTopDevs((prev) =>
-      prev.length === top.length && prev.every((v, i) => v === top[i]) ? prev : top,
-    );
-    setPatchLeftDevs((prev) =>
-      prev.length === left.length && prev.every((v, i) => v === left[i]) ? prev : left,
-    );
-  }, []);
 
   const stepSelectedStrip = (delta: -1 | 1) => {
     const navigable =
@@ -1295,11 +869,7 @@ export function App() {
     }
   };
 
-  // Status dot: green = normal (WT), yellow = fallback (WS), red = disconnected
-  const statusDotClass =
-    status === 'connected' ? (mode === 'webtransport' ? 'ok' : 'warn') : 'err';
-  const statusAriaLabel =
-    status === 'connected' ? (mode === 'webtransport' ? '连接正常' : '备用通道') : '已断开';
+
 
   const selectedBg = selectedStrip
     ? getLv1PaletteColor(selectedStrip.color_index)
@@ -1639,15 +1209,7 @@ export function App() {
           </div>
         </div>
 
-        <div className="lv1-clock-brand" aria-label={statusAriaLabel}>
-          <span className="lv1-clock">{clockText}</span>
-          <span className="lv1-clock-status">
-            <span className={`lv1-status-dot ${statusDotClass}`} />
-            <span className="lv1-clock-rtt">
-              {status === 'connected' && rttMs !== null ? `${Math.round(rttMs)}ms` : '--'}
-            </span>
-          </span>
-        </div>
+        <TopbarClock />
       </header>
 
       <main className="lv1-workspace">
@@ -1963,12 +1525,7 @@ export function App() {
         </div>
       )}
 
-      {commandError && (
-        <div className="lv1-command-error" role="alert">
-          <span>{commandError}</span>
-          <button type="button" onClick={() => setCommandError(null)}>关闭</button>
-        </div>
-      )}
+      <CommandErrorBanner />
       <HostDialogModal store={wmsdStore} />
       <PatchOverwriteModal
         request={pendingPatchOverwrite}
