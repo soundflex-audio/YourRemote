@@ -49,6 +49,7 @@ export interface UiStoreState {
   pendingAutoPluginSlot: number | null;
   portraitMode: 'vertical' | 'horizontal';
   layerDrawerOpen: boolean;
+  ctrlHeld: boolean;
 
   selectConsolePage: (page: ConsolePageId) => void;
   setActivePatchTab: (tab: PatchTabId) => void;
@@ -58,6 +59,7 @@ export interface UiStoreState {
   setActiveChannelPluginSlot: (slot: number | null) => void;
   setPortraitMode: (next: StateUpdate<'vertical' | 'horizontal'>) => void;
   setLayerDrawerOpen: (next: StateUpdate<boolean>) => void;
+  setCtrlHeld: (held: boolean) => void;
   updateCurrentView: (updater: (prev: MixerViewState) => MixerViewState) => void;
   setActiveLayerId: (id: string) => void;
   setSelectedKey: (key: string, stripsMap: ReadonlyMap<string, StripState>) => void;
@@ -194,6 +196,7 @@ function buildInitialUiData(route: ConsoleRouteState) {
     pendingAutoPluginSlot: route.pluginSlot !== null && !route.track ? route.pluginSlot : null,
     portraitMode: 'vertical' as const,
     layerDrawerOpen: false,
+    ctrlHeld: false,
   };
 }
 
@@ -247,6 +250,9 @@ export const useUiStore = create<UiStoreState>()((set) => ({
       const val = typeof next === 'function' ? next(prev.layerDrawerOpen) : next;
       return prev.layerDrawerOpen === val ? prev : { layerDrawerOpen: val };
     }),
+
+  setCtrlHeld: (ctrlHeld) =>
+    set((prev) => (prev.ctrlHeld === ctrlHeld ? prev : { ctrlHeld })),
 
   updateCurrentView: (updater) =>
     set((prev) => {

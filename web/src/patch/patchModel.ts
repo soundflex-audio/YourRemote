@@ -7,7 +7,7 @@ import {
   type PatchSnapshot,
   type StripState,
   type TrackId,
-} from '../types';
+} from '../types.ts';
 import type {
   PatchChangeRequest,
   PatchConflictItem,

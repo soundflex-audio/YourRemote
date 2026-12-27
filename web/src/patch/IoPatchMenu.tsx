@@ -9,6 +9,7 @@ import {
   type StripState,
   type TrackId,
 } from '../types';
+import { useUiStore } from '../stores/uiStore';
 import type { PatchChangeRequest, PatchTabId, PatchTapPoint } from './contract';
 import {
   PATCH_TAP_META,
@@ -875,7 +876,9 @@ export const IoPatchMenu: React.FC<IoPatchMenuProps> = (props) => {
       <DropdownMenu.Trigger
         asChild
         onPointerDown={(e) => {
-          nextOpenSingleLegRef.current = Boolean(e.ctrlKey || e.metaKey);
+          nextOpenSingleLegRef.current = Boolean(
+            e.ctrlKey || e.metaKey || useUiStore.getState().ctrlHeld,
+          );
         }}
       >
         {children}

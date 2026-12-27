@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
+import { useUiStore } from '../stores/uiStore';
 import { getSpriteDimsByUrl, rememberSpriteDims } from './zipStore';
 import {
   formatParamDisplay,
@@ -43,6 +44,8 @@ export interface GuiTreeBinding {
   scheduleReconcile?(names: string[]): void;
   isVisible?(name: string): boolean;
   isDisabled?(name: string): boolean;
+  /** Momentary Push-To-Talk button that latches ON when pressed while Ctrl is held. */
+  isPttLatch?(name: string): boolean;
   isParamDisabled?(paramName: string): boolean;
   getParamSubSeq?(paramName: string): number;
   getParamImageIdx?(paramName: string): number | undefined;
@@ -651,6 +654,31 @@ export const ToggleWidget: GuiWidgetComponent = ({
 }) => {
   const [hovered, setHovered] = useState(false);
   const [pressed, setPressed] = useState(false);
+  const pttPointerRef = useRef<number | null>(null);
+  const bindingRef = useRef(binding);
+  bindingRef.current = binding;
+  const isPttLatch = Boolean(binding.isPttLatch?.(bindKey));
+
+  useEffect(() => {
+    if (!isPttLatch) return;
+    const releaseIfArmed = () => {
+      if (pttPointerRef.current !== null) {
+        pttPointerRef.current = null;
+        setPressed(false);
+        bindingRef.current.setValue(bindKey, 0);
+      }
+    };
+    const onVisChange = () => {
+      if (document.hidden) releaseIfArmed();
+    };
+    window.addEventListener('blur', releaseIfArmed);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      window.removeEventListener('blur', releaseIfArmed);
+      document.removeEventListener('visibilitychange', onVisChange);
+      releaseIfArmed();
+    };
+  }, [isPttLatch, bindKey]);
   const val = binding.getValue(bindKey);
   const displayOnly = isDisplayOnlyController(controller);
 
@@ -906,23 +934,64 @@ export const ToggleWidget: GuiWidgetComponent = ({
   const dynamicBgColor = controller.controlColor ? binding.getControlColor?.(bindKey) : undefined;
   const dynamicTextColor = binding.getControlTextColor?.(bindKey);
 
+  const releasePtt = (pointerId: number) => {
+    if (pttPointerRef.current !== pointerId) return;
+    pttPointerRef.current = null;
+    setPressed(false);
+    binding.setValue(bindKey, 0);
+  };
+
   return (
     <div
       style={{
         ...baseControlStyle(controller.rect, controller.zIndex, !displayOnly, disabled),
         backgroundColor:
           dynamicBgColor ?? (controller.controlColor ? cssColor(controller.controlColor) : undefined),
+        ...(isPttLatch ? { touchAction: 'none', userSelect: 'none' as const } : {}),
       }}
+      onContextMenu={isPttLatch ? (e) => e.preventDefault() : undefined}
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => {
         setHovered(false);
+        if (!isPttLatch) setPressed(false);
+      }}
+      onPointerDown={(e) => {
+        if (disabled || displayOnly) return;
+        if (isPttLatch) {
+          if (e.pointerType === 'mouse' && e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setPressed(true);
+          const ctrlActive = e.ctrlKey || e.metaKey || useUiStore.getState().ctrlHeld;
+          if (val >= 0.5) {
+            pttPointerRef.current = null;
+            binding.setValue(bindKey, 0);
+          } else if (ctrlActive) {
+            pttPointerRef.current = null;
+            binding.setValue(bindKey, 1);
+          } else {
+            pttPointerRef.current = e.pointerId;
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+            binding.setValue(bindKey, 1);
+          }
+          return;
+        }
+        setPressed(true);
+      }}
+      onPointerUp={(e) => {
         setPressed(false);
+        if (isPttLatch) releasePtt(e.pointerId);
       }}
-      onPointerDown={() => {
-        if (!disabled && !displayOnly) setPressed(true);
+      onPointerCancel={(e) => {
+        setPressed(false);
+        if (isPttLatch) releasePtt(e.pointerId);
       }}
-      onPointerUp={() => setPressed(false)}
-      onClick={handleClick}
+      onLostPointerCapture={(e) => {
+        if (isPttLatch) releasePtt(e.pointerId);
+      }}
+      onClick={isPttLatch ? (e) => e.stopPropagation() : handleClick}
       onDoubleClick={(e) => {
         if (disabled || displayOnly) return;
         if (controller.classType !== 'CDoubleClickBypassToggle') return;

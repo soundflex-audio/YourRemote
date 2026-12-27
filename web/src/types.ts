@@ -235,10 +235,26 @@ export interface ScenesState {
   current?: number | null;
 }
 
+export type CueSourceCategory = 'inputs' | 'groups' | 'fx' | 'mon' | 'mains' | 'matrix';
+
+export interface CueSettingsState {
+  operation_mode: number;
+  solo_behavior: number;
+  source_inputs: number;
+  source_groups: number;
+  source_fx: number;
+  source_mon: number;
+  source_mains: number;
+  source_matrix: number;
+  source_alternate: number;
+  alternate_track?: TrackId | null;
+}
+
 export interface GlobalControlsState {
   talk: boolean;
   talk_preset?: number | null;
   mute_all: boolean;
+  cue?: CueSettingsState;
 }
 
 export type BankMode = 'factory' | 'custom' | 'spill';
@@ -272,7 +288,11 @@ export type MixerOp =
   | { op: 'set_internal_route'; src: TrackId; dst: TrackId; assigned: boolean }
   | { op: 'apply_patch_changes'; unassign: PatchAssignment[]; assign: PatchAssignment[] }
   | { op: 'set_matrix_input_bypass'; track: TrackId; slot: number; bypass: boolean }
-  | { op: 'set_matrix_input_gain'; track: TrackId; slot: number; db: number };
+  | { op: 'set_matrix_input_gain'; track: TrackId; slot: number; db: number }
+  | { op: 'set_cue_operation_mode'; mode: number }
+  | { op: 'set_cue_source_by_category'; category: CueSourceCategory; tap: number }
+  | { op: 'set_cue_alternate_source'; tap: number }
+  | { op: 'set_cue_alternate_track'; track: TrackId | null };
 
 export interface PluginPresetItem {
   section: string;

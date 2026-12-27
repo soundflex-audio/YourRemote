@@ -1,16 +1,18 @@
-import { clamp, clamp01, logToNorm, normToLog, linToNorm, normToLin, grDbToNorm } from '../../parameterMath';
+import { clamp, clamp01, logToNorm, normToLog, linToNorm, normToLin, grDbToNorm } from '../../parameterMath.ts';
 import {
   dbToNorm,
   formatLv1Db,
   formatTrimGainDb,
   meterDbToRatio,
   normToDb,
-} from '../../faderCurve';
+} from '../../faderCurve.ts';
 import type { GuiTreeBinding } from '../../guitree';
 import {
   routeKey,
   stripShortNumber,
   type AuxBusInfo,
+  type CueSettingsState,
+  type CueSourceCategory,
   type GlobalControlsState,
   type MeterExtReading,
   type MixerOp,
@@ -20,13 +22,155 @@ import {
   type TrackId,
   type WmsdAddr,
   type WmsdQueryItem,
-} from '../../types';
-import { EMPTY_PATCH_SNAPSHOT } from '../../patch/contract';
-import { formatInputShortLabel, formatSideChainLabel } from '../../patch/patchModel';
+} from '../../types.ts';
+import { EMPTY_PATCH_SNAPSHOT } from '../../patch/contract.ts';
+import { formatInputShortLabel, formatSideChainLabel } from '../../patch/patchModel.ts';
 import type { WmsdCachedValue, WmsdClientStore } from '../../wmsdClient';
-import { getDynEqWmsdItems, getRackSlotWmsdItems } from '../overview/modes';
+import { getDynEqWmsdItems, getRackSlotWmsdItems } from '../overview/modes.ts';
 
 const TAP_LABELS = ['INP', 'PRE', 'PST', 'PSP'] as const;
+
+export interface DirectWmsdControlSpec {
+  keys: readonly string[];
+  group: number;
+  secType: number;
+  secIdx: number;
+  cid: number;
+  kind: 'toggle' | 'radio' | 'momentary';
+  maxState?: number;
+  defaultValue?: number;
+  /** Restrict query/binding to specific track_types; omitted means all tracks. */
+  trackTypes?: readonly number[];
+  /** Trigger a delayed Talkback Aux routing refresh after write (e.g. TB All / Clear). */
+  refreshTalkbackAux?: boolean;
+}
+
+export interface TalkPressAction {
+  nextActive: boolean;
+  armPtt: boolean;
+}
+
+/**
+ * LV1 Talkback button press state machine:
+ * - While OFF without Ctrl: Push-To-Talk (active while held, turns off on release).
+ * - While OFF with Ctrl held: latches Talkback ON (stays on after release).
+ * - While ON: turns Talkback OFF immediately.
+ */
+export function resolveTalkPointerDown(isTalkOn: boolean, ctrlActive: boolean): TalkPressAction {
+  if (isTalkOn) return { nextActive: false, armPtt: false };
+  return { nextActive: true, armPtt: !ctrlActive };
+}
+
+/**
+ * Unified declarative table for EMO-Track controls that map 1:1 onto a single
+ * WMSD (group, sec_type, sec_idx, cid) address. A single declaration drives
+ * batch queries, gesture/reconcile address resolution, getValue, and setValue.
+ */
+export const DIRECT_WMSD_CONTROLS: readonly DirectWmsdControlSpec[] = [
+  {
+    keys: ['Input Main In', 'PARAM_IN_ON_OFF'],
+    group: 0,
+    secType: -1,
+    secIdx: -1,
+    cid: 17,
+    kind: 'toggle',
+    defaultValue: 1,
+  },
+  {
+    keys: ['EQ Link Mode', 'PARAM_EQFILTER_LINK_MODE'],
+    group: 3,
+    secType: 0,
+    secIdx: -1,
+    cid: 7,
+    kind: 'toggle',
+    defaultValue: 0,
+  },
+  {
+    keys: ['Cue Solo Behavior', 'PARAM_CUE_SOLO_BEHAVIOR'],
+    group: 12,
+    secType: -1,
+    secIdx: -1,
+    cid: 0,
+    kind: 'radio',
+    maxState: 1,
+    defaultValue: 0,
+    trackTypes: [7],
+  },
+  {
+    keys: ['Pre Post Fx', 'PARAM_PRE_POST_FX'],
+    group: 17,
+    secType: -1,
+    secIdx: -1,
+    cid: 2,
+    kind: 'toggle',
+    defaultValue: 0,
+    trackTypes: [1],
+  },
+  {
+    keys: ['TB All', 'PARAM_TB_ALL'],
+    group: 14,
+    secType: -1,
+    secIdx: -1,
+    cid: 2,
+    kind: 'momentary',
+    defaultValue: 0,
+    trackTypes: [8],
+    refreshTalkbackAux: true,
+  },
+  {
+    keys: ['TB Save', 'PARAM_TB_SAVE'],
+    group: 14,
+    secType: -1,
+    secIdx: -1,
+    cid: 3,
+    kind: 'momentary',
+    defaultValue: 0,
+    trackTypes: [8],
+  },
+  {
+    keys: ['TB Clear', 'PARAM_TB_CLEAR'],
+    group: 14,
+    secType: -1,
+    secIdx: -1,
+    cid: 4,
+    kind: 'momentary',
+    defaultValue: 0,
+    trackTypes: [8],
+    refreshTalkbackAux: true,
+  },
+];
+
+const DIRECT_WMSD_BY_KEY = new Map<string, DirectWmsdControlSpec>();
+for (const spec of DIRECT_WMSD_CONTROLS) {
+  for (const k of spec.keys) {
+    DIRECT_WMSD_BY_KEY.set(k, spec);
+  }
+}
+
+interface CueSourceBindingSpec {
+  keys: readonly string[];
+  category: CueSourceCategory;
+  field: keyof Pick<
+    CueSettingsState,
+    'source_inputs' | 'source_groups' | 'source_fx' | 'source_mon' | 'source_mains' | 'source_matrix'
+  >;
+}
+
+const CUE_SOURCE_SPECS: readonly CueSourceBindingSpec[] = [
+  { keys: ['Cue Source Inputs', 'PARAM_CUE_SOURCE_INPUT_CHANNELS'], category: 'inputs', field: 'source_inputs' },
+  { keys: ['Cue Source Groups', 'PARAM_CUE_SOURCE_GROUPS'], category: 'groups', field: 'source_groups' },
+  { keys: ['Cue Source Aux 1', 'PARAM_CUE_SOURCE_AUX_1'], category: 'fx', field: 'source_fx' },
+  { keys: ['Cue Source Aux 9', 'PARAM_CUE_SOURCE_AUX_9'], category: 'mon', field: 'source_mon' },
+  { keys: ['Cue Source Main', 'PARAM_CUE_SOURCE_MAINS'], category: 'mains', field: 'source_mains' },
+  { keys: ['Cue Source Matrix', 'PARAM_CUE_SOURCE_MATRIX'], category: 'matrix', field: 'source_matrix' },
+];
+
+const CUE_SOURCE_BY_KEY = new Map<string, CueSourceBindingSpec>();
+for (const spec of CUE_SOURCE_SPECS) {
+  for (const k of spec.keys) {
+    CUE_SOURCE_BY_KEY.set(k, spec);
+  }
+}
 const EQ_TYPE_LABELS = ['Bell', 'LoShlf', 'HiShlf', 'HPF'] as const;
 const COMP_KNEE_LABELS = ['Soft', 'Normal', 'Hard'] as const;
 
@@ -149,6 +293,27 @@ export function buildChannelWmsdQueryItems(
       { tt, track: tr, group: 14, sec_type: -1, sec_idx: -1, cid: 0, mode: 0 },
       { tt, track: tr, group: 14, sec_type: -1, sec_idx: -1, cid: 1, mode: 0 },
     );
+  }
+
+  // Append all track-applicable declarative direct WMSD controls (deduped)
+  const seenKey = new Set(
+    items.map((it) => `${it.group}:${it.sec_type}:${it.sec_idx}:${it.cid}`),
+  );
+  for (const spec of DIRECT_WMSD_CONTROLS) {
+    if (spec.kind === 'momentary') continue;
+    if (spec.trackTypes && !spec.trackTypes.includes(tt)) continue;
+    const sig = `${spec.group}:${spec.secType}:${spec.secIdx}:${spec.cid}`;
+    if (seenKey.has(sig)) continue;
+    seenKey.add(sig);
+    items.push({
+      tt,
+      track: tr,
+      group: spec.group,
+      sec_type: spec.secType,
+      sec_idx: spec.secIdx,
+      cid: spec.cid,
+      mode: 0,
+    });
   }
 
   return items;
@@ -320,7 +485,49 @@ export function createChannelGuiTreeBinding(
     return formatFromNorm(readStateNorm(group, secType, cid, fallbackNorm));
   };
 
+  const scheduleTalkbackAuxRefresh = (): void => {
+    if (!wmsdStore || tt !== 8 || eligibleAuxBuses.length === 0) return;
+    const refreshItems: WmsdQueryItem[] = eligibleAuxBuses.map((bus) => ({
+      tt: 8,
+      track: tr,
+      group: 5,
+      sec_type: bus.aux_index,
+      sec_idx: -1,
+      cid: 0,
+      mode: 0,
+    }));
+    window.setTimeout(() => {
+      if (wmsdStore.isConnected() && refreshItems.length > 0) {
+        void wmsdStore.batchGet(refreshItems).catch(() => {});
+      }
+    }, 120);
+  };
+
+  // Eligible tracks for Cue Alternate input menu (all audio channels & buses except Cue/Talkback/Link)
+  const alternateTrackOptions: StripState[] =
+    tt === 7
+      ? allStrips.filter((s) => s.id.track_type !== 7 && s.id.track_type !== 8 && s.id.track_type !== 12)
+      : [];
+
+  const resolveDirectSpec = (key: string): DirectWmsdControlSpec | undefined => {
+    const spec = DIRECT_WMSD_BY_KEY.get(key);
+    if (!spec) return undefined;
+    if (spec.trackTypes && !spec.trackTypes.includes(tt)) return undefined;
+    return spec;
+  };
+
   const resolveWmsdAddr = (key: string): WmsdAddr | null => {
+    const direct = resolveDirectSpec(key);
+    if (direct) {
+      return {
+        tt,
+        track: tr,
+        group: direct.group,
+        sec_type: direct.secType,
+        sec_idx: direct.secIdx,
+        cid: direct.cid,
+      };
+    }
     const eq = parseEqKey(key);
     if (eq) {
       const cid =
@@ -399,12 +606,7 @@ export function createChannelGuiTreeBinding(
       case 'DYN Gain':
       case 'PARAM_DYN_MASTER_MAKEUP':
         return { tt, track: tr, group: 2, sec_type: 0, sec_idx: -1, cid: 10 };
-      case 'EQ Link Mode':
-      case 'PARAM_EQFILTER_LINK_MODE':
-        return { tt, track: tr, group: 3, sec_type: 0, sec_idx: -1, cid: 7 };
-      case 'Input Main In':
-      case 'PARAM_IN_ON_OFF':
-        return { tt, track: tr, group: 0, sec_type: -1, sec_idx: -1, cid: 17 };
+
       case 'IN Delay L':
       case 'PARAM_INPUT_DELAY_ONOFF_L':
         return { tt, track: tr, group: 0, sec_type: -1, sec_idx: 0, cid: 9 };
@@ -730,10 +932,26 @@ export function createChannelGuiTreeBinding(
       case 'PARAM_DYN_MASTER_MAKEUP':
         return readStateNorm(2, 0, 10, 0.5);
 
-      // EQ Link Mode
-      case 'EQ Link Mode':
-      case 'PARAM_EQFILTER_LINK_MODE':
-        return readBool(readWmsd(3, 0, 7)) ? 1 : 0;
+      // Cue Settings (WSMixerParam 4014/4018 + per-category group=12 cid=1)
+      case 'Cue Operation Mode':
+      case 'PARAM_CUE_OPERATION_MODE':
+        return globalControls?.cue?.operation_mode ? 1 : 0;
+      case 'Cue Source Alternate':
+      case 'PARAM_CUE_SOURCE_ALTERNATE':
+        return clamp(globalControls?.cue?.source_alternate ?? 0, 0, 3) / 3;
+      case 'Input Alternate':
+      case 'PARAM_CUE_ALTERNATE_TRACK': {
+        const alt = globalControls?.cue?.alternate_track;
+        if (!alt || alternateTrackOptions.length === 0) return 0;
+        const idx = alternateTrackOptions.findIndex(
+          (s) => s.id.track_type === alt.track_type && s.id.index === alt.index,
+        );
+        return idx >= 0 ? (idx + 1) / alternateTrackOptions.length : 0;
+      }
+      // Bus mono/stereo format indicator
+      case 'Channel Format':
+      case 'Channel Config':
+        return strip.channels >= 2 ? 1 : 0;
 
       // Output Section
       case 'Output Fader':
@@ -756,11 +974,7 @@ export function createChannelGuiTreeBinding(
       case 'PARAM_OUTPUT_BALANCE':
       case 'PARAM_OUTPUT_ROTATE':
         return linToNorm(strip.pan, -1, 1);
-      case 'Input Main In':
-      case 'PARAM_IN_ON_OFF': {
-        const entry = readWmsd(0, -1, 17);
-        return entry?.ok ? (readBool(entry) ? 1 : 0) : 1;
-      }
+
       case 'TB Presets':
       case 'PARAM_TB_PRESET': {
         const live = readWmsd(14, -1, 1);
@@ -780,8 +994,29 @@ export function createChannelGuiTreeBinding(
         return active ? 1 : 0;
       }
 
-      default:
+      default: {
+        const cueSrc = CUE_SOURCE_BY_KEY.get(key);
+        if (cueSrc) {
+          const tap = globalControls?.cue?.[cueSrc.field] ?? 0;
+          return clamp(tap, 0, 3) / 3;
+        }
+        const direct = resolveDirectSpec(key);
+        if (direct) {
+          if (direct.kind === 'momentary') return 0;
+          const entry = readWmsd(direct.group, direct.secType, direct.cid, direct.secIdx);
+          if (direct.kind === 'radio') {
+            const maxS = Math.max(1, direct.maxState ?? 1);
+            const fallback =
+              direct.group === 12 && direct.cid === 0
+                ? (globalControls?.cue?.solo_behavior ?? direct.defaultValue ?? 0)
+                : (direct.defaultValue ?? 0);
+            const raw = entry?.ok ? Math.round(readNum(entry, fallback)) : fallback;
+            return clamp(raw, 0, maxS) / maxS;
+          }
+          return entry?.ok ? (readBool(entry) ? 1 : 0) : (direct.defaultValue ?? 0);
+        }
         return 0;
+      }
     }
   };
 
@@ -1009,6 +1244,15 @@ export function createChannelGuiTreeBinding(
         const name = routeTargets.mains.find((m) => m.id.track_type === 5)?.name;
         return name || 'Mono';
       }
+      case 'Input Alternate':
+      case 'PARAM_CUE_ALTERNATE_TRACK': {
+        const alt = globalControls?.cue?.alternate_track;
+        if (!alt) return 'None';
+        const match = allStrips.find(
+          (s) => s.id.track_type === alt.track_type && s.id.index === alt.index,
+        );
+        return match?.name || `Ch ${alt.index + 1}`;
+      }
       default: {
         const mGrp = key.match(/^(?:Output|TB) Group (\d+)$/);
         if (mGrp) {
@@ -1222,11 +1466,6 @@ export function createChannelGuiTreeBinding(
       case 'PARAM_INPUT_DELAY_TIME_R':
         writeWmsd(0, -1, 10, Math.round(normToLin(norm, 0, 100) * 10) / 10, 3, 1);
         return;
-      case 'Input Main In':
-      case 'PARAM_IN_ON_OFF':
-        writeWmsd(0, -1, 17, norm >= 0.5 ? 1 : 0, 0);
-        return;
-
       // Filter Section (native mode=0 Absolute state)
       case 'HP Bypass':
       case 'PARAM_FILTER_HP_BYPASS_L':
@@ -1316,10 +1555,7 @@ export function createChannelGuiTreeBinding(
         return;
 
       // EQ Link Mode
-      case 'EQ Link Mode':
-      case 'PARAM_EQFILTER_LINK_MODE':
-        writeWmsd(3, 0, 7, norm >= 0.5 ? 1 : 0, 0);
-        return;
+
 
       // Output Section
       case 'Output Fader':
@@ -1336,32 +1572,24 @@ export function createChannelGuiTreeBinding(
       case 'PARAM_OUTPUT_MAIN_SOLO_GUI':
         onOp({ op: 'set_solo', track: strip.id, solo: !strip.solo });
         return;
+      case 'Cue Operation Mode':
+      case 'PARAM_CUE_OPERATION_MODE':
+        onOp({ op: 'set_cue_operation_mode', mode: norm >= 0.5 ? 1 : 0 });
+        return;
+      case 'Cue Source Alternate':
+      case 'PARAM_CUE_SOURCE_ALTERNATE':
+        onOp({ op: 'set_cue_alternate_source', tap: clamp(Math.round(norm * 3), 0, 3) });
+        return;
       case 'TB Presets':
       case 'PARAM_TB_PRESET': {
         const nextPreset = clamp(Math.round(norm * 7), 0, 7);
         onOp({ op: 'set_talk_preset', preset: nextPreset });
-        if (wmsdStore) {
-          const refreshItems: WmsdQueryItem[] = eligibleAuxBuses.map((bus) => ({
-            tt: 8,
-            track: tr,
-            group: 5,
-            sec_type: bus.aux_index,
-            sec_idx: -1,
-            cid: 0,
-            mode: 0,
-          }));
-          window.setTimeout(() => {
-            if (wmsdStore.isConnected() && refreshItems.length > 0) {
-              void wmsdStore.batchGet(refreshItems).catch(() => {});
-            }
-          }, 120);
-        }
+        scheduleTalkbackAuxRefresh();
         return;
       }
       case 'TB Talk':
       case 'PARAM_TB_TALK': {
-        const curTalk = globalControls?.talk ?? readBool(readWmsd(14, -1, 0));
-        onOp({ op: 'set_talk', active: !curTalk });
+        onOp({ op: 'set_talk', active: norm >= 0.5 });
         return;
       }
       case 'Pan':
@@ -1370,8 +1598,35 @@ export function createChannelGuiTreeBinding(
       case 'PARAM_OUTPUT_ROTATE':
         onOp({ op: 'set_pan', track: strip.id, pan: Math.round(normToLin(norm, -1, 1) * 100) / 100 });
         return;
-      default:
+      default: {
+        const cueSrc = CUE_SOURCE_BY_KEY.get(key);
+        if (cueSrc) {
+          onOp({
+            op: 'set_cue_source_by_category',
+            category: cueSrc.category,
+            tap: clamp(Math.round(norm * 3), 0, 3),
+          });
+          return;
+        }
+        const direct = resolveDirectSpec(key);
+        if (direct) {
+          if (direct.kind === 'momentary') {
+            writeWmsd(direct.group, direct.secType, direct.cid, 1, 0, direct.secIdx);
+            if (direct.refreshTalkbackAux) {
+              scheduleTalkbackAuxRefresh();
+            }
+            return;
+          }
+          if (direct.kind === 'radio') {
+            const maxS = Math.max(1, direct.maxState ?? 1);
+            const nextState = clamp(Math.round(norm * maxS), 0, maxS);
+            writeWmsd(direct.group, direct.secType, direct.cid, nextState, 0, direct.secIdx);
+            return;
+          }
+          writeWmsd(direct.group, direct.secType, direct.cid, norm >= 0.5 ? 1 : 0, 0, direct.secIdx);
+        }
         return;
+      }
     }
   };
 
@@ -1413,6 +1668,10 @@ export function createChannelGuiTreeBinding(
       return addr ? wmsdStore.getDisplayFormat(addr) : undefined;
     },
 
+    isPttLatch(key: string): boolean {
+      return key === 'TB Talk' || key === 'PARAM_TB_TALK';
+    },
+
     isVisible(key: string): boolean {
       const batch = parseBatchKey(key);
       if (batch) {
@@ -1450,6 +1709,15 @@ export function createChannelGuiTreeBinding(
 
       // Hide Solo text button so Cue headphone button (same rect) renders cleanly as in LV1 default
       if (key === 'Output Main Solo GUI' || key === 'PARAM_OUTPUT_MAIN_SOLO_GUI') {
+        return false;
+      }
+
+      // Hide desktop-only inline list remove / NX overlay controls (patch managed via IoPatchMenu & Patch page)
+      if (
+        key === 'Input List Remove' ||
+        key === 'Input List MTX DCA' ||
+        key === 'Disable NX Overlay'
+      ) {
         return false;
       }
 
@@ -1510,7 +1778,18 @@ export function createChannelGuiTreeBinding(
       ) {
         return !hasPreampR;
       }
+      // Bus mono/stereo format buttons reflect live track width as read-only indicators
+      if (key === 'Channel Format' || key === 'Channel Config') {
+        return true;
+      }
       return false;
+    },
+
+    getMenuItems(key: string): string[] {
+      if (key === 'Input Alternate' || key === 'PARAM_CUE_ALTERNATE_TRACK') {
+        return ['None', ...alternateTrackOptions.map((s) => s.name || `Ch ${s.id.index + 1}`)];
+      }
+      return [];
     },
 
     getMeter(key: string): number {
@@ -1518,8 +1797,14 @@ export function createChannelGuiTreeBinding(
       switch (key) {
         case 'Input VU Mono':
         case 'Input VU Left':
+        case 'Input VU Mono Long':
+        case 'Input VU Left Long':
+        case 'MTX VU Mono':
+        case 'MTX VU Left':
           return meterDbToRatio(meterSnap.inL);
         case 'Input VU Right':
+        case 'Input VU Right Long':
+        case 'MTX VU Right':
           return meterDbToRatio(meterSnap.inR);
         case 'Output Main VU Mono':
         case 'Output Main VU Left':
@@ -1544,6 +1829,20 @@ export function createChannelGuiTreeBinding(
         const nextName = String((payload as { text?: unknown }).text ?? '').trim();
         if (nextName && nextName !== strip.name) {
           onOp({ op: 'set_strip_name', track: strip.id, name: nextName });
+        }
+        return;
+      }
+      if (
+        (key === 'Input Alternate' || key === 'PARAM_CUE_ALTERNATE_TRACK') &&
+        payload &&
+        typeof payload === 'object' &&
+        'index' in payload
+      ) {
+        const idx = Number((payload as { index?: unknown }).index);
+        if (idx === 0) {
+          onOp({ op: 'set_cue_alternate_track', track: null });
+        } else if (Number.isInteger(idx) && idx >= 1 && idx <= alternateTrackOptions.length) {
+          onOp({ op: 'set_cue_alternate_track', track: alternateTrackOptions[idx - 1].id });
         }
       }
     },

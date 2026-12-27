@@ -253,6 +253,56 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
       if (op.op === 'set_mute_all') {
         return { globalControls: { ...prev.globalControls, mute_all: op.muted } };
       }
+      if (
+        op.op === 'set_cue_operation_mode' ||
+        op.op === 'set_cue_source_by_category' ||
+        op.op === 'set_cue_alternate_source' ||
+        op.op === 'set_cue_alternate_track'
+      ) {
+        const curCue = prev.globalControls.cue ?? {
+          operation_mode: 0,
+          solo_behavior: 0,
+          source_inputs: 0,
+          source_groups: 0,
+          source_fx: 0,
+          source_mon: 0,
+          source_mains: 0,
+          source_matrix: 0,
+          source_alternate: 0,
+          alternate_track: null,
+        };
+        const nextCue = { ...curCue };
+        if (op.op === 'set_cue_operation_mode') {
+          nextCue.operation_mode = op.mode ? 1 : 0;
+        } else if (op.op === 'set_cue_alternate_source') {
+          nextCue.source_alternate = Math.max(0, Math.min(3, Math.round(op.tap)));
+        } else if (op.op === 'set_cue_alternate_track') {
+          nextCue.alternate_track = op.track;
+        } else {
+          const t = Math.max(0, Math.min(3, Math.round(op.tap)));
+          switch (op.category) {
+            case 'inputs':
+              nextCue.source_inputs = t;
+              break;
+            case 'groups':
+              nextCue.source_groups = t;
+              break;
+            case 'fx':
+              nextCue.source_fx = t;
+              break;
+            case 'mon':
+              nextCue.source_mon = t;
+              break;
+            case 'mains':
+              nextCue.source_mains = t;
+              break;
+            case 'matrix':
+              nextCue.source_matrix = t;
+              break;
+          }
+        }
+        return { globalControls: { ...prev.globalControls, cue: nextCue } };
+      }
       if (op.op === 'recall_scene') {
         return { scenes: { ...prev.scenes, current: op.index } };
       }

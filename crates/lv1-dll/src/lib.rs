@@ -392,10 +392,6 @@ pub extern "C" fn WMSD_MixerParamWasChanged(
 ) -> isize {
     guard_ffi("WMSD_MixerParamWasChanged", || {
         let rt = runtime();
-        // Drive pending LV1 host API calls (initial strip sync, browser write commands, meter registrations)
-        // strictly on LV1's own driver callback thread with re-entrancy protection.
-        rt.bridge.on_driver_tick();
-
         let mut param_id = None;
         let pm = b as *const u8;
         if b != 0 && win_safe::is_readable(pm, 0x40) {
@@ -406,8 +402,16 @@ pub extern "C" fn WMSD_MixerParamWasChanged(
                 1 => rt.bridge.on_cur_scene_param(pm),
                 0 | 0xbbe => rt.bridge.mark_scenes_dirty(),
                 0x2329 | 0x232b => rt.bridge.mark_patch_dirty(true),
+                4014 | 4018 => rt.bridge.on_cue_param_changed(id, pm),
                 _ => {}
             }
+        }
+        // Only drain host write/query queues on LV1's periodic heartbeat/meter timer
+        // callbacks (0x1b93 / 0x1b7a). Other param notifications fire synchronously on
+        // the track/job worker thread that changed the param, where re-entering
+        // SetMixerParam/SetMixerControl can deadlock that worker.
+        if matches!(param_id, Some(0x1b93 | 0x1b7a)) {
+            rt.bridge.on_driver_tick();
         }
         let total = rt.probe.record_param_changed(param_id);
         if total <= 5 || total % 5000 == 0 {

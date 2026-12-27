@@ -186,6 +186,67 @@ pub struct ScenesState {
     pub current: Option<u16>,
 }
 
+/// Track category for Cue source tap-point selection (`group=12, cid=1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CueSourceCategory {
+    Inputs,
+    Groups,
+    Fx,
+    Mon,
+    Mains,
+    Matrix,
+}
+
+impl CueSourceCategory {
+    /// LV1 `track_type` values belonging to this Cue source category.
+    pub const fn track_types(self) -> &'static [u8] {
+        match self {
+            Self::Inputs => &[0],
+            Self::Groups => &[1],
+            Self::Fx => &[2],
+            Self::Mon => &[25],
+            Self::Mains => &[3, 5, 4],
+            Self::Matrix => &[6],
+        }
+    }
+}
+
+/// Global Cue settings synchronized from LV1 (`WSMixerParam 4014/4018` and `group=12`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CueSettingsState {
+    /// `0` = Solo, `1` = Cue (`WSMixerParam 4014`).
+    #[serde(default)]
+    pub operation_mode: u8,
+    /// Cue Solo Behavior (`tt=7, track=0, group=12, cid=0`).
+    #[serde(default)]
+    pub solo_behavior: u8,
+    /// Cue source tap (`0`=INP, `1`=PRE, `2`=PST, `3`=PSP) for Input channels (`tt=0`).
+    #[serde(default)]
+    pub source_inputs: u8,
+    /// Cue source tap for Groups (`tt=1`).
+    #[serde(default)]
+    pub source_groups: u8,
+    /// Cue source tap for FX Aux buses (`tt=2`).
+    #[serde(default)]
+    pub source_fx: u8,
+    /// Cue source tap for Monitor Aux buses (`tt=25`).
+    #[serde(default)]
+    pub source_mon: u8,
+    /// Cue source tap for Main buses (`tt=3/4/5`).
+    #[serde(default)]
+    pub source_mains: u8,
+    /// Cue source tap for Matrix buses (`tt=6`).
+    #[serde(default)]
+    pub source_matrix: u8,
+    /// Cue source tap for Alternate source (`WSMixerParam 4018`).
+    #[serde(default)]
+    pub source_alternate: u8,
+    /// Alternate Cue source track (`WSMixerParam 4018`, `None` when unassigned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_track: Option<TrackId>,
+}
+
 /// Global console controls synchronized over pure WMSD v6.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalControlsState {
@@ -198,6 +259,9 @@ pub struct GlobalControlsState {
     /// Global Mute All Outputs (`tt=16, track=1, group=7, cid=11`).
     #[serde(default)]
     pub mute_all: bool,
+    /// Global Cue Settings (Operation Mode, Solo Behavior, per-category Cue sources, Alternate).
+    #[serde(default)]
+    pub cue: CueSettingsState,
 }
 
 /// Default LV1 32-color palette index per track type when color read is unavailable.
@@ -487,6 +551,10 @@ pub enum MixerOp {
     },
     SetMatrixInputBypass { track: TrackId, slot: u8, bypass: bool },
     SetMatrixInputGain { track: TrackId, slot: u8, db: f32 },
+    SetCueOperationMode { mode: u8 },
+    SetCueSourceByCategory { category: CueSourceCategory, tap: u8 },
+    SetCueAlternateSource { tap: u8 },
+    SetCueAlternateTrack { track: Option<TrackId> },
 }
 
 impl MixerOp {
@@ -518,7 +586,11 @@ impl MixerOp {
             | MixerOp::RecallScene { .. }
             | MixerOp::StoreScene
             | MixerOp::SetInternalRoute { .. }
-            | MixerOp::ApplyPatchChanges { .. } => None,
+            | MixerOp::ApplyPatchChanges { .. }
+            | MixerOp::SetCueOperationMode { .. }
+            | MixerOp::SetCueSourceByCategory { .. }
+            | MixerOp::SetCueAlternateSource { .. }
+            | MixerOp::SetCueAlternateTrack { .. } => None,
         }
     }
 }
@@ -805,6 +877,8 @@ pub fn is_wmsd_write_allowed(addr: &WmsdAddr) -> bool {
         5 => addr.sec_type >= 0,
         // Group 13: Matrix 12-input mixer
         13 => addr.sec_type == -1 || (0..12).contains(&addr.sec_type),
+        // Group 17: Pre/Post FX toggle on Group buses (cid=2)
+        17 => addr.sec_type == -1 && addr.sec_idx == -1 && addr.cid == 2,
         // Explicitly reject layout/window groups (6, 9, 19) and all unknown/read-only groups
         _ => false,
     }
@@ -1897,6 +1971,13 @@ impl MixerStore {
         ))
     }
 
+    pub fn global_controls(&self) -> GlobalControlsState {
+        self.inner
+            .read()
+            .map(|g| g.global.clone())
+            .unwrap_or_default()
+    }
+
     pub fn update_global<F>(&self, f: F) -> Option<(u64, GlobalControlsState)>
     where
         F: FnOnce(&mut GlobalControlsState) -> bool,
@@ -2033,6 +2114,54 @@ impl MixerStore {
             }
             &MixerOp::SetMuteAll { muted } => {
                 g.global.mute_all = muted;
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::GlobalUpdated {
+                        global: g.global.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetCueOperationMode { mode } => {
+                g.global.cue.operation_mode = if mode != 0 { 1 } else { 0 };
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::GlobalUpdated {
+                        global: g.global.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetCueSourceByCategory { category, tap } => {
+                let clamped = tap.min(3);
+                match category {
+                    CueSourceCategory::Inputs => g.global.cue.source_inputs = clamped,
+                    CueSourceCategory::Groups => g.global.cue.source_groups = clamped,
+                    CueSourceCategory::Fx => g.global.cue.source_fx = clamped,
+                    CueSourceCategory::Mon => g.global.cue.source_mon = clamped,
+                    CueSourceCategory::Mains => g.global.cue.source_mains = clamped,
+                    CueSourceCategory::Matrix => g.global.cue.source_matrix = clamped,
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::GlobalUpdated {
+                        global: g.global.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetCueAlternateSource { tap } => {
+                g.global.cue.source_alternate = tap.min(3);
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::GlobalUpdated {
+                        global: g.global.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetCueAlternateTrack { track } => {
+                g.global.cue.alternate_track = track;
                 g.rev += 1;
                 return Ok((
                     g.rev,
@@ -2267,7 +2396,11 @@ impl MixerStore {
             | MixerOp::RecallScene { .. }
             | MixerOp::StoreScene
             | MixerOp::SetInternalRoute { .. }
-            | MixerOp::ApplyPatchChanges { .. } => unreachable!(),
+            | MixerOp::ApplyPatchChanges { .. }
+            | MixerOp::SetCueOperationMode { .. }
+            | MixerOp::SetCueSourceByCategory { .. }
+            | MixerOp::SetCueAlternateSource { .. }
+            | MixerOp::SetCueAlternateTrack { .. } => unreachable!(),
         }
         let updated = strip.clone();
         g.rev += 1;
@@ -2700,6 +2833,8 @@ impl MixerStore {
             } else if addr.cid == 1 {
                 g.global.talk_preset = Some((next_val.round().clamp(0.0, 7.0)) as u8);
             }
+        } else if addr.tt == 7 && addr.track == 0 && addr.group == 12 && addr.sec_type == -1 && addr.cid == 0 {
+            g.global.cue.solo_behavior = next_val.round().clamp(0.0, 3.0) as u8;
         } else if let Some(strip) = g.strips.get_mut(&id) {
             match (addr.group, addr.sec_type, addr.sec_idx, addr.cid) {
                 (8, -1, -1, -1) if !next_text.is_empty() => strip.name = next_text.clone(),
@@ -2985,6 +3120,8 @@ mod tests {
         assert!(is_wmsd_write_allowed(&mk(13, 0, -1, 2))); // Matrix Input
         assert!(is_wmsd_write_allowed(&mk(14, -1, -1, 0))); // Talkback
         assert!(is_wmsd_write_allowed(&mk(15, -1, -1, 0))); // ExtInsert
+        assert!(is_wmsd_write_allowed(&mk(17, -1, -1, 2))); // Group Pre/Post FX
+        assert!(!is_wmsd_write_allowed(&mk(17, -1, -1, 0))); // Other group 17 cids blocked
         assert!(is_wmsd_write_allowed(&mk(21, -1, -1, 0))); // 31-band GEQ
     }
 

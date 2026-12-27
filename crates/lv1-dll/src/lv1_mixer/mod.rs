@@ -221,6 +221,7 @@ struct BridgeQueues {
     plugin_scan_due: Instant,
     scenes_dirty: bool,
     spill_dirty: bool,
+    spill_dirty_delay: u8,
     patch_dirty: bool,
     patch_devices_dirty: bool,
     custom_dirty_mask: u8,
@@ -288,6 +289,7 @@ impl Lv1Bridge {
                 plugin_scan_due: Instant::now(),
                 scenes_dirty: false,
                 spill_dirty: false,
+                spill_dirty_delay: 0,
                 patch_dirty: false,
                 patch_devices_dirty: false,
                 custom_dirty_mask: 0,
@@ -453,6 +455,7 @@ impl Lv1Bridge {
             q.sends_sync_queue.clear();
             q.scenes_dirty = false;
             q.spill_dirty = false;
+            q.spill_dirty_delay = 0;
             q.patch_dirty = false;
             q.patch_devices_dirty = false;
             q.plugin_scan_dirty = false;
@@ -621,6 +624,48 @@ impl Lv1Bridge {
             q.scenes_dirty = true;
         }
         self.mark_plugin_scan_dirty(Duration::from_millis(350));
+    }
+
+    /// Live-sync Cue Operation Mode (4014) and Cue Alternate (4018) notifications
+    /// broadcast by LV1 when changed on the console or after a write completes.
+    pub fn on_cue_param_changed(&self, param_id: u32, pm: *const u8) {
+        if pm.is_null() || !win_safe::is_readable(pm, 0x40) {
+            return;
+        }
+        let updated = match param_id {
+            4014 => {
+                let raw = unsafe { std::ptr::read_unaligned(pm.add(0x2c) as *const i32) };
+                let mode = if raw != 0 { 1 } else { 0 };
+                self.store.update_global(|g| {
+                    if g.cue.operation_mode == mode {
+                        false
+                    } else {
+                        g.cue.operation_mode = mode;
+                        true
+                    }
+                })
+            }
+            4018 => {
+                let mut slice = [0u8; 0x40];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(pm, slice.as_mut_ptr(), 0x40);
+                }
+                let (tap, track) = protocol::decode_cue_alternate_buf(&slice);
+                self.store.update_global(|g| {
+                    if g.cue.source_alternate == tap && g.cue.alternate_track == track {
+                        false
+                    } else {
+                        g.cue.source_alternate = tap;
+                        g.cue.alternate_track = track;
+                        true
+                    }
+                })
+            }
+            _ => None,
+        };
+        if let Some((rev, global)) = updated {
+            self.emit_delta(rev, StatePatch::GlobalUpdated { global });
+        }
     }
 
     pub fn mark_plugin_scan_dirty(&self, delay: Duration) {
@@ -960,7 +1005,17 @@ impl Lv1Bridge {
             let (need_scenes, need_spill, need_patch, need_patch_devices, custom_mask) = {
                 let Ok(mut q) = self.queues.lock() else { return };
                 let ns = std::mem::take(&mut q.scenes_dirty);
-                let nsp = std::mem::take(&mut q.spill_dirty);
+                let nsp = if q.spill_dirty {
+                    if q.spill_dirty_delay > 0 {
+                        q.spill_dirty_delay -= 1;
+                        false
+                    } else {
+                        q.spill_dirty = false;
+                        true
+                    }
+                } else {
+                    false
+                };
                 let np = std::mem::take(&mut q.patch_dirty);
                 let npd = std::mem::take(&mut q.patch_devices_dirty);
                 let cm = if q.custom_dirty_mask != 0
@@ -1189,7 +1244,7 @@ impl Lv1Bridge {
                     self.store.retain_strips(&seen);
                 }
                 self.read_all_mute_groups(core, api_get);
-                self.read_global_controls(core, api_get);
+                self.read_global_controls(core, api_get, api[5]);
                 self.refresh_aux_buses(core, api_get, false);
                 self.refresh_scenes(core, api[5], false);
                 self.refresh_spill_groups(core, api[3], false);
@@ -1432,7 +1487,25 @@ impl Lv1Bridge {
         }
     }
 
-    fn read_global_controls(&self, core: usize, api_get: usize) {
+    fn read_cue_source_for_category(
+        &self,
+        core: usize,
+        api_get: usize,
+        cat: yourremote_core::CueSourceCategory,
+    ) -> Option<u8> {
+        let strips = self.store.strips_snapshot();
+        let sample_track = cat
+            .track_types()
+            .iter()
+            .find_map(|&tt| strips.iter().find(|s| s.id.track_type == tt).map(|s| s.id))?;
+        call_ctl_get(core, api_get, sample_track, 12, 1, 0)
+            .or_else(|_| call_ctl_get(core, api_get, sample_track, 12, 1, 3))
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 3.5)
+            .map(|v| v.round() as u8)
+    }
+
+    fn read_global_controls(&self, core: usize, api_get: usize, api_get_param: usize) {
         let talk = call_ctl_get(core, api_get, TALK_TRACK, 14, 0, 3)
             .or_else(|_| call_ctl_get(core, api_get, TALK_TRACK, 14, 0, 0))
             .ok()
@@ -1446,6 +1519,20 @@ impl Lv1Bridge {
             .or_else(|_| call_ctl_get(core, api_get, MUTE_ALL_TRACK, 7, 11, 0))
             .ok()
             .map(|v| v >= 0.5);
+        let cue_op_mode = protocol::read_cue_operation_mode(core, api_get_param);
+        let cue_solo_behavior = call_ctl_get(core, api_get, CUE_TRACK, 12, 0, 0)
+            .or_else(|_| call_ctl_get(core, api_get, CUE_TRACK, 12, 0, 3))
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 3.5)
+            .map(|v| v.round() as u8);
+        let cue_alt = protocol::read_cue_alternate(core, api_get_param);
+        let cue_in = self.read_cue_source_for_category(core, api_get, yourremote_core::CueSourceCategory::Inputs);
+        let cue_grp = self.read_cue_source_for_category(core, api_get, yourremote_core::CueSourceCategory::Groups);
+        let cue_fx = self.read_cue_source_for_category(core, api_get, yourremote_core::CueSourceCategory::Fx);
+        let cue_mon = self.read_cue_source_for_category(core, api_get, yourremote_core::CueSourceCategory::Mon);
+        let cue_main = self.read_cue_source_for_category(core, api_get, yourremote_core::CueSourceCategory::Mains);
+        let cue_mtx = self.read_cue_source_for_category(core, api_get, yourremote_core::CueSourceCategory::Matrix);
+
         let _ = self.store.update_global(|g| {
             let mut changed = false;
             if let Some(t) = talk {
@@ -1462,6 +1549,40 @@ impl Lv1Bridge {
                 if g.mute_all != ma {
                     g.mute_all = ma;
                     changed = true;
+                }
+            }
+            if let Some(m) = cue_op_mode {
+                if g.cue.operation_mode != m {
+                    g.cue.operation_mode = m;
+                    changed = true;
+                }
+            }
+            if let Some(sb) = cue_solo_behavior {
+                if g.cue.solo_behavior != sb {
+                    g.cue.solo_behavior = sb;
+                    changed = true;
+                }
+            }
+            if let Some((tap, track)) = cue_alt {
+                if g.cue.source_alternate != tap || g.cue.alternate_track != track {
+                    g.cue.source_alternate = tap;
+                    g.cue.alternate_track = track;
+                    changed = true;
+                }
+            }
+            for (dst, val) in [
+                (&mut g.cue.source_inputs, cue_in),
+                (&mut g.cue.source_groups, cue_grp),
+                (&mut g.cue.source_fx, cue_fx),
+                (&mut g.cue.source_mon, cue_mon),
+                (&mut g.cue.source_mains, cue_main),
+                (&mut g.cue.source_matrix, cue_mtx),
+            ] {
+                if let Some(v) = val {
+                    if *dst != v {
+                        *dst = v;
+                        changed = true;
+                    }
                 }
             }
             changed
@@ -1761,9 +1882,71 @@ impl Lv1Bridge {
                 }
                 let (_, patches) = self.store.apply_op(op)?;
                 if let Ok(mut q) = self.queues.lock() {
+                    // Defer spill-group readback by 1 driver tick so LV1 finishes committing
+                    // the route before we query GetAllInternalAsgn.
                     q.spill_dirty = true;
+                    q.spill_dirty_delay = 1;
                     q.patch_dirty = true;
                 }
+                return Ok(patches);
+            }
+            &MixerOp::SetCueOperationMode { mode } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let rc = protocol::write_cue_operation_mode(core, api[4], mode);
+                if rc != 0 {
+                    return Err(format!("LV1 Cue Operation Mode write failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            &MixerOp::SetCueSourceByCategory { category, tap } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let target_tts = category.track_types();
+                let clamped = tap.min(3) as f64;
+                let entries: Vec<(TrackId, f64)> = self
+                    .store
+                    .strips_snapshot()
+                    .into_iter()
+                    .filter(|s| target_tts.contains(&s.id.track_type))
+                    .map(|s| (s.id, clamped))
+                    .collect();
+                let rc = protocol::write_controls_batch(core, api[4], 12, -1, -1, 1, &entries);
+                if rc != 0 {
+                    return Err(format!("LV1 Cue Source batch write failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            &MixerOp::SetCueAlternateSource { tap } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let cur_track = protocol::read_cue_alternate(core, api[5])
+                    .map(|(_, tr)| tr)
+                    .unwrap_or_else(|| self.store.global_controls().cue.alternate_track);
+                let rc = protocol::write_cue_alternate(core, api[4], tap, cur_track);
+                if rc != 0 {
+                    return Err(format!("LV1 Cue Alternate Source write failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            &MixerOp::SetCueAlternateTrack { track } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let cur_tap = protocol::read_cue_alternate(core, api[5])
+                    .map(|(t, _)| t)
+                    .unwrap_or_else(|| self.store.global_controls().cue.source_alternate);
+                let rc = protocol::write_cue_alternate(core, api[4], cur_tap, track);
+                if rc != 0 {
+                    return Err(format!("LV1 Cue Alternate Track write failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
                 return Ok(patches);
             }
             _ => {}
@@ -1773,7 +1956,7 @@ impl Lv1Bridge {
         // A local A/B switch may be queued for refresh behind this write.
         let active_bank = match op {
             MixerOp::SetPhantom { leg, .. } | MixerOp::SetPreampGain { leg, .. } => {
-                if *leg > 1 || id.track_type != 0 {
+                if *leg > 1 || !matches!(id.track_type, 0 | 8) {
                     return Err("Invalid preamp target".into());
                 }
                 let bank = protocol::read_input_bank(core, api_get, id)
@@ -1976,7 +2159,11 @@ impl Lv1Bridge {
             | MixerOp::RecallScene { .. }
             | MixerOp::StoreScene
             | MixerOp::SetInternalRoute { .. }
-            | MixerOp::ApplyPatchChanges { .. } => unreachable!(),
+            | MixerOp::ApplyPatchChanges { .. }
+            | MixerOp::SetCueOperationMode { .. }
+            | MixerOp::SetCueSourceByCategory { .. }
+            | MixerOp::SetCueAlternateSource { .. }
+            | MixerOp::SetCueAlternateTrack { .. } => unreachable!(),
         };
         if rc != 0 {
             return Err(format!("LV1 host set returned rc={rc}"));
@@ -2095,8 +2282,55 @@ impl Lv1Bridge {
                 }) {
                     self.emit_delta(rev, StatePatch::GlobalUpdated { global });
                 }
+                if let Ok(mut q) = self.queues.lock() {
+                    q.spill_dirty = true;
+                    q.spill_dirty_delay = 1;
+                }
+            } else if matches!(cid, 2 | 4) {
+                // TB All / TB Clear bulk-update Talkback internal routes.
+                if let Ok(mut q) = self.queues.lock() {
+                    q.spill_dirty = true;
+                    q.spill_dirty_delay = 1;
+                }
             }
             return;
+        }
+
+        // Cue Solo Behavior (tt=7, group=12, cid=0) and per-category Cue Source (group=12, cid=1)
+        if group == 12 && sec_type == -1 && value.is_finite() && (0.0..=3.5).contains(&value) {
+            let v = value.round() as u8;
+            if tt_u8 == CUE_TRACK.track_type && track == 0 && cid == 0 {
+                if let Some((rev, global)) = self.store.update_global(|g| {
+                    if g.cue.solo_behavior != v {
+                        g.cue.solo_behavior = v;
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    self.emit_delta(rev, StatePatch::GlobalUpdated { global });
+                }
+            } else if cid == 1 {
+                if let Some((rev, global)) = self.store.update_global(|g| {
+                    let slot = match tt_u8 {
+                        0 => &mut g.cue.source_inputs,
+                        1 => &mut g.cue.source_groups,
+                        2 => &mut g.cue.source_fx,
+                        25 => &mut g.cue.source_mon,
+                        3 | 4 | 5 => &mut g.cue.source_mains,
+                        6 => &mut g.cue.source_matrix,
+                        _ => return false,
+                    };
+                    if *slot != v {
+                        *slot = v;
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    self.emit_delta(rev, StatePatch::GlobalUpdated { global });
+                }
+            }
         }
 
         // Mute All Outputs (tt=16, track=1, group=7, cid=11)
@@ -3296,6 +3530,25 @@ mod tests {
         let q = bridge.queues.lock().unwrap();
         assert!(q.patch_dirty && q.spill_dirty);
         assert!(bridge.store.patch().assignments.is_empty());
+    }
+
+    #[test]
+    fn set_internal_route_defers_spill_readback_by_one_tick() {
+        unsafe extern "C" fn assign_ok(_core: *mut std::ffi::c_void, _buf: *mut u8) -> isize {
+            0
+        }
+        let bridge = Lv1Bridge::new(Arc::new(MixerStore::new()), |_| {});
+        let mut api = [0; 7];
+        api[2] = assign_ok as protocol::HostFn as usize;
+        let op = MixerOp::SetInternalRoute {
+            src: TrackId { track_type: 8, index: 0 },
+            dst: TrackId { track_type: 1, index: 0 },
+            assigned: true,
+        };
+        assert!(bridge.exec_write_op(1, api, &op).is_ok());
+        let q = bridge.queues.lock().unwrap();
+        assert!(q.spill_dirty);
+        assert_eq!(q.spill_dirty_delay, 1);
     }
 
     #[test]

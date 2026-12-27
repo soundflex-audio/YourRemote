@@ -457,12 +457,12 @@ pub(super) fn read_input_section(
     id: TrackId,
     channels: u8,
 ) -> Option<InputSectionState> {
-    if id.track_type == 12 || id.track_type == 7 {
-        // Link/DCA and Cue strips have no audio input stage.
+    if id.track_type == 12 {
+        // Link/DCA strips have no audio input stage.
         return None;
     }
     let mut section = InputSectionState::default();
-    if id.track_type == 0 {
+    if matches!(id.track_type, 0 | 8) {
         let bank = read_input_bank(core, api_get, id);
         section.bank = bank;
         let active_bank = bank.unwrap_or(0) as i32;
@@ -485,19 +485,21 @@ pub(super) fn read_input_section(
                     .map(|v| v >= 0.5);
             }
         }
-        section.polarity_l = call_ctl_get_ex(core, api_get, id, 0, -1, 0, 7, 3)
-            .or_else(|_| call_ctl_get_ex(core, api_get, id, 0, -1, 0, 7, 0))
-            .ok()
-            .map(|v| v >= 0.5);
-        if channels >= 2 {
-            section.polarity_r = call_ctl_get_ex(core, api_get, id, 0, -1, 1, 7, 3)
-                .or_else(|_| call_ctl_get_ex(core, api_get, id, 0, -1, 1, 7, 0))
-                .ok()
-                .map(|v| v >= 0.5);
-        }
     }
 
-    // Digital trim (group 0, cid 8) exists on inputs and buses such as LR Master.
+    // Polarity invert (group 0, cid 7) exists across input, talkback, cue, and bus strips.
+    section.polarity_l = call_ctl_get_ex(core, api_get, id, 0, -1, 0, 7, 3)
+        .or_else(|_| call_ctl_get_ex(core, api_get, id, 0, -1, 0, 7, 0))
+        .ok()
+        .map(|v| v >= 0.5);
+    if channels >= 2 {
+        section.polarity_r = call_ctl_get_ex(core, api_get, id, 0, -1, 1, 7, 3)
+            .or_else(|_| call_ctl_get_ex(core, api_get, id, 0, -1, 1, 7, 0))
+            .ok()
+            .map(|v| v >= 0.5);
+    }
+
+    // Digital trim (group 0, cid 8) exists across input, talkback, cue, and bus strips.
     section.trim_l = call_ctl_get_ex(core, api_get, id, 0, -1, 0, 8, 3)
         .ok()
         .map(|v| (v as f32).clamp(-144.0, 10.0));
@@ -973,6 +975,144 @@ pub(super) fn is_scene_locked(core: usize, api_get_param: usize) -> Result<bool,
     read_mixer_param_i32(core, api_get_param, 0x7e8)
         .map(|v| v != 0)
         .ok_or_else(|| "Unable to verify LV1 scene lock".into())
+}
+
+// ---------------------------------------------------------------------------
+// Cue Settings WSMixerParam (4014 Operation Mode, 4018 Alternate Source/Track)
+// ---------------------------------------------------------------------------
+
+const CUE_OPERATION_MODE_PARAM_ID: u32 = 4014;
+const CUE_ALTERNATE_PARAM_ID: u32 = 4018;
+
+fn build_mixer_param_buf(param_id: u32, value: i32) -> [u8; 0x80] {
+    let mut buf = [0u8; 0x80];
+    write_u64_le(&mut buf, 0x04, 2); // struct type 2 = WSMixerParam
+    write_u32_le(&mut buf, 0x28, param_id);
+    write_i32_le(&mut buf, 0x2c, value);
+    buf[0x34] = 1;
+    buf
+}
+
+fn build_cue_alternate_buf(tap: i32, track: Option<TrackId>) -> [u8; 0x80] {
+    let mut buf = build_mixer_param_buf(CUE_ALTERNATE_PARAM_ID, tap);
+    let (tt, idx) = match track {
+        Some(t) => (t.track_type as i32, t.index as i32),
+        None => (-1, -1),
+    };
+    write_i32_le(&mut buf, 0x35, tt);
+    write_i32_le(&mut buf, 0x39, idx);
+    buf
+}
+
+pub(super) fn decode_cue_alternate_buf(buf: &[u8]) -> (u8, Option<TrackId>) {
+    let tap = read_i32_le(buf, 0x2c).clamp(0, 3) as u8;
+    let tt = read_i32_le(buf, 0x35);
+    let idx = read_i32_le(buf, 0x39);
+    let track = if (0..=255).contains(&tt) && (0..=u16::MAX as i32).contains(&idx) {
+        Some(TrackId {
+            track_type: tt as u8,
+            index: idx as u16,
+        })
+    } else {
+        None
+    };
+    (tap, track)
+}
+
+pub(super) fn read_cue_operation_mode(core: usize, api_get_param: usize) -> Option<u8> {
+    read_mixer_param_i32(core, api_get_param, CUE_OPERATION_MODE_PARAM_ID)
+        .map(|v| if v != 0 { 1 } else { 0 })
+}
+
+pub(super) fn write_cue_operation_mode(core: usize, api_set_param: usize, mode: u8) -> isize {
+    if api_set_param == 0 {
+        return -1;
+    }
+    let mut buf = build_mixer_param_buf(CUE_OPERATION_MODE_PARAM_ID, if mode != 0 { 1 } else { 0 });
+    call_host_ptr(core, api_set_param, buf.as_mut_ptr())
+}
+
+pub(super) fn read_cue_alternate(core: usize, api_get_param: usize) -> Option<(u8, Option<TrackId>)> {
+    if api_get_param == 0 {
+        return None;
+    }
+    let mut buf = build_cue_alternate_buf(-1, None);
+    let rc = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
+    if rc == 0 {
+        Some(decode_cue_alternate_buf(&buf))
+    } else {
+        None
+    }
+}
+
+pub(super) fn write_cue_alternate(
+    core: usize,
+    api_set_param: usize,
+    tap: u8,
+    track: Option<TrackId>,
+) -> isize {
+    if api_set_param == 0 {
+        return -1;
+    }
+    let mut buf = build_cue_alternate_buf(tap.min(3) as i32, track);
+    call_host_ptr(core, api_set_param, buf.as_mut_ptr())
+}
+
+// WSMixerParamControlsBatch (7033): batch control updates routed to dedicated host
+// handlers such as Cue Source (group=12, cid=1). Allocated on the heap because the
+// host expects the full 0x1E705D-byte fixed-capacity buffer.
+const CONTROLS_BATCH_PARAM_ID: u32 = 7033;
+const CONTROLS_BATCH_SIZE: usize = 0x1E705D;
+const CONTROLS_BATCH_MAX_ENTRIES: usize = 0x800;
+const CONTROLS_BATCH_ENTRIES_OFF: usize = 0x5d;
+
+fn build_controls_batch_buf(
+    group: i32,
+    sec_type: i32,
+    sec_idx: i32,
+    cid: i32,
+    entries: &[(TrackId, f64)],
+) -> Vec<u8> {
+    let mut buf = vec![0u8; CONTROLS_BATCH_SIZE];
+    write_u64_le(&mut buf, 0x04, 2); // struct type 2 = WSMixerParam
+    write_u32_le(&mut buf, 0x28, CONTROLS_BATCH_PARAM_ID);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
+    write_u64_le(&mut buf, 0x35, 0x20); // WSMixerControlDescriptor size
+    write_i32_le(&mut buf, 0x3d, -1); // wildcard track_type
+    write_i32_le(&mut buf, 0x41, -1); // wildcard track_idx
+    write_i32_le(&mut buf, 0x45, group);
+    write_i32_le(&mut buf, 0x49, sec_type);
+    write_i32_le(&mut buf, 0x4d, sec_idx);
+    write_i32_le(&mut buf, 0x51, cid);
+    let count = entries.len().min(CONTROLS_BATCH_MAX_ENTRIES);
+    write_u32_le(&mut buf, 0x55, count as u32);
+    write_u32_le(&mut buf, 0x59, 0);
+    for (idx, &(id, value)) in entries.iter().take(count).enumerate() {
+        let base = CONTROLS_BATCH_ENTRIES_OFF + idx * CTL_SIZE;
+        let ctl = build_ctl_buf(id, group, sec_type, sec_idx, cid, 0, value);
+        buf[base..base + CTL_SIZE].copy_from_slice(&ctl[..CTL_SIZE]);
+        // Trailing timestamp/sentinel field at +0x1d0 inside each 472-byte WSMixerControl.
+        write_i32_le(&mut buf, base + 0x1d0, -1);
+        write_i32_le(&mut buf, base + 0x1d4, -1);
+    }
+    buf
+}
+
+pub(super) fn write_controls_batch(
+    core: usize,
+    api_set_param: usize,
+    group: i32,
+    sec_type: i32,
+    sec_idx: i32,
+    cid: i32,
+    entries: &[(TrackId, f64)],
+) -> isize {
+    if api_set_param == 0 || entries.is_empty() {
+        return if entries.is_empty() { 0 } else { -1 };
+    }
+    let mut buf = build_controls_batch_buf(group, sec_type, sec_idx, cid, entries);
+    call_host_ptr(core, api_set_param, buf.as_mut_ptr())
 }
 
 pub(super) fn read_scene_list(core: usize, api_get_param: usize) -> Vec<SceneInfo> {
@@ -2112,5 +2252,50 @@ mod tests {
         assert_eq!(cap.assignment.src.group, -1);
         assert_eq!(cap.assignment.dst.track_type, 13);
         assert_eq!(cap.assignment.dst.extra, 2);
+    }
+
+    #[test]
+    fn cue_param_4014_and_4018_buffers_preserve_wire_offsets() {
+        let b4014 = build_mixer_param_buf(CUE_OPERATION_MODE_PARAM_ID, 1);
+        assert_eq!(u64::from_le_bytes(b4014[0x04..0x0c].try_into().unwrap()), 2);
+        assert_eq!(read_u32_le(&b4014, 0x28), 4014);
+        assert_eq!(read_i32_le(&b4014, 0x2c), 1);
+        assert_eq!(b4014[0x34], 1);
+
+        let tr = TrackId { track_type: 0, index: 12 };
+        let b4018 = build_cue_alternate_buf(2, Some(tr));
+        assert_eq!(read_u32_le(&b4018, 0x28), 4018);
+        assert_eq!(read_i32_le(&b4018, 0x2c), 2);
+        assert_eq!(read_i32_le(&b4018, 0x35), 0);
+        assert_eq!(read_i32_le(&b4018, 0x39), 12);
+        assert_eq!(decode_cue_alternate_buf(&b4018), (2, Some(tr)));
+
+        let unassigned = build_cue_alternate_buf(0, None);
+        assert_eq!(decode_cue_alternate_buf(&unassigned), (0, None));
+    }
+
+    #[test]
+    fn controls_batch_7033_preserves_wire_offsets() {
+        let entries = [
+            (TrackId { track_type: 0, index: 0 }, 2.0),
+            (TrackId { track_type: 0, index: 5 }, 2.0),
+        ];
+        let buf = build_controls_batch_buf(12, -1, -1, 1, &entries);
+        assert_eq!(buf.len(), CONTROLS_BATCH_SIZE);
+        assert_eq!(u64::from_le_bytes(buf[0x04..0x0c].try_into().unwrap()), 2);
+        assert_eq!(read_u32_le(&buf, 0x28), 7033);
+        assert_eq!(buf[0x34], 1);
+        assert_eq!(u64::from_le_bytes(buf[0x35..0x3d].try_into().unwrap()), 0x20);
+        assert_eq!(read_i32_le(&buf, 0x45), 12);
+        assert_eq!(read_i32_le(&buf, 0x51), 1);
+        assert_eq!(read_u32_le(&buf, 0x55), 2);
+        let e1 = CONTROLS_BATCH_ENTRIES_OFF + CTL_SIZE;
+        assert_eq!(read_u32_le(&buf, e1), CTL_SIZE as u32);
+        assert_eq!(read_i32_le(&buf, e1 + 0x2c), 0);
+        assert_eq!(read_i32_le(&buf, e1 + 0x30), 5);
+        assert_eq!(read_i32_le(&buf, e1 + 0x34), 12);
+        assert_eq!(read_i32_le(&buf, e1 + 0x40), 1);
+        assert_eq!(f64::from_le_bytes(buf[e1 + 0x48..e1 + 0x50].try_into().unwrap()), 2.0);
+        assert_eq!(read_i32_le(&buf, e1 + 0x1d0), -1);
     }
 }

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CommandCoalescer } from './commandAck';
+import { resolveTalkPointerDown } from './pages/channel/channelGuiTreeBinding';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   preloadAdditionalPlugins,
@@ -181,6 +182,7 @@ export function App() {
   const activeChannelPluginSlot = useUiStore((s) => s.activeChannelPluginSlot);
   const portraitMode = useUiStore((s) => s.portraitMode);
   const layerDrawerOpen = useUiStore((s) => s.layerDrawerOpen);
+  const ctrlHeld = useUiStore((s) => s.ctrlHeld);
 
   const selectConsolePage = useUiStore((s) => s.selectConsolePage);
   const setActivePatchTab = useUiStore((s) => s.setActivePatchTab);
@@ -189,6 +191,7 @@ export function App() {
   const setActiveChannelPluginSlot = useUiStore((s) => s.setActiveChannelPluginSlot);
   const setPortraitMode = useUiStore((s) => s.setPortraitMode);
   const setLayerDrawerOpen = useUiStore((s) => s.setLayerDrawerOpen);
+  const setCtrlHeld = useUiStore((s) => s.setCtrlHeld);
   const updateCurrentView = useUiStore((s) => s.updateCurrentView);
   const setActiveLayerId = useUiStore((s) => s.setActiveLayerId);
   const handleOpenChannel = useUiStore((s) => s.openChannel);
@@ -210,6 +213,10 @@ export function App() {
     new Map(),
   );
   const lastMeterAtRef = useRef<number>(0);
+  const touchCtrlPointersRef = useRef<Set<number>>(new Set());
+  const keyCtrlHeldRef = useRef<boolean>(false);
+  const talkPttPointerRef = useRef<number | null>(null);
+  const handleOpRef = useRef<(op: MixerOp) => void>(() => {});
 
   const activeMixer: MixerViewId =
     activePage === 'mixer2' ? 1 : activePage === 'mixer1' ? 0 : lastMixerView;
@@ -256,6 +263,54 @@ export function App() {
       if (hideTimer !== null) window.clearTimeout(hideTimer);
     };
   }, []);
+
+  const syncCtrlHeld = useCallback(() => {
+    setCtrlHeld(touchCtrlPointersRef.current.size > 0 || keyCtrlHeldRef.current);
+  }, [setCtrlHeld]);
+
+  const releaseTalkPtt = useCallback((pointerId?: number) => {
+    if (talkPttPointerRef.current === null) return;
+    if (pointerId !== undefined && talkPttPointerRef.current !== pointerId) return;
+    talkPttPointerRef.current = null;
+    handleOpRef.current({ op: 'set_talk', active: false });
+  }, []);
+
+  // Sync physical keyboard Ctrl/Meta modifier with touch Ctrl state and ensure PTT Talk
+  // releases cleanly if the browser window loses focus or is hidden.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Control' || e.key === 'Meta') {
+        keyCtrlHeldRef.current = true;
+        syncCtrlHeld();
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Control' || e.key === 'Meta') {
+        keyCtrlHeldRef.current = e.ctrlKey || e.metaKey;
+        syncCtrlHeld();
+      }
+    };
+    const clearHeldModifiersAndPtt = () => {
+      touchCtrlPointersRef.current.clear();
+      keyCtrlHeldRef.current = false;
+      syncCtrlHeld();
+      releaseTalkPtt();
+    };
+    const onVisChange = () => {
+      if (document.hidden) clearHeldModifiersAndPtt();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', clearHeldModifiersAndPtt);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', clearHeldModifiersAndPtt);
+      document.removeEventListener('visibilitychange', onVisChange);
+      clearHeldModifiersAndPtt();
+    };
+  }, [syncCtrlHeld, releaseTalkPtt]);
 
   // Track physical window orientation (portrait vs landscape)
   useEffect(() => {
@@ -842,6 +897,7 @@ export function App() {
     mixer.setPendingTracks(res.pendingTracks);
     mixer.applyOptimisticOp(op);
   }, []);
+  handleOpRef.current = handleOp;
 
   const handleRequestPatchChange = useCallback(
     (req: PatchChangeRequest) => {
@@ -1199,6 +1255,36 @@ export function App() {
 
         <div className="lv1-topbar-break" aria-hidden="true" />
 
+        <button
+          type="button"
+          className={`lv1-ctrl-btn ${ctrlHeld ? 'active' : ''}`}
+          aria-pressed={ctrlHeld}
+          onContextMenu={(e) => e.preventDefault()}
+          onPointerDown={(e) => {
+            if (e.pointerType === 'mouse' && e.button !== 0) return;
+            e.preventDefault();
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+            touchCtrlPointersRef.current.add(e.pointerId);
+            syncCtrlHeld();
+          }}
+          onPointerUp={(e) => {
+            touchCtrlPointersRef.current.delete(e.pointerId);
+            syncCtrlHeld();
+          }}
+          onPointerCancel={(e) => {
+            touchCtrlPointersRef.current.delete(e.pointerId);
+            syncCtrlHeld();
+          }}
+          onLostPointerCapture={(e) => {
+            touchCtrlPointersRef.current.delete(e.pointerId);
+            syncCtrlHeld();
+          }}
+        >
+          Ctrl
+        </button>
+
         <div className="lv1-clr-solo-group">
           <button
             type="button"
@@ -1228,7 +1314,32 @@ export function App() {
           <button
             type="button"
             className={`lv1-talk-btn ${globalControls.talk ? 'active' : ''}`}
-            onClick={() => handleOp({ op: 'set_talk', active: !globalControls.talk })}
+            aria-pressed={globalControls.talk}
+            onContextMenu={(e) => e.preventDefault()}
+            onPointerDown={(e) => {
+              if (e.pointerType === 'mouse' && e.button !== 0) return;
+              e.preventDefault();
+              const isCtrl = e.ctrlKey || e.metaKey || useUiStore.getState().ctrlHeld;
+              const action = resolveTalkPointerDown(globalControls.talk, isCtrl);
+              if (action.armPtt) {
+                talkPttPointerRef.current = e.pointerId;
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {}
+              } else {
+                talkPttPointerRef.current = null;
+              }
+              handleOp({ op: 'set_talk', active: action.nextActive });
+            }}
+            onPointerUp={(e) => releaseTalkPtt(e.pointerId)}
+            onPointerCancel={(e) => releaseTalkPtt(e.pointerId)}
+            onLostPointerCapture={(e) => releaseTalkPtt(e.pointerId)}
+            onClick={(e) => {
+              // Keyboard activation (Space/Enter) toggles Talkback; pointer presses use PTT/Ctrl-latch above.
+              if (e.detail === 0) {
+                handleOp({ op: 'set_talk', active: !globalControls.talk });
+              }
+            }}
           >
             Talk
           </button>

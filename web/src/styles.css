@@ -131,6 +131,7 @@ body,
   height: 0;
 }
 
+.lv1-shell.narrow-portrait .lv1-ctrl-btn,
 .lv1-shell.narrow-portrait .lv1-clr-solo-group,
 .lv1-shell.narrow-portrait .lv1-talk-group,
 .lv1-shell.narrow-portrait .lv1-mute-all-btn,
@@ -176,6 +177,7 @@ body,
   order: 6;
 }
 
+.lv1-shell.narrow-portrait .lv1-ctrl-btn,
 .lv1-shell.narrow-portrait .lv1-clr-solo-group,
 .lv1-shell.narrow-portrait .lv1-talk-group,
 .lv1-shell.narrow-portrait .lv1-mute-all-btn,
@@ -657,6 +659,35 @@ body,
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
 }
 
+/* Touch Modifier Button (LV1 native light-gray Ctrl key: hold + Talk to latch) */
+.lv1-ctrl-btn {
+  height: 34px;
+  min-width: 44px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid #b5b5b5;
+  background: #e5e5e5;
+  color: #090909;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  flex: 0 0 auto;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.lv1-ctrl-btn:hover {
+  background: #f2f2f2;
+}
+
+.lv1-ctrl-btn.active {
+  background: #33c7ff;
+  border-color: #8ee3ff;
+  color: #070707;
+}
+
 /* Clr Solo & Talkback Split Pills (LV1 native light-gray button + dark gear settings cap) */
 .lv1-clr-solo-group,
 .lv1-talk-group {
@@ -681,6 +712,9 @@ body,
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .lv1-talk-btn:hover {
