@@ -1206,13 +1206,22 @@ fn route_dst_extra(dst_tt: i32) -> i32 {
 
 pub(super) fn read_all_routes(core: usize, api_get_asgn: usize) -> Option<Vec<InternalRoute>> {
     let mut set: BTreeSet<InternalRoute> = BTreeSet::new();
+    let mut succeeded = 0usize;
     for dst_tt in [1i32, 3, 4, 5, 6, 12, 13] {
         let extra = route_dst_extra(dst_tt);
-        for route in query_routes_for_dst_type(core, api_get_asgn, dst_tt, extra)? {
-            if route.src != route.dst {
-                set.insert(route);
+        // Absent bus types in the session (e.g. Center=4 / Mono=5 on a stereo-LR show)
+        // return non-zero from LV1; skip them rather than discarding all valid routes.
+        if let Some(routes) = query_routes_for_dst_type(core, api_get_asgn, dst_tt, extra) {
+            succeeded += 1;
+            for route in routes {
+                if route.src != route.dst {
+                    set.insert(route);
+                }
             }
         }
+    }
+    if succeeded == 0 {
+        return None;
     }
     Some(set.into_iter().collect())
 }
@@ -2011,5 +2020,32 @@ mod tests {
         assert_eq!(out[..4], [0x49, 4, 0, 0]);
         assert_eq!(out[0x20], 0);
         assert_eq!(out[0x40..], [3, 0, 0, 0]);
+    }
+
+    #[test]
+    fn read_all_routes_keeps_valid_types_when_unused_bus_types_fail() {
+        unsafe extern "C" fn get_asgn(_core: *mut c_void, batch_ptr: *mut u8) -> isize {
+            let batch = std::slice::from_raw_parts_mut(batch_ptr, ROUTE_SIZE);
+            let dst_tt = read_i32_le(batch, 0x4e + 0x08);
+            // Simulate a stereo-LR LV1 session where Center (4) and Mono (5) return error.
+            if dst_tt == 4 || dst_tt == 5 {
+                return -1;
+            }
+            if dst_tt == 3 {
+                let entries_ptr =
+                    std::ptr::read_unaligned(batch.as_ptr().add(0x94) as *const *mut u8);
+                let rec = std::slice::from_raw_parts_mut(entries_ptr, ROUTE_ENTRY_STRIDE);
+                write_route_endpoint(rec, 0, 0, 7, 2, 1);
+                write_route_endpoint(&mut rec[0x24..], 3, 0, 0, -1, 0);
+                write_i32_le(batch, 0x9c, 1);
+                return 0;
+            }
+            write_i32_le(batch, 0x9c, 0);
+            0
+        }
+        let routes = read_all_routes(1, get_asgn as HostFn as usize).expect("routes");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].src, TrackId { track_type: 0, index: 0 });
+        assert_eq!(routes[0].dst, TrackId { track_type: 3, index: 0 });
     }
 }

@@ -731,10 +731,15 @@ impl Lv1Bridge {
                     real_world,
                     reply,
                 } => {
-                    let res = match resolve_plugin_instance(core, track, slot) {
-                        Some(inst) => set_plugin_alg_param(inst, &param_name, real_world, self.log),
-                        None => Err("plugin slot empty or unresolved".into()),
-                    };
+                    dialog_hook::ensure_waveslib_iat_hooked(self.log);
+                    let res = dialog_hook::with_remote_dialog(|| {
+                        match resolve_plugin_instance(core, track, slot) {
+                            Some(inst) => {
+                                set_plugin_alg_param(inst, &param_name, real_world, self.log)
+                            }
+                            None => Err("plugin slot empty or unresolved".into()),
+                        }
+                    });
                     let _ = reply.send(res);
                 }
                 PendingWmsdReq::GetPluginGraphData { track, slot, reply } => {

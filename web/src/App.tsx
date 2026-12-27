@@ -668,9 +668,22 @@ export function App() {
   const overviewWmsdItems = useMemo(
     () =>
       isOverviewPage
-        ? getVisibleBayWmsdItems(visibleStrips, activeBays, selectedStrip?.id, pinnedRightStrip)
+        ? getVisibleBayWmsdItems(
+            visibleStrips,
+            activeBays,
+            selectedStrip?.id,
+            pinnedRightStrip,
+            flippedAux?.aux_index ?? null,
+          )
         : [],
-    [isOverviewPage, visibleStrips, activeBays, selectedStrip?.id, pinnedRightStrip],
+    [
+      isOverviewPage,
+      visibleStrips,
+      activeBays,
+      selectedStrip?.id,
+      pinnedRightStrip,
+      flippedAux?.aux_index,
+    ],
   );
   useWmsdSubscription(wmsdStore, overviewWmsdItems);
 

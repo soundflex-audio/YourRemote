@@ -117,4 +117,6 @@ test('Overview combines Ch Focus details, visible and pinned rack reads with no 
   assert.ok(!items.some(item => item.group === 0 && item.track === b.index));
   const pinned = getVisibleBayWmsdItems([bank[0]], ['rack'], a, bank[1]);
   assert.equal(pinned.filter(item => item.track === b.index).length, 8 * 6);
+  const iemFlipped = getVisibleBayWmsdItems([{ id: a, sends: [{ aux_index: 0 }] }], ['iem'], a, null, 5);
+  assert.ok(iemFlipped.some(item => item.group === 5 && item.sec_type === 5));
 });

@@ -65,20 +65,12 @@ impl Requests {
                 let state = state.clone();
                 async move {
                     let (at, msg) = rx.recv().await?;
-                    // Do not replay a backlog of old controls after a long modal wait.
-                    // End the connection so the client reconnects with a fresh snapshot.
-                    if at.elapsed() >= Duration::from_secs(2)
-                        && matches!(
-                            msg,
-                            ClientReliableMsg::Command { .. }
-                                | ClientReliableMsg::WmsdSet { .. }
-                                | ClientReliableMsg::WmsdPluginPresetAction { .. }
-                                | ClientReliableMsg::WmsdSetPluginAlgParam { .. }
-                                | ClientReliableMsg::WmsdLoadPlugin { .. }
-                                | ClientReliableMsg::WmsdRemovePlugin { .. }
-                        )
-                    {
-                        return None;
+                    // Do not replay a backlog of old controls after a long modal wait or plugin load.
+                    // Reply with an explicit expiration error so the client resyncs without dropping the socket.
+                    if at.elapsed() >= Duration::from_secs(2) {
+                        if let Some(reply) = expired_write_reply(&msg, state.store.rev()) {
+                            return Some(((vec![reply], session.clone()), (rx, session)));
+                        }
                     }
                     let replies = state.handle_client_msg(client, msg, &mut session).await;
                     Some(((replies, session.clone()), (rx, session)))
@@ -94,6 +86,70 @@ impl Requests {
             return true;
         }
         self.tx.try_send((Instant::now(), msg)).is_ok()
+    }
+}
+
+fn expired_write_reply(msg: &ClientReliableMsg, rev: u64) -> Option<ServerReliableMsg> {
+    let err = Some("Command expired while waiting in queue".to_string());
+    match *msg {
+        ClientReliableMsg::Command { cmd_id, .. } => Some(ServerReliableMsg::Ack {
+            cmd_id,
+            ok: false,
+            rev,
+            error: err,
+        }),
+        ClientReliableMsg::WmsdSet { req_id, .. } => Some(ServerReliableMsg::WmsdSetResult {
+            req_id,
+            ok: false,
+            error: err,
+            entry: None,
+        }),
+        ClientReliableMsg::WmsdPluginPresetAction {
+            req_id,
+            track,
+            slot,
+            ..
+        } => Some(ServerReliableMsg::WmsdPluginPresetActionResult {
+            req_id,
+            track,
+            slot,
+            ok: false,
+            error: err,
+            state: None,
+        }),
+        ClientReliableMsg::WmsdSetPluginAlgParam {
+            req_id,
+            track,
+            slot,
+            ..
+        } => Some(ServerReliableMsg::WmsdPluginDisabledParams {
+            req_id,
+            track,
+            slot,
+            supported: false,
+            disabled_params: Vec::new(),
+            param_sub_seq: Default::default(),
+            param_alg_states: Default::default(),
+            param_image_idx: Default::default(),
+        }),
+        ClientReliableMsg::WmsdLoadPlugin {
+            req_id,
+            track,
+            slot,
+            ..
+        }
+        | ClientReliableMsg::WmsdRemovePlugin {
+            req_id,
+            track,
+            slot,
+        } => Some(ServerReliableMsg::WmsdRackOpResult {
+            req_id,
+            track,
+            slot,
+            ok: false,
+            error: err,
+        }),
+        _ => None,
     }
 }
 
@@ -788,6 +844,53 @@ mod tests {
                 patch: StatePatch::MuteGroupUpdated { group, .. }, ..
             }) if group == expected));
         }
+    }
+
+    #[test]
+    fn expired_write_replies_with_error_without_dropping_session() {
+        let rev = 42;
+        let cmd_reply = expired_write_reply(
+            &ClientReliableMsg::Command {
+                cmd_id: 7,
+                op: yourremote_core::MixerOp::ClearAllSolos,
+            },
+            rev,
+        );
+        assert!(matches!(
+            cmd_reply,
+            Some(ServerReliableMsg::Ack {
+                cmd_id: 7,
+                ok: false,
+                rev: 42,
+                error: Some(_),
+            })
+        ));
+        let set_reply = expired_write_reply(
+            &ClientReliableMsg::WmsdSet {
+                req_id: 9,
+                addr: WmsdAddr {
+                    tt: 0,
+                    track: 0,
+                    group: 3,
+                    sec_type: 0,
+                    sec_idx: -1,
+                    cid: 1,
+                },
+                mode: 0,
+                value: Some(1.0),
+                text: None,
+            },
+            rev,
+        );
+        assert!(matches!(
+            set_reply,
+            Some(ServerReliableMsg::WmsdSetResult {
+                req_id: 9,
+                ok: false,
+                ..
+            })
+        ));
+        assert!(expired_write_reply(&ClientReliableMsg::Sync { last_rev: None }, rev).is_none());
     }
 
     #[tokio::test]

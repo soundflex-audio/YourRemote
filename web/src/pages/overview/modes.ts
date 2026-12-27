@@ -279,6 +279,7 @@ export function getVisibleBayWmsdItems(
   activeBays: ReadonlyArray<OverviewBayMode>,
   selectedTrack?: TrackId | null,
   pinned?: StripState | null,
+  flippedAuxIndex?: number | null,
 ): WmsdQueryItem[] {
   if (activeBays.length === 0) return [];
   const visible = strips.slice(0, MAX_VISIBLE_BAY_STRIPS);
@@ -316,8 +317,8 @@ export function getVisibleBayWmsdItems(
 
   if (baySet.has('iem')) {
     for (const s of visible) {
-      const firstAux = s.sends?.[0]?.aux_index;
-      pushUnique(getDuganIemWmsdItems(s.id, 'iem', firstAux));
+      const targetAux = flippedAuxIndex ?? s.sends?.[0]?.aux_index;
+      pushUnique(getDuganIemWmsdItems(s.id, 'iem', targetAux));
     }
   }
 
