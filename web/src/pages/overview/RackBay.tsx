@@ -1,9 +1,8 @@
 import React, { useMemo, useRef } from 'react';
 import type { Lv1SkinManifest } from '../../lv1Skin';
-import { trackKey, type StripState, type TrackId } from '../../types';
-import { useWmsdBatch, useWmsdStoreVersion, type WmsdClientStore } from '../../wmsdClient';
+import { type StripState, type TrackId } from '../../types';
+import { useWmsdStoreVersion, type WmsdClientStore } from '../../wmsdClient';
 import { readTrackDspState } from './DynEqBay';
-import { getRackSlotWmsdItems } from './modes';
 import { OvvXmlModule } from './OvvXmlModule';
 import {
   createOverviewCustomWidgets,
@@ -18,8 +17,6 @@ export interface RackBayProps {
   selected?: boolean;
   onOpenPlugin?: (track: TrackId, slot: number) => void;
   onSelect?: (key: string) => void;
-  /** Set true if parent already batch-fetched visible strips via getVisibleBayWmsdItems. */
-  skipFetch?: boolean;
 }
 
 export interface RackSlotSummary {
@@ -83,14 +80,8 @@ export const RackBay = React.memo(function RackBay({
   selected = false,
   onOpenPlugin,
   onSelect,
-  skipFetch = false,
 }: RackBayProps) {
-  const version = useWmsdStoreVersion(wmsdStore);
-  const queryItems = useMemo(
-    () => (skipFetch ? [] : getRackSlotWmsdItems(strip.id)),
-    [skipFetch, strip.id.track_type, strip.id.index],
-  );
-  useWmsdBatch(skipFetch ? null : wmsdStore, queryItems, `ovv-rack-${trackKey(strip.id)}`);
+  const version = useWmsdStoreVersion(wmsdStore, strip.id);
 
   const rackSlots = useMemo(() => {
     void version;
@@ -118,7 +109,8 @@ export const RackBay = React.memo(function RackBay({
         onOp: () => {},
         onSelect,
       }),
-    [strip, selected, wmsdStore, onSelect],
+    // OvvXmlModule is memoized. Changes to customDepsRef alone cannot refresh it.
+    [strip, selected, wmsdStore, onSelect, version],
   );
 
   return (

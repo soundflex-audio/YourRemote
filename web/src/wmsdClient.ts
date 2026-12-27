@@ -1,6 +1,6 @@
 import { updateSlotFlags, type CachedPluginParams, type PluginSlotState } from './pluginSlot.ts';
 export type { CachedPluginParams } from './pluginSlot.ts';
-import { useCallback, useEffect, useId, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { GuiDisplayFormat, GuiTreeBinding } from './guitree/widgets';
 import {
   isWmsdWriteAllowed,
@@ -119,44 +119,42 @@ function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
-function mergeSubscriptions(bySubId: Map<string, WmsdSubscription[]>): WmsdSubscription[] {
-  // Group tracks by sorted unique group list so duplicate component subscriptions collapse cleanly.
-  const groupKeyToTracks = new Map<string, { groups: number[]; allTracks: boolean; tracks: Map<string, TrackId> }>();
+// Rack metadata belongs to the strip. Parameter values belong to an individual plugin.
+function valueScope(addr: WmsdAddr): string {
+  return addr.group === 4 && addr.cid === 11
+    ? slotOf(addr)
+    : trackKey({ track_type: addr.tt, index: addr.track });
+}
 
-  for (const list of bySubId.values()) {
-    for (const sub of list) {
-      const uniqueGroups = Array.from(new Set(sub.groups.filter((g) => Number.isInteger(g)))).sort(
-        (a, b) => a - b,
-      );
-      if (uniqueGroups.length === 0) continue;
-      const gKey = uniqueGroups.join(',');
-      let bucket = groupKeyToTracks.get(gKey);
-      if (!bucket) {
-        bucket = { groups: uniqueGroups, allTracks: false, tracks: new Map() };
-        groupKeyToTracks.set(gKey, bucket);
-      }
-      if (sub.tracks.length === 0) {
-        bucket.allTracks = true;
-        bucket.tracks.clear();
-      } else if (!bucket.allTracks) {
-        for (const t of sub.tracks) {
-          bucket.tracks.set(trackKey(t), t);
+function mergeSubscriptions(bySubId: Map<string, WmsdSubscription[]>): WmsdSubscription[] {
+  // Union each group independently. An empty track list covers every track.
+  const byGroup = new Map<number, Map<string, TrackId> | null>();
+  for (const subs of bySubId.values()) {
+    for (const { groups, tracks } of subs) {
+      for (const group of groups) {
+        if (!Number.isInteger(group) || byGroup.get(group) === null) continue;
+        if (!tracks.length) {
+          byGroup.set(group, null);
+          continue;
         }
+        const union = byGroup.get(group) ?? new Map<string, TrackId>();
+        for (const track of tracks) union.set(trackKey(track), track);
+        byGroup.set(group, union);
       }
     }
   }
 
-  const merged: WmsdSubscription[] = [];
-  for (const bucket of groupKeyToTracks.values()) {
-    const tracks = bucket.allTracks
-      ? []
-      : Array.from(bucket.tracks.values()).sort((a, b) =>
-          a.track_type !== b.track_type ? a.track_type - b.track_type : a.index - b.index,
-        );
-    merged.push({ tracks, groups: bucket.groups });
-    if (merged.length >= 64) break;
+  const merged = new Map<string, WmsdSubscription>();
+  for (const group of [...byGroup.keys()].sort((a, b) => a - b)) {
+    const tracks = [...(byGroup.get(group)?.values() ?? [])].sort(
+      (a, b) => a.track_type - b.track_type || a.index - b.index,
+    );
+    const key = tracks.map(trackKey).join(',');
+    const bucket = merged.get(key);
+    if (bucket) bucket.groups.push(group);
+    else merged.set(key, { tracks, groups: [group] });
   }
-  return merged;
+  return [...merged.values()].slice(0, 64);
 }
 
 function subscriptionSignature(subs: WmsdSubscription[]): string {
@@ -176,7 +174,7 @@ function subscriptionSignature(subs: WmsdSubscription[]): string {
  */
 export class WmsdClientStore {
   private nextReqId = 1;
-  private version = 0;
+  private readonly versions = new Map<string, number>();
   private destroyed = false;
 
   private readonly values = new Map<string, WmsdCachedValue>();
@@ -207,7 +205,7 @@ export class WmsdClientStore {
   private readonly subsByOwner = new Map<string, WmsdSubscription[]>();
   private lastMergedSubSig = '';
 
-  private readonly versionListeners = new Set<() => void>();
+  private readonly versionListeners = new Map<string, Set<() => void>>();
   private readonly reconnectListeners = new Set<() => void>();
 
   private readonly unsubReliable: () => void;
@@ -254,14 +252,17 @@ export class WmsdClientStore {
     this.reconnectListeners.clear();
   }
 
-  getVersion(): number {
-    return this.version;
+  getVersion(scope: string): number {
+    return this.versions.get(scope) ?? 0;
   }
 
-  subscribeVersion(listener: () => void): () => void {
-    this.versionListeners.add(listener);
+  subscribeVersion(scope: string, listener: () => void): () => void {
+    const listeners = this.versionListeners.get(scope) ?? new Set<() => void>();
+    this.versionListeners.set(scope, listeners);
+    listeners.add(listener);
     return () => {
-      this.versionListeners.delete(listener);
+      listeners.delete(listener);
+      if (!listeners.size) this.versionListeners.delete(scope);
     };
   }
 
@@ -307,7 +308,7 @@ export class WmsdClientStore {
     this.transport.sendDialogReply(dialogId, result);
     if (this.activeDialog?.dialog_id === dialogId) {
       this.activeDialog = null;
-      this.bumpVersion();
+      this.notify('dialog');
     }
     for (const flight of this.inFlightSetByKey.values()) {
       if (flight.norm.group === 4 && flight.norm.cid === 11 && flight.norm.sec_type >= 0) {
@@ -354,7 +355,7 @@ export class WmsdClientStore {
       const state = this.slotState(slotKey);
       state.algStates ??= new Map();
       state.algStates.set(paramName, clamp01(optimisticNorm));
-      this.bumpVersion();
+      this.notify(slotKey);
     }
     return this.request(this.pendingDisabledParams, 'wmsd_set_plugin_alg_param',
       reqId => this.transport.sendWmsdSetPluginAlgParam(reqId, track, slot, paramName, realWorld),
@@ -432,8 +433,10 @@ export class WmsdClientStore {
     }
     this.syncSubscriptions(false);
     return () => {
-      if (this.subsByOwner.delete(subId)) {
-        this.syncSubscriptions(false);
+      if (this.subsByOwner.get(subId) === subs && this.subsByOwner.delete(subId)) {
+        // React cleans up the old effect immediately before installing its
+        // replacement. Avoid a transient unsubscribe/resubscribe on the wire.
+        queueMicrotask(() => this.syncSubscriptions(false));
       }
     };
   }
@@ -521,7 +524,7 @@ export class WmsdClientStore {
     if (this.changingSlots.has(key)) throw new Error('Rack slot is already changing');
     this.changingSlots.add(key);
     this.invalidateSlotCache(track, slot);
-    this.bumpVersion();
+    this.notify(trackKey(track), key);
     try {
       await this.request(this.pendingRackOp, name, send, Math.max(this.rpcTimeoutMs, timeout));
     } finally {
@@ -529,7 +532,7 @@ export class WmsdClientStore {
       this.changingSlots.delete(key);
       this.invalidateSlotCache(track, slot);
       if (!this.destroyed && this.transport.isConnected()) this.refreshRackMetadata(track, slot);
-      this.bumpVersion();
+      this.notify(trackKey(track), key);
     }
   }
 
@@ -624,7 +627,7 @@ export class WmsdClientStore {
         130,
       );
     }
-    this.bumpVersion();
+    this.notify(valueScope(norm));
 
     return this.dispatchSet(norm, mode, value, null, prev);
   }
@@ -666,7 +669,7 @@ export class WmsdClientStore {
       updatedAt: Date.now(),
     });
     this.syncPluginParamEntry(norm, value, optionLabel);
-    this.bumpVersion();
+    this.notify(valueScope(norm));
   }
 
   /** Schedule a debounced authoritative batchGet readback for async LV1 parameters. */
@@ -754,7 +757,7 @@ export class WmsdClientStore {
       updatedAt: Date.now(),
     };
     this.values.set(key, optimistic);
-    this.bumpVersion();
+    this.notify(valueScope(norm));
 
     return this.dispatchSet(norm, mode, null, text, prev);
   }
@@ -770,7 +773,7 @@ export class WmsdClientStore {
     } else {
       this.values.delete(key);
     }
-    this.bumpVersion();
+    this.notify(valueScope(norm));
   }
 
   private dispatchSet(
@@ -883,8 +886,7 @@ export class WmsdClientStore {
           this.bumpReconcileTimer();
         }
       } else if (!this.activeGestureKeys.has(key)) {
-        const changed = this.ingestValueEntries([entry]);
-        if (changed) this.bumpVersion();
+        this.ingestValueEntries([entry]);
       }
       for (const w of flight.waiters) w.resolve(entry);
     } else {
@@ -937,19 +939,20 @@ export class WmsdClientStore {
     return id;
   }
 
-  private bumpVersion(): void {
-    this.version += 1;
-    for (const fn of this.versionListeners) {
-      fn();
+  private notify(...scopes: string[]): void {
+    for (const scope of scopes) {
+      this.versions.set(scope, this.getVersion(scope) + 1);
+      this.versionListeners.get(scope)?.forEach(listener => listener());
     }
   }
 
   private syncSubscriptions(force: boolean): void {
+    if (this.destroyed || !this.transport.isConnected()) return;
     const merged = mergeSubscriptions(this.subsByOwner);
     const sig = subscriptionSignature(merged);
     if (!force && sig === this.lastMergedSubSig) return;
     this.lastMergedSubSig = sig;
-    this.transport.sendWmsdSubscribe(merged);
+    if (!force || merged.length) this.transport.sendWmsdSubscribe(merged);
   }
 
   private handleStatus(status: ConnectionStatus): void {
@@ -995,7 +998,7 @@ export class WmsdClientStore {
     this.pendingReconcileAddrs.clear();
     if (this.activeDialog !== null) {
       this.activeDialog = null;
-      this.bumpVersion();
+      this.notify('dialog');
     }
     if (this.reconcileTimer !== null) {
       clearTimeout(this.reconcileTimer);
@@ -1003,7 +1006,8 @@ export class WmsdClientStore {
     }
   }
 
-  private ingestValueEntries(entries: WmsdValueEntry[]): boolean {
+  private ingestValueEntries(entries: WmsdValueEntry[]): void {
+    const scopes = new Set<string>();
     // A change made on LV1 or another client can reuse the same slot.
     // Compare metadata before writing the packet so field order does not matter.
     for (const entry of entries) {
@@ -1021,10 +1025,10 @@ export class WmsdClientStore {
         const slot = entry.sec_type ?? -1;
         if (slot < 0 || slot >= 8) continue;
         this.invalidateSlotCache(track, slot);
+        scopes.add(pluginSlotKey(track, slot));
         this.refreshRackMetadata(track, slot);
       }
     }
-    let changed = false;
     const now = Date.now();
     for (const e of entries) {
       const addr = normalizeWmsdAddr(e);
@@ -1049,10 +1053,10 @@ export class WmsdClientStore {
           this.syncPluginParamEntry(addr, e.value, e.text);
           this.recordDisplayFormat(addr, e.text);
         }
-        changed = true;
+        scopes.add(valueScope(addr));
       }
     }
-    return changed;
+    this.notify(...scopes);
   }
 
   private syncPluginParamEntry(addr: WmsdNormalizedAddr, value: number, text: string): void {
@@ -1096,7 +1100,7 @@ export class WmsdClientStore {
           const k = wmsdKey(e);
           return !this.activeGestureKeys.has(k) && !this.inFlightSetByKey.has(k) && !this.queuedSetByKey.has(k);
         });
-        if (this.ingestValueEntries(safeEntries)) this.bumpVersion();
+        this.ingestValueEntries(safeEntries);
         p.resolve(entries);
         break;
       }
@@ -1107,7 +1111,7 @@ export class WmsdClientStore {
         this.pendingProps.delete(msg.req_id);
         const entries = msg.entries.filter(e => this.currentAddress(e, p.revision));
         for (const e of entries) this.props.set(wmsdKey(e), e);
-        if (entries.length) this.bumpVersion();
+        this.notify(...new Set(entries.map(valueScope)));
         p.resolve(entries);
         break;
       }
@@ -1118,7 +1122,8 @@ export class WmsdClientStore {
         clearTimeout(p.timer);
         this.pendingPluginParams.delete(msg.req_id);
         const old = this.slots.get(key)?.snapshot;
-        if (old && (old.pluginName !== msg.plugin_name || old.subcomp !== msg.subcomp)) {
+        const replaced = old && (old.pluginName !== msg.plugin_name || old.subcomp !== msg.subcomp);
+        if (replaced) {
           this.invalidateSlotCache(msg.track, msg.slot);
           this.refreshRackMetadata(msg.track, msg.slot);
         }
@@ -1155,7 +1160,8 @@ export class WmsdClientStore {
           });
           this.recordDisplayFormat(addr, param.display);
         }
-        this.bumpVersion();
+        if (replaced) this.notify(trackKey(msg.track));
+        this.notify(key);
         p.resolve(snap);
         break;
       }
@@ -1165,7 +1171,7 @@ export class WmsdClientStore {
         if (!p || p.slotKey !== key) break;
         clearTimeout(p.timer);
         this.pendingDisabledParams.delete(msg.req_id);
-        if (msg.supported && updateSlotFlags(this.slotState(key), msg)) this.bumpVersion();
+        if (msg.supported && updateSlotFlags(this.slotState(key), msg)) this.notify(key);
         p.resolve(msg.disabled_params);
         break;
       }
@@ -1235,13 +1241,13 @@ export class WmsdClientStore {
             this.finishInFlightSet(reqId, false, null, `wmsd_set timed out (req_id=${reqId})`);
           }, 65_000);
         }
-        this.bumpVersion();
+        this.notify('dialog');
         break;
       }
       case 'dialog_dismiss': {
         if (this.activeDialog && this.activeDialog.dialog_id === msg.dialog_id) {
           this.activeDialog = null;
-          this.bumpVersion();
+          this.notify('dialog');
         }
         break;
       }
@@ -1261,7 +1267,7 @@ export class WmsdClientStore {
           );
         });
         if (filtered.length > 0) {
-          const changed = this.ingestValueEntries(filtered);
+          this.ingestValueEntries(filtered);
           for (const e of filtered) {
             if (e.group === 4 && e.cid === 11 && e.sec_type >= 0 && e.sec_type < 8) {
               this.scheduleDisabledParamsRefresh(
@@ -1271,7 +1277,6 @@ export class WmsdClientStore {
               );
             }
           }
-          if (changed) this.bumpVersion();
         }
         break;
       }
@@ -1287,117 +1292,68 @@ export class WmsdClientStore {
 
 const NOOP_UNSUB = () => {};
 
-/** Re-render whenever `WmsdClientStore` cache changes. */
-export function useWmsdStoreVersion(store: WmsdClientStore | null): number {
+export function useWmsdStoreVersion(
+  store: WmsdClientStore | null,
+  target: TrackId | 'dialog' | null,
+  slot?: number | null,
+): number {
+  const scope = target === 'dialog' || !target ? target
+    : slot == null ? trackKey(target) : pluginSlotKey(target, slot);
   return useSyncExternalStore(
     useCallback(
-      (onStoreChange) => (store ? store.subscribeVersion(onStoreChange) : NOOP_UNSUB),
-      [store],
+      listener => (store && scope ? store.subscribeVersion(scope, listener) : NOOP_UNSUB),
+      [store, scope],
     ),
-    useCallback(() => (store ? store.getVersion() : 0), [store]),
+    useCallback(() => (store && scope ? store.getVersion(scope) : 0), [store, scope]),
     () => 0,
   );
 }
 
-export interface UseWmsdBatchResult {
-  values: Map<string, WmsdCachedValue>;
-  loading: boolean;
-  error: string | null;
-  refresh: () => void;
-}
-
-/**
- * Fetch a batch of WMSD addresses on mount/change/reconnect, optionally subscribing
- * to live `wmsd_changed` updates under `subKey` (reference-counted).
- */
-export function useWmsdBatch(
+/** Page-owned initial reads and live subscriptions. Only consumers observe cache updates. */
+export function useWmsdSubscription(
   store: WmsdClientStore | null,
   items: WmsdQueryItem[],
-  subKey?: string,
-): UseWmsdBatchResult {
-  const hookId = useId();
-  const version = useWmsdStoreVersion(store);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshTick, setRefreshTick] = useState(0);
-
-  const itemsSig = useMemo(
-    () => items.map((it) => `${wmsdKey(it)}@${it.mode ?? 0}`).join('|'),
-    [items],
-  );
-
-  const stableItems = useMemo(
-    () => items.map((it) => ({ ...normalizeWmsdAddr(it), mode: it.mode ?? 0 })),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [itemsSig],
-  );
-
-  // Reference-counted live subscription derived from queried items
+): void {
+  const owner = useId();
+  const previous = useRef<{ store: WmsdClientStore; keys: Set<string> } | null>(null);
+  const keys = useMemo(() => items.map(it => wmsdKey(it) + '@' + (it.mode ?? 0)), [items]);
+  const signature = keys.join('|');
   useEffect(() => {
-    if (!store || !subKey || stableItems.length === 0) return;
-    const tracksMap = new Map<string, TrackId>();
-    const groupSet = new Set<number>();
-    for (const it of stableItems) {
-      const t: TrackId = { track_type: it.tt, index: it.track };
-      tracksMap.set(trackKey(t), t);
-      groupSet.add(it.group);
+    if (!store || !items.length) {
+      previous.current = null;
+      return;
     }
-    return store.subscribe(`${subKey}:${hookId}`, [
-      {
-        tracks: Array.from(tracksMap.values()),
-        groups: Array.from(groupSet),
-      },
-    ]);
-  }, [store, subKey, hookId, stableItems]);
-
-  // Initial fetch + reconnect re-fetch
-  useEffect(() => {
-    if (!store || stableItems.length === 0) return;
-    let cancelled = false;
-    const run = () => {
-      if (!store.isConnected()) return;
-      setLoading(true);
-      store
-        .batchGet(stableItems)
-        .then(() => {
-          if (!cancelled) {
-            setError(null);
-            setLoading(false);
-          }
-        })
-        .catch((err: unknown) => {
-          if (!cancelled) {
-            setError(err instanceof Error ? err.message : String(err));
-            setLoading(false);
-          }
-        });
+    const byTrack = new Map<string, WmsdSubscription>();
+    for (const item of items) {
+      const track = { track_type: item.tt, index: item.track };
+      const key = trackKey(track);
+      const sub = byTrack.get(key) ?? { tracks: [track], groups: [] as number[] };
+      if (!sub.groups.includes(item.group)) sub.groups.push(item.group);
+      byTrack.set(key, sub);
+    }
+    const unsubscribe = store.subscribe(owner, [...byTrack.values()]);
+    // A focus change should not re-read every strip that stayed subscribed.
+    const prev = previous.current;
+    const added = prev?.store === store
+      ? items.filter((item, i) => !prev.keys.has(keys[i]) || !store.getCachedValue(item)?.ok)
+      : items;
+    previous.current = { store, keys: new Set(keys) };
+    const read = (list: WmsdQueryItem[]) => {
+      if (list.length && store.isConnected()) void store.batchGet(list).catch(() => {});
     };
-    run();
-    const unsubReconnect = store.onReconnect(run);
+    read(added);
+    const offReconnect = store.onReconnect(() => read(items));
     return () => {
-      cancelled = true;
-      unsubReconnect();
+      offReconnect();
+      unsubscribe();
     };
-  }, [store, stableItems, refreshTick]);
-
-  const values = useMemo(() => {
-    const out = new Map<string, WmsdCachedValue>();
-    if (!store) return out;
-    for (const it of stableItems) {
-      const k = wmsdKey(it);
-      const cached = store.getCachedValue(it);
-      if (cached) out.set(k, cached);
-    }
-    return out;
-    // version intentionally triggers recompute when cache updates
-  }, [store, stableItems, version]);
-
-  const refresh = useCallback(() => setRefreshTick((n) => n + 1), []);
-
-  return { values, loading, error, refresh };
+    // The signature includes every address and mode. Strip value changes do not require a read.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [store, owner, signature]);
 }
 
 export interface UsePluginParamsResult {
+  version: number;
   data: CachedPluginParams | null;
   loading: boolean;
   error: string | null;
@@ -1414,7 +1370,7 @@ export function usePluginParams(
   slot: number | null,
 ): UsePluginParamsResult {
   const hookId = useId();
-  const version = useWmsdStoreVersion(store);
+  const version = useWmsdStoreVersion(store, slot === null ? null : track, slot);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -1468,7 +1424,7 @@ export function usePluginParams(
 
   const refresh = useCallback(() => setRefreshTick((n) => n + 1), []);
 
-  return { data, loading, error, refresh };
+  return { data, loading, error, refresh, version };
 }
 
 // ---------------------------------------------------------------------------

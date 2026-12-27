@@ -71,7 +71,7 @@ import {
   type TopBayMode,
   type TrackId,
 } from './types';
-import { WmsdClientStore, useWmsdBatch } from './wmsdClient';
+import { WmsdClientStore, useWmsdSubscription } from './wmsdClient';
 
 const LEFT_LABELS_W = 128;
 const LEFT_GAP_W = 2;
@@ -909,15 +909,15 @@ export function App() {
   );
   const activeBays = useMemo(() => getActiveBayModes(bayConfig), [bayConfig]);
 
-  // Batch-query WMSD ONLY for visible Overview strips (<= 16 strips)
+  // Query once for the bank. Individual strips observe their own cache updates.
   const overviewWmsdItems = useMemo(
     () =>
       isOverviewPage
-        ? getVisibleBayWmsdItems(visibleStrips, activeBays, selectedStrip?.id)
+        ? getVisibleBayWmsdItems(visibleStrips, activeBays, selectedStrip?.id, pinnedRightStrip)
         : [],
-    [isOverviewPage, visibleStrips, activeBays, selectedStrip?.id],
+    [isOverviewPage, visibleStrips, activeBays, selectedStrip?.id, pinnedRightStrip],
   );
-  useWmsdBatch(wmsdStore, overviewWmsdItems, isOverviewPage ? 'overview-bays' : undefined);
+  useWmsdSubscription(wmsdStore, overviewWmsdItems);
 
   const anySoloActive = useMemo(() => allStrips.some((s) => s.solo), [allStrips]);
 

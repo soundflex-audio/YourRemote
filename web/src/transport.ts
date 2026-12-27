@@ -246,7 +246,6 @@ export class YourRemoteTransport {
   private sendRaw: ((msg: ClientReliableMsg) => void) | null = null;
   private subscribedMeters: TrackId[] = [];
   private useExtMeters = false;
-  private wmsdSubs: WmsdSubscription[] = [];
   private pluginGraphSub: { track: TrackId; slot: number } | null = null;
   private generation = 0;
   private statusListeners = new Set<(status: ConnectionStatus, mode: TransportMode) => void>();
@@ -484,7 +483,6 @@ export class YourRemoteTransport {
   }
 
   sendWmsdSubscribe(subs: WmsdSubscription[]): boolean {
-    this.wmsdSubs = subs;
     if (!this.sendRaw) return false;
     this.sendRaw({ type: 'wmsd_subscribe', subs });
     return true;
@@ -530,9 +528,6 @@ export class YourRemoteTransport {
       } else {
         this.sendRaw({ type: 'subscribe_meters', tracks: this.subscribedMeters });
       }
-    }
-    if (this.wmsdSubs.length > 0) {
-      this.sendRaw({ type: 'wmsd_subscribe', subs: this.wmsdSubs });
     }
     if (this.pluginGraphSub) {
       this.sendRaw({

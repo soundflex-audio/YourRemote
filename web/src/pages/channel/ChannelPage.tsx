@@ -39,9 +39,8 @@ import {
 } from '../../patch';
 import {
   usePluginParams,
-  useWmsdBatch,
+  useWmsdSubscription,
   useWmsdStoreVersion,
-  wmsdKey,
   type WmsdClientStore,
 } from '../../wmsdClient';
 import { readTrackDspState } from '../overview/DynEqBay';
@@ -51,6 +50,7 @@ import {
 } from './channelCustomWidgets';
 import {
   buildChannelWmsdQueryItems,
+  getChannelDspItems,
   createChannelGuiTreeBinding,
   type RackSlotSummary,
 } from './channelGuiTreeBinding';
@@ -142,7 +142,6 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
 }) => {
   const effectivePatch = patch ?? EMPTY_PATCH_SNAPSHOT;
   const zipVersion = useZipAssetsVersion();
-  const wmsdVersion = useWmsdStoreVersion(wmsdStore);
   const isMobile = useIsMobileViewport();
 
   const [mobileZone, setMobileZone] = useState<MobileChannelZoneId>('input');
@@ -319,50 +318,35 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     [strip?.id.track_type, strip?.id.index, eligibleAuxBuses],
   );
 
-  const { values: wmsdMap } = useWmsdBatch(
-    wmsdStore,
-    channelQueryItems,
-    strip ? `channel:${strip.id.track_type}:${strip.id.index}` : undefined,
-  );
+  useWmsdSubscription(wmsdStore, channelQueryItems);
+  const wmsdVersion = useWmsdStoreVersion(wmsdStore, strip?.id ?? null);
 
-  // Fetch native LV1 GetCtrlProps (min/max/num_steps) once per selected track for group=1/2/3
-  // so mode=0 writes and normalized readbacks match LV1's exact state range.
+  // DSP properties depend on the track, not its fader or send state.
+  const trackType = strip?.id.track_type;
+  const trackIndex = strip?.id.index;
   useEffect(() => {
-    if (!wmsdStore || !strip) return;
-    const dspAddrs = channelQueryItems
-      .filter((it) => it.group === 1 || it.group === 2 || it.group === 3)
-      .map((it) => ({
-        tt: it.tt,
-        track: it.track,
-        group: it.group,
-        sec_type: it.sec_type,
-        sec_idx: it.sec_idx,
-        cid: it.cid,
-      }));
-    if (dspAddrs.length === 0) return;
+    if (!wmsdStore || trackType === undefined || trackIndex === undefined) return;
+    const dspAddrs = getChannelDspItems({ track_type: trackType, index: trackIndex });
     const run = () => {
-      if (!wmsdStore.isConnected()) return;
-      void wmsdStore.batchGetProps(dspAddrs).catch(() => {});
+      if (wmsdStore.isConnected()) void wmsdStore.batchGetProps(dspAddrs).catch(() => {});
     };
     run();
     return wmsdStore.onReconnect(run);
-  }, [wmsdStore, strip?.id.track_type, strip?.id.index, channelQueryItems]);
+  }, [wmsdStore, trackType, trackIndex]);
 
   const readWmsd = useCallback(
     (group: number, secType: number, cid: number) => {
       if (!strip) return undefined;
-      return wmsdMap.get(
-        wmsdKey({
-          tt: strip.id.track_type,
-          track: strip.id.index,
-          group,
-          sec_type: secType,
-          sec_idx: -1,
-          cid,
-        }),
-      );
+      return wmsdStore?.getCachedValue({
+        tt: strip.id.track_type,
+        track: strip.id.index,
+        group,
+        sec_type: secType,
+        sec_idx: -1,
+        cid,
+      });
     },
-    [strip, wmsdMap],
+    [strip, wmsdStore, wmsdVersion],
   );
 
   // Build 8 rack slot summaries
@@ -400,11 +384,10 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
 
   // Live built-in DSP state (F2/D5/Q4) for EQ Graph / DYN Graph / DeEsser Graph
   const dspState = useMemo(() => {
-    void wmsdMap;
     void wmsdVersion;
     if (!strip) return readTrackDspState(null, { track_type: 0, index: 0 });
     return readTrackDspState(wmsdStore, strip.id);
-  }, [wmsdStore, strip, wmsdMap, wmsdVersion]);
+  }, [wmsdStore, strip, wmsdVersion]);
 
   // Enumerate params for the active inline rack slot as soon as a slot is selected
   const inlineParamRes = usePluginParams(
@@ -770,7 +753,6 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
       allStrips: strips,
       patch: effectivePatch,
       wmsdStore,
-      wmsdMap,
       auxBuses,
       eligibleAuxBuses,
       routeTargets,
@@ -794,7 +776,6 @@ export const ChannelPage: React.FC<ChannelPageProps> = ({
     strips,
     effectivePatch,
     wmsdStore,
-    wmsdMap,
     wmsdVersion,
     auxBuses,
     eligibleAuxBuses,

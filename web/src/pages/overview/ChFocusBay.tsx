@@ -1,7 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Lv1SkinManifest } from '../../lv1Skin';
 import {
-  trackKey,
   type AuxBusInfo,
   type MeterExtReading,
   type MixerOp,
@@ -9,9 +8,8 @@ import {
   type StripState,
   type TrackId,
 } from '../../types';
-import { useWmsdBatch, useWmsdStoreVersion, type WmsdClientStore } from '../../wmsdClient';
+import { useWmsdStoreVersion, type WmsdClientStore } from '../../wmsdClient';
 import { readTrackDspState } from './DynEqBay';
-import { getDynEqWmsdItems, getRackSlotWmsdItems } from './modes';
 import { OvvXmlModule } from './OvvXmlModule';
 import {
   createOverviewCustomWidgets,
@@ -49,7 +47,7 @@ export const ChFocusBay = React.memo(function ChFocusBay({
   onOpenPlugin,
   onOpenChannel,
 }: ChFocusBayProps) {
-  const version = useWmsdStoreVersion(wmsdStore);
+  const version = useWmsdStoreVersion(wmsdStore, strip?.id ?? null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [box, setBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [meterSnap, setMeterSnap] = useState<MeterExtReading | null>(null);
@@ -74,25 +72,6 @@ export const ChFocusBay = React.memo(function ChFocusBay({
     ro.observe(el);
     return () => ro.disconnect();
   }, [Boolean(strip)]);
-
-  const queryItems = useMemo(() => {
-    if (!strip) return [];
-    const tt = strip.id.track_type;
-    const tr = strip.id.index;
-    return [
-      ...getDynEqWmsdItems(strip.id),
-      ...getRackSlotWmsdItems(strip.id),
-      { tt, track: tr, group: 0, sec_type: -1, sec_idx: -1, cid: 6, mode: 0 },
-      { tt, track: tr, group: 0, sec_type: -1, sec_idx: -1, cid: 17, mode: 0 },
-      { tt, track: tr, group: 0, sec_type: 0, sec_idx: 0, cid: 18, mode: 0 },
-      { tt, track: tr, group: 0, sec_type: 0, sec_idx: 1, cid: 18, mode: 0 },
-      { tt, track: tr, group: 0, sec_type: 1, sec_idx: 0, cid: 18, mode: 0 },
-      { tt, track: tr, group: 0, sec_type: 1, sec_idx: 1, cid: 18, mode: 0 },
-      { tt, track: tr, group: 3, sec_type: 0, sec_idx: -1, cid: 7, mode: 0 },
-    ];
-  }, [strip?.id.track_type, strip?.id.index]);
-
-  useWmsdBatch(wmsdStore, queryItems, 'ovv-ch-focus');
 
   useEffect(() => {
     if (!wmsdStore || !strip) {

@@ -1,14 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { Lv1SkinManifest } from '../../lv1Skin';
 import {
-  trackKey,
-  type AuxBusInfo,
   type MeterExtReading,
   type StripState,
   type TrackId,
 } from '../../types';
-import { useWmsdBatch, useWmsdStoreVersion, type WmsdClientStore } from '../../wmsdClient';
-import { getDuganIemWmsdItems } from './modes';
+import { useWmsdStoreVersion, type WmsdClientStore } from '../../wmsdClient';
 import { OvvXmlModule } from './OvvXmlModule';
 import { createOverviewGuiTreeBinding } from './overviewGuiTreeBinding';
 import { readRackSlotsFromStore } from './RackBay';
@@ -18,13 +15,10 @@ export interface DuganIemBayProps {
   strip: StripState;
   skin: Lv1SkinManifest;
   wmsdStore?: WmsdClientStore | null;
-  auxBuses?: AuxBusInfo[];
-  flippedAux?: AuxBusInfo | null;
   selected?: boolean;
   rotated90?: boolean;
   onOpenPlugin?: (track: TrackId, slot: number) => void;
   onSelect?: (key: string) => void;
-  skipFetch?: boolean;
 }
 
 /**
@@ -40,21 +34,11 @@ export const DuganIemBay = React.memo(function DuganIemBay({
   mode,
   strip,
   wmsdStore = null,
-  auxBuses,
-  flippedAux = null,
   selected = false,
   onSelect,
-  skipFetch = false,
 }: DuganIemBayProps) {
-  const version = useWmsdStoreVersion(wmsdStore);
+  const version = useWmsdStoreVersion(wmsdStore, strip.id);
   const [meterSnap, setMeterSnap] = useState<MeterExtReading | null>(null);
-
-  const firstAuxIdx = flippedAux?.aux_index ?? auxBuses?.[0]?.aux_index;
-  const queryItems = useMemo(
-    () => (skipFetch ? [] : getDuganIemWmsdItems(strip.id, mode, firstAuxIdx)),
-    [skipFetch, strip.id.track_type, strip.id.index, mode, firstAuxIdx],
-  );
-  useWmsdBatch(skipFetch ? null : wmsdStore, queryItems, `ovv-${mode}-${trackKey(strip.id)}`);
 
   const loadedSlot = useMemo(() => {
     void version;

@@ -1,5 +1,5 @@
-import type { MixerViewId, StripState, TopBayMode, TrackId, WmsdQueryItem } from '../../types';
-import { wmsdKey } from '../../wmsdClient';
+import type { StripState, TopBayMode, TrackId, WmsdQueryItem } from '../../types';
+import { wmsdKey } from '../../wmsdClient.ts';
 
 /**
  * Exact eMotion LV1 Overview Bay mode union.
@@ -172,7 +172,7 @@ export function bayNeedsExtMeters(activeBays: ReadonlyArray<OverviewBayMode>): b
 }
 
 // ---------------------------------------------------------------------------
-// Scoped WMSD Batch Query Builders (strictly <=16 visible strips)
+// Overview WMSD queries for the visible bank, pinned strip and Ch Focus
 // ---------------------------------------------------------------------------
 
 const MAX_VISIBLE_BAY_STRIPS = 16;
@@ -271,16 +271,18 @@ export function getDuganIemWmsdItems(
 }
 
 /**
- * Build a deduplicated WMSD batch query scoped strictly to visible strips (<=16 strips)
+ * Build one deduplicated WMSD query for visible strips and the pinned strip
  * for whichever Overview bays are currently active.
  */
 export function getVisibleBayWmsdItems(
   strips: ReadonlyArray<StripState>,
   activeBays: ReadonlyArray<OverviewBayMode>,
   selectedTrack?: TrackId | null,
+  pinned?: StripState | null,
 ): WmsdQueryItem[] {
-  if (strips.length === 0 || activeBays.length === 0) return [];
+  if (activeBays.length === 0) return [];
   const visible = strips.slice(0, MAX_VISIBLE_BAY_STRIPS);
+  if (pinned) visible.push(pinned);
   const baySet = new Set<OverviewBayMode>(activeBays);
   const seen = new Set<string>();
   const out: WmsdQueryItem[] = [];
@@ -324,6 +326,16 @@ export function getVisibleBayWmsdItems(
     if (focusTrack) {
       pushUnique(getRackSlotWmsdItems(focusTrack));
       pushUnique(getDynEqWmsdItems(focusTrack));
+      const { track_type: tt, index: tr } = focusTrack;
+      pushUnique([
+        { tt, track: tr, group: 0, sec_type: -1, sec_idx: -1, cid: 6, mode: 0 },
+        { tt, track: tr, group: 0, sec_type: -1, sec_idx: -1, cid: 17, mode: 0 },
+        { tt, track: tr, group: 0, sec_type: 0, sec_idx: 0, cid: 18, mode: 0 },
+        { tt, track: tr, group: 0, sec_type: 0, sec_idx: 1, cid: 18, mode: 0 },
+        { tt, track: tr, group: 0, sec_type: 1, sec_idx: 0, cid: 18, mode: 0 },
+        { tt, track: tr, group: 0, sec_type: 1, sec_idx: 1, cid: 18, mode: 0 },
+        { tt, track: tr, group: 3, sec_type: 0, sec_idx: -1, cid: 7, mode: 0 },
+      ]);
     }
   }
 

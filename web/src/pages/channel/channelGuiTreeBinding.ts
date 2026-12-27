@@ -23,7 +23,7 @@ import {
 import { EMPTY_PATCH_SNAPSHOT } from '../../patch/contract';
 import { formatInputShortLabel, formatSideChainLabel } from '../../patch/patchModel';
 import type { WmsdCachedValue, WmsdClientStore } from '../../wmsdClient';
-import { getDynEqWmsdItems } from '../overview/modes';
+import { getDynEqWmsdItems, getRackSlotWmsdItems } from '../overview/modes';
 
 const TAP_LABELS = ['INP', 'PRE', 'PST', 'PSP'] as const;
 const EQ_TYPE_LABELS = ['Bell', 'LoShlf', 'HiShlf', 'HPF'] as const;
@@ -66,6 +66,17 @@ function readBool(entry: WmsdCachedValue | undefined): boolean {
   return txt === 'on' || txt === 'in' || txt === 'true';
 }
 
+export function getChannelDspItems(track: TrackId): WmsdQueryItem[] {
+  const { track_type: tt, index: tr } = track;
+  return [
+    // Built-in Filter / DYN / EQ (reuses verified group=1/2/3 queries)
+    ...getDynEqWmsdItems(track),
+    // Additional DYN DeEsser type (group=2, sec_type=5, cid=16) and EQ link (group=3, sec_type=0, cid=7)
+    { tt, track: tr, group: 2, sec_type: 5, sec_idx: -1, cid: 16, mode: 0 },
+    { tt, track: tr, group: 3, sec_type: 0, sec_idx: -1, cid: 7, mode: 0 },
+  ];
+}
+
 export interface RackSlotSummary {
   slot: number;
   populated: boolean;
@@ -104,19 +115,9 @@ export function buildChannelWmsdQueryItems(
     { tt, track: tr, group: 0, sec_type: 0, sec_idx: 1, cid: 18, mode: 0 },
     { tt, track: tr, group: 0, sec_type: 1, sec_idx: 0, cid: 18, mode: 0 },
     { tt, track: tr, group: 0, sec_type: 1, sec_idx: 1, cid: 18, mode: 0 },
-    // Built-in Filter / DYN / EQ (reuses verified group=1/2/3 queries)
-    ...getDynEqWmsdItems(track),
-    // Additional DYN DeEsser type (group=2, sec_type=5, cid=16) and EQ link (group=3, sec_type=0, cid=7)
-    { tt, track: tr, group: 2, sec_type: 5, sec_idx: -1, cid: 16, mode: 0 },
-    { tt, track: tr, group: 3, sec_type: 0, sec_idx: -1, cid: 7, mode: 0 },
+    ...getChannelDspItems(track),
+    ...getRackSlotWmsdItems(track),
   ];
-
-  // Rack 8 slots
-  for (let s = 0; s < 8; s++) {
-    for (const cid of [0, 1, 3, 4, 6, 21]) {
-      items.push({ tt, track: tr, group: 4, sec_type: s, sec_idx: -1, cid, mode: 0 });
-    }
-  }
 
   // Aux send tap points
   for (const bus of eligibleAuxBuses) {
@@ -139,7 +140,6 @@ export interface ChannelGuiTreeBindingContext {
   allStrips?: ReadonlyArray<StripState>;
   patch?: PatchSnapshot;
   wmsdStore: WmsdClientStore | null;
-  wmsdMap: ReadonlyMap<string, WmsdCachedValue>;
   auxBuses: ReadonlyArray<AuxBusInfo>;
   eligibleAuxBuses: ReadonlyArray<AuxBusInfo>;
   routeTargets: RouteTargets;
@@ -175,7 +175,6 @@ export function createChannelGuiTreeBinding(
     allStrips = [],
     patch = EMPTY_PATCH_SNAPSHOT,
     wmsdStore,
-    wmsdMap,
     eligibleAuxBuses,
     routeTargets,
     activeRouteKeys,
@@ -203,8 +202,7 @@ export function createChannelGuiTreeBinding(
     cid: number,
     secIdx = -1,
   ): WmsdCachedValue | undefined => {
-    const k = `${tt}:${tr}:${group}:${secType}:${secIdx}:${cid}`;
-    return wmsdMap.get(k) ?? wmsdStore?.getCachedValue({
+    return wmsdStore?.getCachedValue({
       tt,
       track: tr,
       group,

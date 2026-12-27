@@ -68,7 +68,7 @@ export interface HostDialogModalProps {
  * built on `@radix-ui/react-alert-dialog` for portal isolation and focus trapping.
  */
 export const HostDialogModal: React.FC<HostDialogModalProps> = ({ store }) => {
-  useWmsdStoreVersion(store);
+  useWmsdStoreVersion(store, 'dialog');
   const dialog = store?.getActiveDialog() ?? null;
 
   if (!dialog || !store) return null;

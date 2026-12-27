@@ -352,7 +352,7 @@ export const PluginPreviewHarness: React.FC = () => {
   const wmsdStoreRef = useRef<WmsdClientStore | null>(null);
   const initialScanDoneRef = useRef(false);
 
-  const storeVersion = useWmsdStoreVersion(wmsdStore);
+  const storeVersion = useWmsdStoreVersion(wmsdStore, activeLiveSlot?.track ?? null, activeLiveSlot?.slot);
 
   useEffect(() => {
     liveSlotsRef.current = liveSlots;

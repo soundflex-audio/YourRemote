@@ -132,7 +132,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
   onOpenPatchTab,
   registerMeter,
 }: ChannelStripProps) {
-  const version = useWmsdStoreVersion(wmsdStore);
+  const version = useWmsdStoreVersion(wmsdStore, strip.id);
   const tk = trackKey(strip.id);
   const isMaster =
     isMasterPinned ||
@@ -360,7 +360,6 @@ export const ChannelStrip = React.memo(function ChannelStrip({
           selected={selected}
           onOpenPlugin={onOpenPlugin}
           onSelect={onSelect}
-          skipFetch
         />
       );
     }
@@ -373,7 +372,6 @@ export const ChannelStrip = React.memo(function ChannelStrip({
           selected={selected}
           onOpenChannel={onOpenChannel}
           onSelect={onSelect}
-          skipFetch
         />
       );
     }
@@ -406,13 +404,10 @@ export const ChannelStrip = React.memo(function ChannelStrip({
           strip={strip}
           skin={skin}
           wmsdStore={wmsdStore}
-          auxBuses={allAuxBuses ?? auxBayBuses}
-          flippedAux={flippedAux}
           selected={selected}
           rotated90={rotated90}
           onOpenPlugin={onOpenPlugin}
           onSelect={onSelect}
-          skipFetch
         />
       );
     }

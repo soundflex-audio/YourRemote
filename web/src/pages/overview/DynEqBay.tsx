@@ -1,14 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { DynSpec, EqBandSpec, EqBandType, FilterSpec } from '../../guitree/custom/dspMath';
 import type { Lv1SkinManifest } from '../../lv1Skin';
-import { trackKey, type MeterExtReading, type StripState, type TrackId } from '../../types';
+import { type MeterExtReading, type StripState, type TrackId } from '../../types';
 import {
-  useWmsdBatch,
   useWmsdStoreVersion,
   type WmsdCachedValue,
   type WmsdClientStore,
 } from '../../wmsdClient';
-import { getDynEqWmsdItems } from './modes';
 import { OvvXmlModule } from './OvvXmlModule';
 import {
   createOverviewCustomWidgets,
@@ -23,7 +21,6 @@ export interface DynEqBayProps {
   selected?: boolean;
   onOpenChannel?: (track: TrackId) => void;
   onSelect?: (key: string) => void;
-  skipFetch?: boolean;
 }
 
 export interface ParsedTrackDspState {
@@ -231,16 +228,9 @@ export const DynEqBay = React.memo(function DynEqBay({
   selected = false,
   onOpenChannel,
   onSelect,
-  skipFetch = false,
 }: DynEqBayProps) {
-  const version = useWmsdStoreVersion(wmsdStore);
+  const version = useWmsdStoreVersion(wmsdStore, strip.id);
   const [meterSnap, setMeterSnap] = useState<MeterExtReading | null>(null);
-
-  const queryItems = useMemo(
-    () => (skipFetch ? [] : getDynEqWmsdItems(strip.id)),
-    [skipFetch, strip.id.track_type, strip.id.index],
-  );
-  useWmsdBatch(skipFetch ? null : wmsdStore, queryItems, `ovv-dyneq-${trackKey(strip.id)}`);
 
   useEffect(() => {
     if (!wmsdStore) {
