@@ -3,6 +3,7 @@
 /web/dist
 *.log
 *.pdb
+tools/vst-capture/Cargo.lock
 tools/vst-capture/captures/
 tools/vst-capture/target/
 tools/web-capture/captures/

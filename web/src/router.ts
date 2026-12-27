@@ -129,7 +129,7 @@ function decodeBayQuery(
 
 /**
  * Parse initial console route state from `window.location.search`.
- * Stateless: reads strictly from the URL (never localStorage / sessionStorage).
+ * Stateless: derives initial state solely from the URL query string.
  */
 export function readRouteFromLocation(): ConsoleRouteState {
   let page: ConsolePageId = 'mixer1';

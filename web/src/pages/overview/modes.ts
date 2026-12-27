@@ -106,7 +106,7 @@ export const LV1_DEFAULT_MODE_PRESETS: ReadonlyArray<ModePresetDef> = [
 const BAY_MODE_SET = new Set<string>(OVERVIEW_BAY_MODES);
 const PRESET_ID_SET = new Set<string>(LV1_DEFAULT_MODE_PRESETS.map((p) => p.id));
 
-/** Map legacy TopBayMode ('route' -> 'group-route') and unknown strings cleanly. */
+/** Normalize TopBayMode aliases (such as 'route' -> 'group-route') and unknown strings. */
 export function normalizeBayMode(mode: LegacyOrOverviewBayMode | string | undefined): OverviewBayMode {
   if (!mode) return 'off';
   if (mode === 'route') return 'group-route';

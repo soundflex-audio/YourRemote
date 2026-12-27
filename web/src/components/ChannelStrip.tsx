@@ -51,7 +51,7 @@ export interface ChannelStripProps {
   allAuxBuses?: AuxBusInfo[];
   flippedAux: AuxBusInfo | null;
   mixBussFlipOverride?: boolean;
-  /** Retained optional for App.tsx compatibility; Mix Buss toggle lives strictly on Channel page. */
+  /** Optional callback; Mix Buss toggling is controlled on the Channel page. */
   onToggleMixBussFlip?: (key: string) => void;
   routeSet: Set<string>;
   routes: InternalRoute[];

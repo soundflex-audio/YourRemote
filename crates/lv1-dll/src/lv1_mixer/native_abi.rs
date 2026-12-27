@@ -447,10 +447,9 @@ fn read_graph_sub_seq(param_ptr: usize, active_setup: u32) -> Option<i16> {
 /// `sCONTROL_PARAM` layout:
 /// - `param_type` (`*(u32*)(param_ptr + 224)`): `0` indicates a discrete parameter.
 /// - `num_states` (`*(u32*)(param_ptr + 864)`): discrete state count.
-/// - `state` (`*(f64*)(param_ptr + 160 + active_setup * 8)`):
-///   holds integer `0..=(num_states - 1)` for discrete params and `0.0..=1000.0` for continuous params.
-/// - `current_image_idx` (`*(i32*)(param_ptr + 1344)`):
-///   when `>= 0`, overrides the `AlgBitmap` frame index.
+/// - `state` (`*(f64*)(param_ptr + 160 + active_setup * 8)`): integer `0..=(num_states - 1)` for
+///   discrete params and `0.0..=1000.0` for continuous params.
+/// - `current_image_idx` (`*(i32*)(param_ptr + 1344)`): when `>= 0`, overrides the `AlgBitmap` frame index.
 pub(crate) fn normalize_alg_param_state(
     param_type: u32,
     num_states: u32,

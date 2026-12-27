@@ -1,8 +1,8 @@
 //! Runtime read-only asset gateway for eMotion LV1 (`Overview.bundle`, `EMO-Track.bundle`),
 //! installed Waves plugins (`Plug-Ins V17/*.bundle`), and local `Montserrat` fonts.
 //!
-//! Zero Waves assets are committed to the repository, and zero ZIP repacking is performed on
-//! the LV1 console PC: raw `.zip` archives (`Webp.zip`, `PNG_.zip`) and `.xml` files are
+//! Serves installed assets read-only from disk without repacking on the LV1 host:
+//! raw `.zip` archives (`Webp.zip`, `PNG_.zip`) and `.xml` files are
 //! streamed directly from disk with `ETag` + immutable caching so the browser unpacks them
 //! lazily in memory via `JSZip`.
 

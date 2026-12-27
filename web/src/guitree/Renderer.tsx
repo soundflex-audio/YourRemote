@@ -172,7 +172,7 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
   fallback,
   overlay,
 }) => {
-  // Re-render automatically once JSZip finishes unpacking the bundle's raw ZIP(s)
+  // Re-render automatically once the bundle's sprite ZIP(s) finish unpacking
   const zipVersion = useSyncExternalStore(
     subscribeZipStore,
     getZipStoreVersion,

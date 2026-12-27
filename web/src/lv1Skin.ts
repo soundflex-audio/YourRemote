@@ -63,13 +63,13 @@ export const DEFAULT_SKIN_MANIFEST: Lv1SkinManifest = {
   },
 };
 
-/** 1x1 transparent GIF placeholder returned while a bundle's raw ZIP is unpacking in JSZip. */
+/** 1x1 transparent GIF placeholder returned while a bundle's sprite ZIP is unpacking. */
 export const TRANSPARENT_PIXEL =
   'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
 /**
  * Subscribe a React component to `zipStore` unpack completions so sprites resolved via
- * `lv1SpriteUrl` / `bundleSpriteUrl` paint immediately once JSZip finishes unpacking.
+ * `lv1SpriteUrl` / `bundleSpriteUrl` paint immediately once sprite unpacking completes.
  */
 export function useZipAssetsVersion(): number {
   return useSyncExternalStore(subscribeZipStore, getZipStoreVersion, getZipStoreVersion);

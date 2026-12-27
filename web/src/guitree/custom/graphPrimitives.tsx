@@ -1,7 +1,7 @@
 /**
  * Shared low-level Canvas 2D & Waves `<DrawClass>` rendering primitives.
- * Strictly zero plugin-specific assumptions or generic UI chrome — every plugin widget
- * owns its exact native geometry, parameter mapping, colors, and interaction semantics.
+ * Plugin-agnostic helpers only; each plugin widget owns its native geometry, parameter
+ * mapping, colors, and interaction semantics.
  */
 import React from 'react';
 import {
