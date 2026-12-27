@@ -46,8 +46,8 @@ export interface MixerStoreState {
   setCommandError: (error: string | null) => void;
   setPendingTracks: (tracks: Set<string>) => void;
   addPendingTrack: (trackKeyStr: string) => void;
-  applySnapshot: (msg: SnapshotMsg) => void;
-  applyDelta: (patch: StatePatch) => void;
+  applySnapshot: (msg: SnapshotMsg, filterStrip?: (strip: StripState) => StripState) => void;
+  applyDelta: (patch: StatePatch, filterStrip?: (strip: StripState) => StripState) => void;
   applyOptimisticOp: (op: MixerOp) => void;
   reset: () => void;
 }
@@ -115,11 +115,12 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
       return { pendingTracks: next };
     }),
 
-  applySnapshot: (msg) =>
+  applySnapshot: (msg, filterStrip) =>
     set((prev) => {
       const stripsMap = new Map<string, StripState>();
       for (const s of msg.strips) {
-        stripsMap.set(trackKey(s.id), s);
+        const nextStrip = filterStrip ? filterStrip(s) : s;
+        stripsMap.set(trackKey(nextStrip.id), nextStrip);
       }
       return {
         stripsMap,
@@ -137,12 +138,13 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
       };
     }),
 
-  applyDelta: (patch) =>
+  applyDelta: (patch, filterStrip) =>
     set((prev) => {
       switch (patch.kind) {
         case 'strip_updated': {
+          const nextStrip = filterStrip ? filterStrip(patch.strip) : patch.strip;
           const next = new Map(prev.stripsMap);
-          next.set(trackKey(patch.strip.id), patch.strip);
+          next.set(trackKey(nextStrip.id), nextStrip);
           return { stripsMap: next };
         }
         case 'mute_group_updated': {

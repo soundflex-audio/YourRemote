@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { finishCommand } from './commandAck';
+import { CommandCoalescer } from './commandAck';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { runSessionAssetPreload, type PreloadProgress } from './assetPreloader';
 import { ChannelMenu } from './components/ChannelMenu';
@@ -182,7 +182,7 @@ export function App() {
 
   const mixerViewportRef = useRef<HTMLDivElement | null>(null);
   const transportRef = useRef<YourRemoteTransport | null>(null);
-  const pendingCmdMap = useRef(new Map<number, string>());
+  const commandCoalescerRef = useRef<CommandCoalescer>(new CommandCoalescer());
   const stripMeterListenersRef = useRef<Map<string, (m: MeterReading) => void>>(new Map());
   const miniMeterListenersRef = useRef<Map<string, Map<string, (m: MeterReading) => void>>>(
     new Map(),
@@ -294,23 +294,28 @@ export function App() {
       onStatusChange: (st, m) => {
         const mixer = useMixerStore.getState();
         if (st === 'reconnecting') {
-          if (pendingCmdMap.current.size) {
+          if (commandCoalescerRef.current.hasPending()) {
             mixer.setCommandError('连接中断，部分操作结果未知。重连后请核对调音台状态。');
           }
-          pendingCmdMap.current.clear();
-          mixer.setPendingTracks(new Set());
+          mixer.setPendingTracks(commandCoalescerRef.current.resetOnDisconnect());
         }
         mixer.setConnectionStatus(st, m);
       },
       onReliableMsg: (msg) => {
         const mixer = useMixerStore.getState();
+        const coalescer = commandCoalescerRef.current;
         if (msg.type === 'snapshot') {
-          mixer.applySnapshot(msg);
+          mixer.applySnapshot(msg, (strip) => coalescer.filterIncomingStrip(strip, msg.rev));
         } else if (msg.type === 'delta') {
-          mixer.applyDelta(msg.patch);
+          mixer.applyDelta(msg.patch, (strip) => coalescer.filterIncomingStrip(strip, msg.rev));
         } else if (msg.type === 'ack') {
           mixer.setPendingTracks(
-            finishCommand(pendingCmdMap.current, msg, mixer.setCommandError, () => tr.requestSync()),
+            coalescer.onAck(
+              msg,
+              (nextOp) => tr.sendCommand(nextOp),
+              mixer.setCommandError,
+              () => tr.requestSync(),
+            ),
           );
         }
       },
@@ -799,16 +804,12 @@ export function App() {
     const tr = transportRef.current;
     if (!tr) return;
     const mixer = useMixerStore.getState();
-    const cmdId = tr.sendCommand(op);
-    if (cmdId === null) {
+    const res = commandCoalescerRef.current.submit(op, (nextOp) => tr.sendCommand(nextOp));
+    if (!res.ok) {
       mixer.setCommandError('未连接调音台，操作未发送。');
       return;
     }
-    const tk = 'track' in op && op.track ? trackKey(op.track) : '';
-    pendingCmdMap.current.set(cmdId, tk);
-    if (tk) {
-      mixer.addPendingTrack(tk);
-    }
+    mixer.setPendingTracks(res.pendingTracks);
     mixer.applyOptimisticOp(op);
   }, []);
 

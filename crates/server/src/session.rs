@@ -1,16 +1,20 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
-use futures_util::{stream, Stream};
+use futures_util::stream::FuturesUnordered;
+use futures_util::Stream;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 
 use yourremote_core::{
     filter_wmsd_events, is_wmsd_write_allowed, ClientReliableMsg, MeterExtSample, MeterSample,
-    MixerBackend, MixerStore, ProbeState, ServerReliableMsg, TrackId, WmsdSubscription,
-    MAX_WMSD_BATCH,
+    MixerBackend, MixerOp, MixerStore, ProbeState, ServerReliableMsg, TrackId, WmsdAddr,
+    WmsdSubscription, MAX_WMSD_BATCH,
 };
 
 use crate::cert::EphemeralTlsCert;
@@ -44,40 +48,235 @@ pub fn filter_broadcast_for_client(
     }
 }
 
-// One ordered RPC stream per connection, polled alongside socket input and
-// broadcasts. Dropping the connection drops queued work, with no detached worker.
+const MAX_CONCURRENT_REQUESTS_PER_CLIENT: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RequestLane {
+    Fader(TrackId),
+    InputFader(TrackId),
+    Pan(TrackId),
+    PanWidth(TrackId),
+    PanRotate(TrackId),
+    PreampGain(TrackId, u8),
+    Trim(TrackId, u8),
+    SendLevel(TrackId, u16),
+    SendPan(TrackId, u16),
+    MatrixInputGain(TrackId, u8),
+    TrackDiscrete(TrackId),
+    GlobalControl,
+    WmsdWrite(WmsdAddr),
+    PluginSlot(TrackId, u8),
+}
+
+fn request_lane(msg: &ClientReliableMsg) -> Option<RequestLane> {
+    match msg {
+        ClientReliableMsg::Command { op, .. } => Some(match op {
+            MixerOp::SetFader { track, .. } => RequestLane::Fader(*track),
+            MixerOp::SetInputFader { track, .. } => RequestLane::InputFader(*track),
+            MixerOp::SetPan { track, .. } => RequestLane::Pan(*track),
+            MixerOp::SetPanWidth { track, .. } => RequestLane::PanWidth(*track),
+            MixerOp::SetPanRotate { track, .. } => RequestLane::PanRotate(*track),
+            MixerOp::SetPreampGain { track, leg, .. } => RequestLane::PreampGain(*track, *leg),
+            MixerOp::SetTrim { track, leg, .. } => RequestLane::Trim(*track, *leg),
+            MixerOp::SetSendLevel {
+                track, aux_index, ..
+            } => RequestLane::SendLevel(*track, *aux_index),
+            MixerOp::SetSendPan {
+                track, aux_index, ..
+            } => RequestLane::SendPan(*track, *aux_index),
+            MixerOp::SetMatrixInputGain { track, slot, .. } => {
+                RequestLane::MatrixInputGain(*track, *slot)
+            }
+            other => match other.track() {
+                Some(track) => RequestLane::TrackDiscrete(track),
+                None => RequestLane::GlobalControl,
+            },
+        }),
+        ClientReliableMsg::WmsdSet { addr, .. } => Some(RequestLane::WmsdWrite(*addr)),
+        ClientReliableMsg::WmsdSetPluginAlgParam { track, slot, .. }
+        | ClientReliableMsg::WmsdPluginPresetAction { track, slot, .. }
+        | ClientReliableMsg::WmsdLoadPlugin { track, slot, .. }
+        | ClientReliableMsg::WmsdRemovePlugin { track, slot, .. } => {
+            Some(RequestLane::PluginSlot(*track, *slot))
+        }
+        _ => None,
+    }
+}
+
+fn is_instant_session_msg(msg: &ClientReliableMsg) -> bool {
+    matches!(
+        msg,
+        ClientReliableMsg::Sync { .. }
+            | ClientReliableMsg::SubscribeMeters { .. }
+            | ClientReliableMsg::SubscribeExtMeters { .. }
+            | ClientReliableMsg::Ping { .. }
+            | ClientReliableMsg::WmsdSubscribe { .. }
+            | ClientReliableMsg::SubscribePluginGraph { .. }
+            | ClientReliableMsg::DialogReply { .. }
+    )
+}
+
+type InFlightFuture =
+    Pin<Box<dyn Future<Output = (Option<RequestLane>, Vec<ServerReliableMsg>)> + Send>>;
+
+pub struct RequestStream {
+    state: Arc<AppState>,
+    client: u64,
+    rx: mpsc::Receiver<(Instant, ClientReliableMsg)>,
+    rx_closed: bool,
+    session: ClientSessionState,
+    deferred: VecDeque<(Instant, ClientReliableMsg)>,
+    active_lanes: HashSet<RequestLane>,
+    in_flight: FuturesUnordered<InFlightFuture>,
+}
+
+impl RequestStream {
+    fn handle_instant_msg(&mut self, msg: ClientReliableMsg) -> Vec<ServerReliableMsg> {
+        match msg {
+            ClientReliableMsg::Sync { last_rev: _ } => {
+                self.state.backend.request_resync();
+                vec![self.state.make_snapshot()]
+            }
+            ClientReliableMsg::SubscribeMeters { tracks } => {
+                self.session.subscribed_tracks = tracks.clone();
+                self.session.use_ext_meters = false;
+                self.state.update_client_meters(self.client, tracks);
+                Vec::new()
+            }
+            ClientReliableMsg::SubscribeExtMeters { tracks } => {
+                self.session.subscribed_tracks = tracks.clone();
+                self.session.use_ext_meters = true;
+                self.state.update_client_meters(self.client, tracks);
+                Vec::new()
+            }
+            ClientReliableMsg::Ping { ts_ms } => vec![ServerReliableMsg::Pong {
+                ts_ms,
+                server_rev: self.state.store.rev(),
+            }],
+            ClientReliableMsg::WmsdSubscribe { mut subs } => {
+                subs.truncate(64);
+                self.session.wmsd_subs = subs.clone();
+                self.state.update_client_wmsd_subs(self.client, subs);
+                Vec::new()
+            }
+            ClientReliableMsg::SubscribePluginGraph { track, slot } => {
+                self.session.plugin_graph_sub = match (track, slot) {
+                    (Some(t), Some(s)) if s < 8 => Some((t, s)),
+                    _ => None,
+                };
+                Vec::new()
+            }
+            ClientReliableMsg::DialogReply { dialog_id, result } => {
+                let _ = self.state.backend.reply_dialog(dialog_id, result);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn dispatch_ready(&mut self) -> Option<Vec<ServerReliableMsg>> {
+        let mut idx = 0;
+        while idx < self.deferred.len()
+            && self.in_flight.len() < MAX_CONCURRENT_REQUESTS_PER_CLIENT
+        {
+            let lane = request_lane(&self.deferred[idx].1);
+            if lane.as_ref().is_some_and(|l| self.active_lanes.contains(l)) {
+                idx += 1;
+                continue;
+            }
+            let (at, msg) = self.deferred.remove(idx).expect("checked bounds");
+            // Do not replay a backlog of old controls after a long modal wait or plugin load.
+            // Reply with an explicit expiration error so the client resyncs without dropping the socket.
+            if at.elapsed() >= Duration::from_secs(2) {
+                if let Some(reply) = expired_write_reply(&msg, self.state.store.rev()) {
+                    return Some(vec![reply]);
+                }
+            }
+            if let Some(ref l) = lane {
+                self.active_lanes.insert(l.clone());
+            }
+            let state = Arc::clone(&self.state);
+            let client = self.client;
+            let mut session_copy = self.session.clone();
+            self.in_flight.push(Box::pin(async move {
+                let replies = state.handle_client_msg(client, msg, &mut session_copy).await;
+                (lane, replies)
+            }));
+        }
+        None
+    }
+}
+
+impl Stream for RequestStream {
+    type Item = (Vec<ServerReliableMsg>, ClientSessionState);
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // 1. Drain incoming messages (handling instant session/subscription/ping/sync immediately).
+        while !self.rx_closed && self.deferred.len() < 128 {
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some((at, msg))) => {
+                    if is_instant_session_msg(&msg) {
+                        let replies = self.handle_instant_msg(msg);
+                        return Poll::Ready(Some((replies, self.session.clone())));
+                    }
+                    self.deferred.push_back((at, msg));
+                }
+                Poll::Ready(None) => {
+                    self.rx_closed = true;
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+
+        // 2. Launch all non-conflicting deferred RPCs concurrently (up to per-client cap).
+        if let Some(expired_replies) = self.dispatch_ready() {
+            return Poll::Ready(Some((expired_replies, self.session.clone())));
+        }
+
+        // 3. Poll in-flight backend futures; releasing a lane immediately dispatches its next queued op.
+        if !self.in_flight.is_empty() {
+            match Pin::new(&mut self.in_flight).poll_next(cx) {
+                Poll::Ready(Some((lane, replies))) => {
+                    if let Some(l) = lane {
+                        self.active_lanes.remove(&l);
+                    }
+                    return Poll::Ready(Some((replies, self.session.clone())));
+                }
+                Poll::Ready(None) | Poll::Pending => {}
+            }
+        }
+
+        if self.rx_closed && self.deferred.is_empty() && self.in_flight.is_empty() {
+            return Poll::Ready(None);
+        }
+
+        Poll::Pending
+    }
+}
+
+// Per-connection concurrent RPC dispatcher, polled alongside socket input and broadcasts.
+// Independent controls/faders/reads run concurrently up to MAX_CONCURRENT_REQUESTS_PER_CLIENT,
+// while operations on the same control or plugin slot remain strictly FIFO-ordered.
+// Dropping the connection drops queued and in-flight work, with no detached worker.
 pub struct Requests {
     tx: mpsc::Sender<(Instant, ClientReliableMsg)>,
 }
 
 impl Requests {
-    pub fn new(
-        state: Arc<AppState>,
-        client: u64,
-    ) -> (
-        Self,
-        impl Stream<Item = (Vec<ServerReliableMsg>, ClientSessionState)>,
-    ) {
+    pub fn new(state: Arc<AppState>, client: u64) -> (Self, RequestStream) {
         let (tx, rx) = mpsc::channel::<(Instant, ClientReliableMsg)>(128);
-        let replies = stream::unfold(
-            (rx, ClientSessionState::default()),
-            move |(mut rx, mut session)| {
-                let state = state.clone();
-                async move {
-                    let (at, msg) = rx.recv().await?;
-                    // Do not replay a backlog of old controls after a long modal wait or plugin load.
-                    // Reply with an explicit expiration error so the client resyncs without dropping the socket.
-                    if at.elapsed() >= Duration::from_secs(2) {
-                        if let Some(reply) = expired_write_reply(&msg, state.store.rev()) {
-                            return Some(((vec![reply], session.clone()), (rx, session)));
-                        }
-                    }
-                    let replies = state.handle_client_msg(client, msg, &mut session).await;
-                    Some(((replies, session.clone()), (rx, session)))
-                }
-            },
-        );
-        (Self { tx }, replies)
+        let stream = RequestStream {
+            state,
+            client,
+            rx,
+            rx_closed: false,
+            session: ClientSessionState::default(),
+            deferred: VecDeque::new(),
+            active_lanes: HashSet::new(),
+            in_flight: FuturesUnordered::new(),
+        };
+        (Self { tx }, stream)
     }
 
     pub fn submit(&self, state: &AppState, msg: ClientReliableMsg) -> bool {
@@ -891,6 +1090,110 @@ mod tests {
             })
         ));
         assert!(expired_write_reply(&ClientReliableMsg::Sync { last_rev: None }, rev).is_none());
+    }
+
+    #[tokio::test]
+    async fn requests_run_distinct_faders_concurrently_and_serialize_same_fader() {
+        use futures_util::StreamExt;
+        use std::sync::Barrier;
+
+        struct BarrierBackend {
+            barrier: Arc<Barrier>,
+            order: Arc<Mutex<Vec<(u16, f32)>>>,
+        }
+
+        impl MixerBackend for BarrierBackend {
+            fn set_meter_subscriptions(&self, _tracks: &[TrackId]) {}
+            fn apply_op(&self, op: &MixerOp) -> Result<Vec<yourremote_core::StatePatch>, String> {
+                if let MixerOp::SetFader { track, db } = op {
+                    if *db < 0.0 {
+                        // Two distinct tracks must enter concurrently to pass this barrier.
+                        self.barrier.wait();
+                    }
+                    self.order.lock().unwrap().push((track.index, *db));
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let backend: Arc<dyn MixerBackend> = Arc::new(BarrierBackend {
+            barrier: Arc::new(Barrier::new(2)),
+            order: Arc::clone(&order),
+        });
+        let store = Arc::new(MixerStore::new());
+        let (delta_tx, _) = broadcast::channel(64);
+        let state = Arc::new(AppState {
+            port: 0,
+            cert: EphemeralTlsCert::generate().unwrap(),
+            probe: Arc::new(ProbeState::new("test")),
+            store,
+            backend,
+            lv1_assets: Arc::new(Lv1AssetStore::discover()),
+            ui_override_dir: None,
+            delta_tx,
+            next_client_id: AtomicU64::new(1),
+            subscription_lock: Mutex::new(()),
+            client_meters: Mutex::new(HashMap::new()),
+        });
+
+        let (requests, mut replies) = Requests::new(Arc::clone(&state), 1);
+        let ch0 = TrackId { track_type: 0, index: 0 };
+        let ch1 = TrackId { track_type: 0, index: 1 };
+
+        // Submit two distinct faders (must run concurrently to clear Barrier(2)),
+        // plus a second write on ch0 (must wait strictly behind ch0's first write),
+        // plus an instant Ping (must not wait behind anything).
+        assert!(requests.submit(
+            &state,
+            ClientReliableMsg::Command {
+                cmd_id: 1,
+                op: MixerOp::SetFader { track: ch0, db: -10.0 },
+            }
+        ));
+        assert!(requests.submit(
+            &state,
+            ClientReliableMsg::Command {
+                cmd_id: 2,
+                op: MixerOp::SetFader { track: ch0, db: 2.0 },
+            }
+        ));
+        assert!(requests.submit(
+            &state,
+            ClientReliableMsg::Command {
+                cmd_id: 3,
+                op: MixerOp::SetFader { track: ch1, db: -5.0 },
+            }
+        ));
+        assert!(requests.submit(&state, ClientReliableMsg::Ping { ts_ms: 99 }));
+        drop(requests);
+
+        let mut ack_ids = Vec::new();
+        let mut got_pong = false;
+        while let Some((msgs, _)) = tokio::time::timeout(Duration::from_secs(2), replies.next())
+            .await
+            .expect("concurrent requests must not deadlock")
+        {
+            for m in msgs {
+                match m {
+                    ServerReliableMsg::Ack { cmd_id, ok: true, .. } => ack_ids.push(cmd_id),
+                    ServerReliableMsg::Pong { ts_ms: 99, .. } => got_pong = true,
+                    other => panic!("unexpected reply: {other:?}"),
+                }
+            }
+        }
+        ack_ids.sort();
+        assert_eq!(ack_ids, vec![1, 2, 3]);
+        assert!(got_pong);
+
+        let ch0_vals: Vec<f32> = order
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(idx, _)| *idx == 0)
+            .map(|(_, db)| *db)
+            .collect();
+        assert_eq!(ch0_vals, vec![-10.0, 2.0]);
     }
 
     #[tokio::test]

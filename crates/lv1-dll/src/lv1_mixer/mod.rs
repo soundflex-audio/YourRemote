@@ -84,9 +84,45 @@ impl<T> Queued<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContinuousOpKey {
+    Fader(TrackId),
+    InputFader(TrackId),
+    Pan(TrackId),
+    PanWidth(TrackId),
+    PanRotate(TrackId),
+    PreampGain(TrackId, u8),
+    Trim(TrackId, u8),
+    SendLevel(TrackId, u16),
+    SendPan(TrackId, u16),
+    MatrixInputGain(TrackId, u8),
+}
+
+fn continuous_op_key(op: &MixerOp) -> Option<ContinuousOpKey> {
+    match op {
+        MixerOp::SetFader { track, .. } => Some(ContinuousOpKey::Fader(*track)),
+        MixerOp::SetInputFader { track, .. } => Some(ContinuousOpKey::InputFader(*track)),
+        MixerOp::SetPan { track, .. } => Some(ContinuousOpKey::Pan(*track)),
+        MixerOp::SetPanWidth { track, .. } => Some(ContinuousOpKey::PanWidth(*track)),
+        MixerOp::SetPanRotate { track, .. } => Some(ContinuousOpKey::PanRotate(*track)),
+        MixerOp::SetPreampGain { track, leg, .. } => Some(ContinuousOpKey::PreampGain(*track, *leg)),
+        MixerOp::SetTrim { track, leg, .. } => Some(ContinuousOpKey::Trim(*track, *leg)),
+        MixerOp::SetSendLevel {
+            track, aux_index, ..
+        } => Some(ContinuousOpKey::SendLevel(*track, *aux_index)),
+        MixerOp::SetSendPan {
+            track, aux_index, ..
+        } => Some(ContinuousOpKey::SendPan(*track, *aux_index)),
+        MixerOp::SetMatrixInputGain { track, slot, .. } => {
+            Some(ContinuousOpKey::MatrixInputGain(*track, *slot))
+        }
+        _ => None,
+    }
+}
+
 struct PendingOp {
     op: MixerOp,
-    reply: mpsc::SyncSender<Result<Vec<StatePatch>, String>>,
+    replies: Vec<mpsc::SyncSender<Result<Vec<StatePatch>, String>>>,
 }
 
 enum PendingWmsdReq {
@@ -643,13 +679,14 @@ impl Lv1Bridge {
         let api_set = api[0];
         let api_get = api[1];
 
-        // 1. Prioritize live browser control commands (up to 16 per tick).
+        // 1. Prioritize live browser control commands (up to 32 per tick so multi-fader
+        //    and multi-user concurrent drags land together in one LV1 driver tick).
         let ops: Vec<_> = {
             let Ok(mut q) = self.queues.lock() else {
                 return;
             };
             let mut batch = Vec::new();
-            for _ in 0..16 {
+            for _ in 0..32 {
                 if let Some(op) = q.pending_ops.pop_front() {
                     batch.push(op);
                 } else {
@@ -659,7 +696,7 @@ impl Lv1Bridge {
             batch
         };
         for queued in ops {
-            let Some(pending) = queued.start() else {
+            let Some(mut pending) = queued.start() else {
                 continue;
             };
             let mut res = self.exec_write_op(core, api, &pending.op);
@@ -673,7 +710,15 @@ impl Lv1Bridge {
                     }
                 }
             }
-            let _ = pending.reply.send(res);
+            if let Some(last_reply) = pending.replies.pop() {
+                for earlier in pending.replies {
+                    let _ = earlier.send(match &res {
+                        Ok(_) => Ok(Vec::new()),
+                        Err(err) => Err(err.clone()),
+                    });
+                }
+                let _ = last_reply.send(res);
+            }
         }
 
         // 1b. Drain on-demand Partial WMSD RPCs (up to 8 per tick; bounded batches).
@@ -2256,15 +2301,73 @@ impl Lv1Bridge {
 
 impl MixerBackend for Lv1Bridge {
     fn apply_op(&self, op: &MixerOp) -> Result<Vec<StatePatch>, String> {
-        self.request(
-            Duration::from_secs(2),
-            128,
-            |q| &mut q.pending_ops,
-            |reply| PendingOp {
-                op: op.clone(),
-                reply,
-            },
-        )?
+        let timeout = Duration::from_secs(2);
+        let coalesce_key = continuous_op_key(op);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let claimed = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + timeout;
+        let coalesced_into_existing = {
+            let host = self.host.lock().map_err(|_| "host lock poisoned")?;
+            if !host.attached {
+                return Err("LV1 controller detached".into());
+            }
+            let mut queues = self.queues.lock().map_err(|_| "bridge queue poisoned")?;
+            let q = &mut queues.pending_ops;
+            let now = Instant::now();
+            let mut merged = false;
+            if let Some(key) = coalesce_key {
+                for entry in q.iter_mut().rev() {
+                    if continuous_op_key(&entry.payload.op) == Some(key)
+                        && now < entry.deadline
+                        && !entry.claimed.load(Ordering::Acquire)
+                    {
+                        entry.payload.op = op.clone();
+                        entry.payload.replies.push(tx.clone());
+                        entry.deadline = entry.deadline.max(deadline);
+                        // Replace entry claim token with the newest waiter so an older
+                        // waiter timing out cannot cancel the newer write.
+                        entry.claimed = claimed.clone();
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+            if !merged {
+                if q.len() >= 128 {
+                    return Err("LV1 request queue busy".into());
+                }
+                q.push_back(Queued {
+                    payload: PendingOp {
+                        op: op.clone(),
+                        replies: vec![tx],
+                    },
+                    deadline,
+                    claimed: claimed.clone(),
+                });
+            }
+            merged
+        };
+        let _ = coalesced_into_existing;
+        self.post_driver_wake();
+        let mut wait_until = deadline;
+        loop {
+            match rx.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+                Ok(value) => return value,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("LV1 request expired or detached".into())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !claimed.swap(true, Ordering::AcqRel) {
+                        return Err("LV1 request expired before execution".into());
+                    }
+                    if wait_until == deadline && dialog_hook::has_active_dialog() {
+                        wait_until += Duration::from_secs(63);
+                        continue;
+                    }
+                    return Err("LV1 request timed out during execution, result unknown".into());
+                }
+            }
+        }
     }
 
     fn set_meter_subscriptions(&self, tracks: &[TrackId]) {
@@ -2863,7 +2966,7 @@ mod tests {
             |q| &mut q.pending_ops,
             |reply| PendingOp {
                 op: MixerOp::StoreScene,
-                reply,
+                replies: vec![reply],
             },
         );
         assert!(result.unwrap_err().contains("before execution"));
@@ -2875,6 +2978,72 @@ mod tests {
             .pop_front()
             .unwrap();
         assert!(queued.start().is_none());
+    }
+
+    #[test]
+    fn pending_ops_coalesce_continuous_writes_and_notify_all_waiters() {
+        use std::ffi::c_void;
+        unsafe extern "C" fn capture_set(core: *mut c_void, buf: *mut u8) -> isize {
+            let writes = &mut *core.cast::<Vec<(i32, f64)>>();
+            let track = buf.add(0x30).cast::<i32>().read_unaligned();
+            let val = buf.add(0x48).cast::<f64>().read_unaligned();
+            writes.push((track, val));
+            0
+        }
+
+        let store = Arc::new(MixerStore::new());
+        let ch0 = TrackId { track_type: 0, index: 0 };
+        let ch1 = TrackId { track_type: 0, index: 1 };
+        store.seed_strips(vec![
+            StripState::basic(ch0, "Ch 1", -20.0, false, false, 0.0),
+            StripState::basic(ch1, "Ch 2", -20.0, false, false, 0.0),
+        ]);
+        let bridge = Arc::new(Lv1Bridge::new(Arc::clone(&store), |_| {}));
+        let mut writes = Vec::<(i32, f64)>::new();
+        {
+            let mut h = bridge.host.lock().unwrap();
+            h.attached = true;
+            h.initialized = true;
+            h.core = (&mut writes as *mut Vec<(i32, f64)>) as usize;
+            h.api[0] = capture_set as protocol::HostFn as usize;
+        }
+
+        let b1 = Arc::clone(&bridge);
+        let t1 = std::thread::spawn(move || {
+            b1.apply_op(&MixerOp::SetFader { track: ch0, db: -12.0 })
+        });
+        while bridge.queues.lock().unwrap().pending_ops.len() < 1 {
+            std::thread::yield_now();
+        }
+        let b2 = Arc::clone(&bridge);
+        let t2 = std::thread::spawn(move || {
+            b2.apply_op(&MixerOp::SetFader { track: ch0, db: -4.0 })
+        });
+        let b3 = Arc::clone(&bridge);
+        let t3 = std::thread::spawn(move || {
+            b3.apply_op(&MixerOp::SetFader { track: ch1, db: -6.0 })
+        });
+        // Wait until both t2 (merged into ch0) and t3 (queued for ch1) are registered.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let ready = {
+                let q = bridge.queues.lock().unwrap();
+                q.pending_ops.len() == 2 && q.pending_ops[0].payload.replies.len() == 2
+            };
+            if ready || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        assert_eq!(bridge.queues.lock().unwrap().pending_ops.len(), 2);
+        bridge.drain_on_driver_thread();
+
+        assert!(t1.join().unwrap().is_ok());
+        assert!(t2.join().unwrap().is_ok());
+        assert!(t3.join().unwrap().is_ok());
+        // Ch 1 only executed ONCE with the latest value (-4.0), and Ch 2 executed in the same tick!
+        assert_eq!(writes, vec![(0, -4.0), (1, -6.0)]);
     }
 
     #[derive(Default)]
