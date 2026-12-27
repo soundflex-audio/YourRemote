@@ -1252,21 +1252,29 @@ pub(super) fn call_route_set(
         _ => (-1, -1, -1),
     };
 
-    let mut entry = [0u8; ROUTE_ENTRY_STRIDE];
-    init_route_entry(&mut entry);
-    write_route_endpoint(&mut entry, src_tt, src_tr, group, sub, flag);
-    write_route_endpoint(
-        &mut entry[0x24..],
-        dst_tt,
-        dst_tr,
-        0,
-        -1,
-        route_dst_extra(dst_tt),
-    );
-    entry[0x4c] = if assigned { 1 } else { 0 };
+    let entry = PatchAssignment {
+        src: PatchEndpoint {
+            track_type: src_tt,
+            track_idx: src_tr,
+            group,
+            sec_type: -1,
+            sec_idx: -1,
+            cid: sub,
+            extra: flag,
+        },
+        dst: PatchEndpoint {
+            track_type: dst_tt,
+            track_idx: dst_tr,
+            group: 0,
+            sec_type: -1,
+            sec_idx: -1,
+            cid: -1,
+            extra: route_dst_extra(dst_tt),
+        },
+        flags: 0,
+    };
 
-    let mut r = init_route_batch(entry.as_mut_ptr(), 1, 1, -1, 0);
-    call_host_ptr(core, api_set_asgn, r.as_mut_ptr())
+    call_patch_assignments_batch(core, api_set_asgn, assigned, &[entry])
 }
 
 // ---------------------------------------------------------------------------
@@ -2047,5 +2055,62 @@ mod tests {
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].src, TrackId { track_type: 0, index: 0 });
         assert_eq!(routes[0].dst, TrackId { track_type: 3, index: 0 });
+    }
+
+    #[test]
+    fn call_route_set_sets_assign_flag_and_active_entry() {
+        struct Captured {
+            m_b_assign: u8,
+            count: i32,
+            entry_active: u8,
+            assignment: PatchAssignment,
+        }
+        unsafe extern "C" fn capture_set(core: *mut c_void, batch_ptr: *mut u8) -> isize {
+            let batch = std::slice::from_raw_parts(batch_ptr, ROUTE_SIZE);
+            let entries_ptr =
+                std::ptr::read_unaligned(batch.as_ptr().add(0x94) as *const *const u8);
+            let rec = std::slice::from_raw_parts(entries_ptr, ROUTE_ENTRY_STRIDE);
+            let out = &mut *(core as *mut Captured);
+            out.m_b_assign = batch[0x20];
+            out.count = read_i32_le(batch, 0x9c);
+            out.entry_active = rec[0x4c];
+            out.assignment = decode_patch_assignment(rec);
+            0
+        }
+
+        let mut cap = Captured {
+            m_b_assign: 0xff,
+            count: -1,
+            entry_active: 0xff,
+            assignment: PatchAssignment {
+                src: WILDCARD_ENDPOINT,
+                dst: WILDCARD_ENDPOINT,
+                flags: 0,
+            },
+        };
+        let core = (&mut cap as *mut Captured) as usize;
+        let set_fn = capture_set as HostFn as usize;
+        let ch0 = TrackId { track_type: 0, index: 0 };
+        let main_lr = TrackId { track_type: 3, index: 0 };
+
+        assert_eq!(call_route_set(core, set_fn, ch0, main_lr, true), 0);
+        assert_eq!(cap.m_b_assign, 1);
+        assert_eq!(cap.count, 1);
+        assert_eq!(cap.entry_active, 1);
+        assert_eq!(cap.assignment.src.track_type, 0);
+        assert_eq!(cap.assignment.src.group, 7);
+        assert_eq!(cap.assignment.src.cid, 2);
+        assert_eq!(cap.assignment.src.extra, 1);
+        assert_eq!(cap.assignment.dst.track_type, 3);
+        assert_eq!(cap.assignment.dst.extra, 0);
+
+        let mute_gp0 = TrackId { track_type: 13, index: 0 };
+        assert_eq!(call_route_set(core, set_fn, ch0, mute_gp0, false), 0);
+        assert_eq!(cap.m_b_assign, 0);
+        assert_eq!(cap.count, 1);
+        assert_eq!(cap.entry_active, 1);
+        assert_eq!(cap.assignment.src.group, -1);
+        assert_eq!(cap.assignment.dst.track_type, 13);
+        assert_eq!(cap.assignment.dst.extra, 2);
     }
 }
