@@ -12,6 +12,10 @@ import { ChannelStrip, EmptyChannelSlot } from './components/ChannelStrip';
 import { HostDialogModal } from './components/HostDialogModal';
 import { LayerPanel } from './components/LayerPanel';
 import { Lv1SplashScreen } from './components/Lv1SplashScreen';
+import { PresetMenu } from './components/PresetMenu';
+import { StripColorDialog } from './components/StripColorPicker';
+import { TopbarStatusClock } from './components/SystemHealthPill';
+import { TapTempoControl } from './components/TapTempoControl';
 import { getContrastText, getLv1PaletteColor } from './faderCurve';
 import {
   DEFAULT_SKIN_MANIFEST,
@@ -26,6 +30,8 @@ import {
 import { AllPage } from './pages/all';
 import { ChannelPage } from './pages/channel';
 import { PatchPage } from './pages/patch';
+import { SetupPage } from './pages/setup';
+import { ShowPage } from './pages/show';
 import {
   PatchOverwriteModal,
   type PatchChangeRequest,
@@ -77,13 +83,6 @@ function readWindowSize(): { w: number; h: number } {
   return { w: Math.max(1, w), h: Math.max(1, h) };
 }
 
-function formatClock(d: Date): string {
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss}`;
-}
-
 function isAuxBayMode(mode: OverviewBayMode): boolean {
   return mode === 'fx' || mode === 'mon1' || mode === 'mon2' || mode === 'mon3';
 }
@@ -99,39 +98,6 @@ const TopbarGearIcon: React.FC = () => (
     />
   </svg>
 );
-
-const TopbarClock = React.memo(function TopbarClock() {
-  const status = useMixerStore((s) => s.status);
-  const mode = useMixerStore((s) => s.mode);
-  const rttMs = useMixerStore((s) => s.rttMs);
-  const [clockText, setClockText] = useState<string>(() => formatClock(new Date()));
-
-  useEffect(() => {
-    const id = window.setInterval(() => setClockText(formatClock(new Date())), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
-  const statusDotClass =
-    status === 'connected' ? (mode === 'webtransport' ? 'ok' : 'warn') : 'err';
-  const statusAriaLabel =
-    status === 'connected'
-      ? mode === 'webtransport'
-        ? 'Connected'
-        : 'Connected (WebSocket)'
-      : 'Disconnected';
-
-  return (
-    <div className="lv1-clock-brand" aria-label={statusAriaLabel}>
-      <span className="lv1-clock">{clockText}</span>
-      <span className="lv1-clock-status">
-        <span className={`lv1-status-dot ${statusDotClass}`} />
-        <span className="lv1-clock-rtt">
-          {status === 'connected' && rttMs !== null ? `${Math.round(rttMs)}ms` : '--'}
-        </span>
-      </span>
-    </div>
-  );
-});
 
 const CommandErrorBanner = React.memo(function CommandErrorBanner() {
   const commandError = useMixerStore((s) => s.commandError);
@@ -153,6 +119,8 @@ export function App() {
   // Authoritative console mirror state (zustand mixerStore)
   const skin = useMixerStore((s) => s.skin) ?? DEFAULT_SKIN_MANIFEST;
   const status = useMixerStore((s) => s.status);
+  const transportMode = useMixerStore((s) => s.mode);
+  const rttMs = useMixerStore((s) => s.rttMs);
   const lv1Ready = useMixerStore((s) => s.lv1Ready);
   const meterStale = useMixerStore((s) => s.meterStale);
   const stripsMap = useMixerStore((s) => s.stripsMap);
@@ -160,6 +128,11 @@ export function App() {
   const muteGroups = useMixerStore((s) => s.muteGroups);
   const globalControls = useMixerStore((s) => s.globalControls);
   const scenes = useMixerStore((s) => s.scenes);
+  const showFilters = useMixerStore((s) => s.showFilters);
+  const sessionInfo = useMixerStore((s) => s.sessionInfo);
+  const systemHealth = useMixerStore((s) => s.systemHealth);
+  const mixerSettings = useMixerStore((s) => s.mixerSettings);
+  const userKeys = useMixerStore((s) => s.userKeys);
   const customLayouts = useMixerStore((s) => s.customLayouts);
   const spillGroups = useMixerStore((s) => s.spillGroups);
   const auxBuses = useMixerStore((s) => s.auxBuses);
@@ -173,6 +146,7 @@ export function App() {
   const patchTopDevs = useUiStore((s) => s.patchTopDevs);
   const patchLeftDevs = useUiStore((s) => s.patchLeftDevs);
   const patchOverwriteWarning = useUiStore((s) => s.patchOverwriteWarning);
+  const setPatchOverwriteWarning = useUiStore((s) => s.setPatchOverwriteWarning);
   const pendingPatchOverwrite = useUiStore((s) => s.pendingPatchOverwrite);
   const lastMixerView = useUiStore((s) => s.lastMixerView);
   const mixBussFlips = useUiStore((s) => s.mixBussFlips);
@@ -183,10 +157,12 @@ export function App() {
   const portraitMode = useUiStore((s) => s.portraitMode);
   const layerDrawerOpen = useUiStore((s) => s.layerDrawerOpen);
   const ctrlHeld = useUiStore((s) => s.ctrlHeld);
+  const altHeld = useUiStore((s) => s.altHeld);
+  const latchModifiers = useUiStore((s) => s.latchModifiers);
 
   const selectConsolePage = useUiStore((s) => s.selectConsolePage);
   const setActivePatchTab = useUiStore((s) => s.setActivePatchTab);
-  const setPatchOverwriteWarning = useUiStore((s) => s.setPatchOverwriteWarning);
+  const setAltHeld = useUiStore((s) => s.setAltHeld);
   const setPendingPatchOverwrite = useUiStore((s) => s.setPendingPatchOverwrite);
   const setActiveChannelPluginSlot = useUiStore((s) => s.setActiveChannelPluginSlot);
   const setPortraitMode = useUiStore((s) => s.setPortraitMode);
@@ -200,6 +176,7 @@ export function App() {
   const handlePatchDeviceSelectionChange = useUiStore((s) => s.setPatchDeviceSelection);
 
   const [wmsdStore, setWmsdStore] = useState<WmsdClientStore | null>(null);
+  const [colorDialogOpen, setColorDialogOpen] = useState(false);
   const [channelExtMeterTracks, setChannelExtMeterTracks] = useState<TrackId[]>([]);
   const [winSize, setWinSize] = useState<{ w: number; h: number }>(readWindowSize);
   const [viewportBox, setViewportBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -215,6 +192,8 @@ export function App() {
   const lastMeterAtRef = useRef<number>(0);
   const touchCtrlPointersRef = useRef<Set<number>>(new Set());
   const keyCtrlHeldRef = useRef<boolean>(false);
+  const touchAltPointersRef = useRef<Set<number>>(new Set());
+  const keyAltHeldRef = useRef<boolean>(false);
   const talkPttPointerRef = useRef<number | null>(null);
   const handleOpRef = useRef<(op: MixerOp) => void>(() => {});
 
@@ -268,6 +247,10 @@ export function App() {
     setCtrlHeld(touchCtrlPointersRef.current.size > 0 || keyCtrlHeldRef.current);
   }, [setCtrlHeld]);
 
+  const syncAltHeld = useCallback(() => {
+    setAltHeld(touchAltPointersRef.current.size > 0 || keyAltHeldRef.current);
+  }, [setAltHeld]);
+
   const releaseTalkPtt = useCallback((pointerId?: number) => {
     if (talkPttPointerRef.current === null) return;
     if (pointerId !== undefined && talkPttPointerRef.current !== pointerId) return;
@@ -275,25 +258,34 @@ export function App() {
     handleOpRef.current({ op: 'set_talk', active: false });
   }, []);
 
-  // Sync physical keyboard Ctrl/Meta modifier with touch Ctrl state and ensure PTT Talk
-  // releases cleanly if the browser window loses focus or is hidden.
+  // Sync physical keyboard Ctrl/Meta and Alt modifiers with touch modifier states and
+  // ensure PTT Talk releases cleanly if the browser window loses focus or is hidden.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Control' || e.key === 'Meta') {
         keyCtrlHeldRef.current = true;
         syncCtrlHeld();
+      } else if (e.key === 'Alt') {
+        keyAltHeldRef.current = true;
+        syncAltHeld();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Control' || e.key === 'Meta') {
         keyCtrlHeldRef.current = e.ctrlKey || e.metaKey;
         syncCtrlHeld();
+      } else if (e.key === 'Alt') {
+        keyAltHeldRef.current = e.altKey;
+        syncAltHeld();
       }
     };
     const clearHeldModifiersAndPtt = () => {
       touchCtrlPointersRef.current.clear();
       keyCtrlHeldRef.current = false;
       syncCtrlHeld();
+      touchAltPointersRef.current.clear();
+      keyAltHeldRef.current = false;
+      syncAltHeld();
       releaseTalkPtt();
     };
     const onVisChange = () => {
@@ -310,7 +302,7 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisChange);
       clearHeldModifiersAndPtt();
     };
-  }, [syncCtrlHeld, releaseTalkPtt]);
+  }, [syncCtrlHeld, syncAltHeld, releaseTalkPtt]);
 
   // Track physical window orientation (portrait vs landscape)
   useEffect(() => {
@@ -336,7 +328,7 @@ export function App() {
   const shellH = rotateToLandscape ? winSize.w : winSize.h;
   const useLayerDrawer = shellW < 760 || shellH < 500;
   const isNarrowPortrait = isVerticalScrollMode && shellW < 640;
-  const isCompactBar = !isNarrowPortrait && (shellH < 520 || shellW < 1120);
+  const isCompactBar = !isNarrowPortrait && (shellH < 520 || shellW < 1180);
 
   useEffect(() => {
     if (!useLayerDrawer && layerDrawerOpen) {
@@ -1086,6 +1078,15 @@ export function App() {
           </button>
         </div>
 
+        <PresetMenu
+          selectedStrip={selectedStrip}
+          showFilters={showFilters}
+          sessionInfo={sessionInfo}
+          portalContainer={shellEl}
+          onOpenColorDialog={() => setColorDialogOpen(true)}
+          onOp={handleOp}
+        />
+
         {/* Pure-WMSD Scenes Dropdown (Recall / Prev / Next / Store, never switches LV1 tabs) */}
         <div className="lv1-scene-pill">
           <DropdownMenu.Root modal={false}>
@@ -1109,32 +1110,28 @@ export function App() {
                 sideOffset={2}
                 collisionPadding={8}
               >
-                <div className="lv1-scene-actions">
-                  <button
-                    type="button"
-                    className="lv1-scene-act-btn"
-                    disabled={!canStepPrevScene}
-                    onClick={() => stepScene(-1)}
-                  >
-                    ‹ Prev
-                  </button>
-                  <button
-                    type="button"
-                    className="lv1-scene-act-btn"
-                    disabled={!canStepNextScene}
-                    onClick={() => stepScene(1)}
-                  >
-                    Next ›
-                  </button>
-                  <button
-                    type="button"
-                    className="lv1-scene-act-btn store"
-                    disabled={scenes.current == null}
-                    onClick={() => handleOp({ op: 'store_scene' })}
-                  >
-                    Store
-                  </button>
-                </div>
+                <DropdownMenu.Item
+                  className="lv1-menu-item"
+                  disabled={!canStepPrevScene}
+                  onSelect={() => stepScene(-1)}
+                >
+                  Previous Scene
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className="lv1-menu-item"
+                  disabled={!canStepNextScene}
+                  onSelect={() => stepScene(1)}
+                >
+                  Next Scene
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className="lv1-menu-item"
+                  disabled={scenes.current == null}
+                  onSelect={() => handleOp({ op: 'store_scene' })}
+                >
+                  Store Scene
+                </DropdownMenu.Item>
+                <DropdownMenu.Separator className="lv1-menu-sep" />
                 <div className="lv1-scene-list">
                   {scenes.list.length === 0 ? (
                     <div className="lv1-scene-empty">No scenes saved</div>
@@ -1158,7 +1155,7 @@ export function App() {
           </DropdownMenu.Root>
         </div>
 
-        {/* Authentic 4-Tab Web-Independent LV1 Console Navigation (never switches LV1 desktop page) */}
+        {/* Full 7-Tab Web-Independent LV1 Console Navigation */}
         <div className="lv1-mixer-tabs" role="tablist" aria-label="Console Pages">
           <button
             type="button"
@@ -1195,6 +1192,15 @@ export function App() {
             onClick={() => selectConsolePage('channel')}
           >
             Channel
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activePage === 'show'}
+            className={`lv1-mixer-tab ${activePage === 'show' ? 'active' : ''}`}
+            onClick={() => selectConsolePage('show')}
+          >
+            Show
           </button>
           <button
             type="button"
@@ -1263,6 +1269,10 @@ export function App() {
           onPointerDown={(e) => {
             if (e.pointerType === 'mouse' && e.button !== 0) return;
             e.preventDefault();
+            if (latchModifiers) {
+              setCtrlHeld(!ctrlHeld);
+              return;
+            }
             try {
               e.currentTarget.setPointerCapture(e.pointerId);
             } catch {}
@@ -1270,19 +1280,59 @@ export function App() {
             syncCtrlHeld();
           }}
           onPointerUp={(e) => {
+            if (latchModifiers) return;
             touchCtrlPointersRef.current.delete(e.pointerId);
             syncCtrlHeld();
           }}
           onPointerCancel={(e) => {
+            if (latchModifiers) return;
             touchCtrlPointersRef.current.delete(e.pointerId);
             syncCtrlHeld();
           }}
           onLostPointerCapture={(e) => {
+            if (latchModifiers) return;
             touchCtrlPointersRef.current.delete(e.pointerId);
             syncCtrlHeld();
           }}
         >
           Ctrl
+        </button>
+
+        <button
+          type="button"
+          className={`lv1-alt-btn ${altHeld ? 'active' : ''}`}
+          aria-pressed={altHeld}
+          onContextMenu={(e) => e.preventDefault()}
+          onPointerDown={(e) => {
+            if (e.pointerType === 'mouse' && e.button !== 0) return;
+            e.preventDefault();
+            if (latchModifiers) {
+              setAltHeld(!altHeld);
+              return;
+            }
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+            touchAltPointersRef.current.add(e.pointerId);
+            syncAltHeld();
+          }}
+          onPointerUp={(e) => {
+            if (latchModifiers) return;
+            touchAltPointersRef.current.delete(e.pointerId);
+            syncAltHeld();
+          }}
+          onPointerCancel={(e) => {
+            if (latchModifiers) return;
+            touchAltPointersRef.current.delete(e.pointerId);
+            syncAltHeld();
+          }}
+          onLostPointerCapture={(e) => {
+            if (latchModifiers) return;
+            touchAltPointersRef.current.delete(e.pointerId);
+            syncAltHeld();
+          }}
+        >
+          Alt
         </button>
 
         <div className="lv1-clr-solo-group">
@@ -1358,15 +1408,11 @@ export function App() {
           </button>
         </div>
 
-        {/* Pure-WMSD Global Mute All Outputs */}
-        <button
-          type="button"
-          className={`lv1-mute-all-btn ${globalControls.mute_all ? 'active' : ''}`}
-          onClick={() => handleOp({ op: 'set_mute_all', muted: !globalControls.mute_all })}
-        >
-          <span>Mute</span>
-          <span>All</span>
-        </button>
+        <TapTempoControl
+          bpm={mixerSettings.tempo_bpm}
+          onSetTempo={(bpm) => handleOp({ op: 'set_tempo', bpm })}
+          syncTempo={mixerSettings.sync_tempo}
+        />
 
         <div className="lv1-mute-groups-box" aria-label="Mute Groups">
           <div className="lv1-mg-title">Mute Groups</div>
@@ -1384,7 +1430,10 @@ export function App() {
           </div>
         </div>
 
-        <TopbarClock />
+        <TopbarStatusClock
+          isSetupActive={activePage === 'setup'}
+          onOpenSetup={() => selectConsolePage('setup')}
+        />
       </header>
 
       <main className="lv1-workspace">
@@ -1399,6 +1448,26 @@ export function App() {
             onOp={handleOp}
             onOpenChannel={handleOpenChannel}
             registerMeter={registerStripMeter}
+          />
+        ) : activePage === 'show' ? (
+          <ShowPage
+            strips={allStrips}
+            scenes={scenes}
+            showFilters={showFilters}
+            sessionInfo={sessionInfo}
+            onOp={handleOp}
+          />
+        ) : activePage === 'setup' ? (
+          <SetupPage
+            strips={allStrips}
+            health={systemHealth}
+            mixerSettings={mixerSettings}
+            patch={patchSnapshot}
+            userKeys={userKeys}
+            connectionStatus={status}
+            transportMode={transportMode}
+            rttMs={rttMs}
+            onOp={handleOp}
           />
         ) : activePage === 'patch' ? (
           <PatchPage
@@ -1476,6 +1545,8 @@ export function App() {
                         fxBuses={fxBuses}
                         monBuses={monBuses}
                         flippedAux={flippedAux}
+                        userKeys={userKeys}
+                        onTriggerUserKey={(index) => handleOp({ op: 'trigger_user_key', index })}
                         onSelectTopBayMode={selectTopBayMode}
                         onToggleFlipAux={toggleFlipAux}
                         onClearFlipAux={clearFlipAux}
@@ -1485,6 +1556,33 @@ export function App() {
                     <section className="lv1-bank-viewport" style={{ width: `${bankW}px` }}>
                       <div className="lv1-strip-bank">
                         {visibleSlots.map((strip, slotIdx) => {
+                          const customMatch =
+                            currentView.bankMode === 'custom'
+                              ? activeLayer?.id.match(/^custom-m[12]-(\d+)$/)
+                              : null;
+                          const customPageIdx = customMatch
+                            ? Math.max(0, Math.min(7, Number.parseInt(customMatch[1], 10)))
+                            : null;
+                          const customPageSlots =
+                            customPageIdx !== null
+                              ? (activeMixer === 0
+                                  ? customLayouts.mixer1[customPageIdx]?.slots
+                                  : customLayouts.mixer2[customPageIdx]?.slots) ?? []
+                              : [];
+                          const customSlotCtx =
+                            customPageIdx !== null
+                              ? {
+                                  view: activeMixer,
+                                  page: customPageIdx,
+                                  slot: slotIdx,
+                                  currentSlots: customPageSlots,
+                                  allStrips,
+                                  factoryLayers,
+                                  customLayouts,
+                                  onOp: handleOp,
+                                }
+                              : null;
+
                           if (!strip) {
                             return (
                               <EmptyChannelSlot
@@ -1492,13 +1590,14 @@ export function App() {
                                 skin={skin}
                                 showTopBay={effectiveShowTopBay}
                                 bigFader={bayConfig.bigFader}
+                                customSlot={customSlotCtx}
                               />
                             );
                           }
                           const k = trackKey(strip.id);
                           return (
                             <ChannelStrip
-                              key={k}
+                              key={`${k}-${slotIdx}`}
                               strip={strip}
                               skin={skin}
                               selected={selectedKey === k}
@@ -1525,6 +1624,7 @@ export function App() {
                               patch={patchSnapshot}
                               onRequestPatchChange={handleRequestPatchChange}
                               onOpenPatchTab={handleOpenPatchTab}
+                              customSlot={customSlotCtx}
                               registerMeter={registerStripMeter}
                             />
                           );
@@ -1617,6 +1717,14 @@ export function App() {
                 onSelectModePreset={handleSelectModePreset}
                 onChangeBaySlot={handleChangeBaySlot}
                 onToggleBigFader={handleToggleBigFader}
+                onRenameCustomLayer={(pageIdx, name) =>
+                  handleOp({
+                    op: 'rename_custom_layer',
+                    view: activeMixer,
+                    page: pageIdx,
+                    name,
+                  })
+                }
               />
             )}
 
@@ -1648,6 +1756,14 @@ export function App() {
                     onSelectModePreset={handleSelectModePreset}
                     onChangeBaySlot={handleChangeBaySlot}
                     onToggleBigFader={handleToggleBigFader}
+                    onRenameCustomLayer={(pageIdx, name) =>
+                      handleOp({
+                        op: 'rename_custom_layer',
+                        view: activeMixer,
+                        page: pageIdx,
+                        name,
+                      })
+                    }
                   />
                 </div>
               </div>
@@ -1668,6 +1784,22 @@ export function App() {
         />
       )}
 
+      <StripColorDialog
+        open={colorDialogOpen}
+        strip={selectedStrip}
+        portalContainer={shellEl}
+        onSelectColor={(colorIndex) => {
+          if (selectedStrip) {
+            handleOp({
+              op: 'set_strip_color',
+              track: selectedStrip.id,
+              color_index: colorIndex,
+            });
+          }
+        }}
+        onStepStrip={stepSelectedStrip}
+        onClose={() => setColorDialogOpen(false)}
+      />
       <CommandErrorBanner />
       <HostDialogModal store={wmsdStore} />
       <PatchOverwriteModal

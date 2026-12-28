@@ -10,15 +10,20 @@ import {
   type GlobalControlsState,
   type InternalRoute,
   type MixerOp,
+  type MixerSettingsState,
   type PatchEndpoint,
   type PatchSnapshot,
   type ScenesState,
   type ServerReliableMsg,
+  type SessionInfoState,
   type SessionPluginInfo,
+  type ShowFiltersState,
   type SpillGroup,
   type StatePatch,
   type StripState,
+  type SystemHealthState,
   type TrackId,
+  type UserKeysState,
 } from '../types.ts';
 
 type SnapshotMsg = Extract<ServerReliableMsg, { type: 'snapshot' }>;
@@ -42,6 +47,11 @@ export interface MixerStoreState {
   routes: InternalRoute[];
   patchSnapshot: PatchSnapshot;
   sessionPlugins: SessionPluginInfo[];
+  showFilters: ShowFiltersState;
+  sessionInfo: SessionInfoState;
+  systemHealth: SystemHealthState;
+  mixerSettings: MixerSettingsState;
+  userKeys: UserKeysState;
 
   setSkin: (skin: Lv1SkinManifest) => void;
   setConnectionStatus: (status: ConnectionStatus, mode: TransportMode) => void;
@@ -129,6 +139,32 @@ function createInitialData() {
     routes: [] as InternalRoute[],
     patchSnapshot: EMPTY_PATCH_SNAPSHOT,
     sessionPlugins: [] as SessionPluginInfo[],
+    showFilters: {
+      recall_safe_global: [],
+      recall_safe_tracks: [],
+      scope_scene_index: null,
+      scope_global: [],
+      scope_tracks: [],
+    } as ShowFiltersState,
+    sessionInfo: { name: '', notes: '', dirty: false, history: [] } as SessionInfoState,
+    systemHealth: {
+      sample_rate_hz: 0,
+      clock_master: '',
+      soundgrid_status: 0,
+      host_locked: false,
+      servers: [],
+      offline_devices: [],
+    } as SystemHealthState,
+    mixerSettings: {
+      tempo_bpm: 120,
+      sync_tempo: false,
+      plugin_delay_comp: true,
+      delay_group_scheme: 0,
+      mute_mode: 0,
+      mute_pos: 0,
+      auto_save_on_snapshot_edit: false,
+    } as MixerSettingsState,
+    userKeys: { keys: [] } as UserKeysState,
   };
 }
 
@@ -183,6 +219,11 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
         })(),
         patchSnapshot: msg.patch ?? prev.patchSnapshot,
         sessionPlugins: msg.session_plugins ?? prev.sessionPlugins,
+        showFilters: msg.show_filters ?? prev.showFilters,
+        sessionInfo: msg.session_info ?? prev.sessionInfo,
+        systemHealth: msg.system_health ?? prev.systemHealth,
+        mixerSettings: msg.mixer_settings ?? prev.mixerSettings,
+        userKeys: msg.user_keys ?? prev.userKeys,
       };
     }),
 
@@ -220,6 +261,16 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
           return { lv1Ready: patch.ready };
         case 'session_plugins_updated':
           return { sessionPlugins: patch.session_plugins };
+        case 'show_filters_updated':
+          return { showFilters: patch.show_filters };
+        case 'session_info_updated':
+          return { sessionInfo: patch.session_info };
+        case 'system_health_updated':
+          return { systemHealth: patch.system_health };
+        case 'mixer_settings_updated':
+          return { mixerSettings: patch.mixer_settings };
+        case 'user_keys_updated':
+          return { userKeys: patch.user_keys };
         default:
           return prev;
       }
@@ -307,7 +358,115 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
         return { scenes: { ...prev.scenes, current: op.index } };
       }
       if (op.op === 'store_scene') {
+        return { scenes: { ...prev.scenes, dirty: false } };
+      }
+      if (op.op === 'set_tempo') {
+        const bpm = Math.round(Math.max(20, Math.min(300, op.bpm)) * 10) / 10;
+        return { mixerSettings: { ...prev.mixerSettings, tempo_bpm: bpm } };
+      }
+      if (op.op === 'set_sync_tempo') {
+        return { mixerSettings: { ...prev.mixerSettings, sync_tempo: op.enabled } };
+      }
+      if (op.op === 'set_mixer_setting') {
+        const next = { ...prev.mixerSettings };
+        if (op.key === 'plugin_delay_comp') next.plugin_delay_comp = op.value !== 0;
+        else if (op.key === 'delay_group_scheme') next.delay_group_scheme = op.value;
+        else if (op.key === 'mute_mode') next.mute_mode = op.value;
+        else if (op.key === 'mute_pos') next.mute_pos = op.value;
+        else if (op.key === 'auto_save_on_snapshot_edit') next.auto_save_on_snapshot_edit = op.value !== 0;
+        return { mixerSettings: next };
+      }
+      if (op.op === 'set_scene_lock') {
+        return {
+          scenes: {
+            ...prev.scenes,
+            list: prev.scenes.list.map((s) =>
+              s.index === op.index ? { ...s, locked: op.locked } : s,
+            ),
+          },
+        };
+      }
+      if (op.op === 'rename_scene') {
+        return {
+          scenes: {
+            ...prev.scenes,
+            list: prev.scenes.list.map((s) =>
+              s.index === op.index ? { ...s, name: op.name } : s,
+            ),
+          },
+        };
+      }
+      if (op.op === 'set_scene_notes') {
+        return {
+          scenes: {
+            ...prev.scenes,
+            list: prev.scenes.list.map((s) =>
+              s.index === op.index ? { ...s, notes: op.notes } : s,
+            ),
+          },
+        };
+      }
+      if (op.op === 'set_session_notes') {
+        return { sessionInfo: { ...prev.sessionInfo, notes: op.notes, dirty: true } };
+      }
+      if (op.op === 'save_session') {
+        return { sessionInfo: { ...prev.sessionInfo, dirty: false } };
+      }
+      if (
+        op.op === 'identify_device' ||
+        op.op === 'new_scene' ||
+        op.op === 'duplicate_scene' ||
+        op.op === 'delete_scene' ||
+        op.op === 'undo_scene' ||
+        op.op === 'set_recall_safe_filter' ||
+        op.op === 'set_recall_safe_track' ||
+        op.op === 'set_scene_scope_filter' ||
+        op.op === 'set_scene_scope_track' ||
+        op.op === 'load_scene_scope' ||
+        op.op === 'trigger_user_key'
+      ) {
         return prev;
+      }
+      if (
+        op.op === 'set_custom_layer_slot' ||
+        op.op === 'swap_custom_layer_slots' ||
+        op.op === 'rename_custom_layer' ||
+        op.op === 'clear_custom_layer'
+      ) {
+        const key = op.view === 1 ? 'mixer2' : 'mixer1';
+        const layers = prev.customLayouts[key].map((l) => ({
+          name: l.name,
+          slots: [...l.slots],
+        }));
+        while (layers.length <= op.page) {
+          layers.push({ name: `Page-${layers.length + 1}`, slots: Array(16).fill(null) });
+        }
+        const target = layers[op.page];
+        while (target.slots.length < 16) target.slots.push(null);
+        if (op.op === 'set_custom_layer_slot' && op.slot >= 0 && op.slot < 16) {
+          target.slots[op.slot] = op.track;
+        } else if (
+          op.op === 'swap_custom_layer_slots' &&
+          op.slot_a >= 0 &&
+          op.slot_a < 16 &&
+          op.slot_b >= 0 &&
+          op.slot_b < 16
+        ) {
+          const tmp = target.slots[op.slot_a];
+          target.slots[op.slot_a] = target.slots[op.slot_b];
+          target.slots[op.slot_b] = tmp;
+        } else if (op.op === 'rename_custom_layer') {
+          const trimmed = op.name.trim();
+          target.name = trimmed ? trimmed.slice(0, 63) : `Page-${op.page + 1}`;
+        } else if (op.op === 'clear_custom_layer') {
+          target.slots = Array(16).fill(null);
+        }
+        return {
+          customLayouts: {
+            ...prev.customLayouts,
+            [key]: layers,
+          },
+        };
       }
       if (op.op === 'set_internal_route') {
         const rk = routeKey(op.src, op.dst);
@@ -364,6 +523,9 @@ export const useMixerStore = create<MixerStoreState>()((set) => ({
           break;
         case 'set_strip_name':
           updated.name = op.name;
+          break;
+        case 'set_strip_color':
+          updated.color_index = Math.max(0, Math.min(31, Math.round(op.color_index)));
           break;
         case 'set_input_fader':
           updated.input_fader_db = op.db;

@@ -39,6 +39,7 @@ interface IoPatchMenuBaseProps {
   side?: 'top' | 'right' | 'bottom' | 'left';
   align?: 'start' | 'center' | 'end';
   disabled?: boolean;
+  extraMenuContent?: React.ReactNode;
   children: React.ReactNode;
 }
 
@@ -498,6 +499,12 @@ export const IoPatchMenu: React.FC<IoPatchMenuProps> = (props) => {
               <span className="yr-io-menu-check" />
               <span className="lv1-menu-item-label">Open in Patch</span>
             </DropdownMenu.Item>
+          </>
+        )}
+        {props.extraMenuContent && (
+          <>
+            <div className="yr-io-menu-sep" />
+            {props.extraMenuContent}
           </>
         )}
       </>

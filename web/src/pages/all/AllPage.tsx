@@ -8,6 +8,7 @@ import {
   normToDb,
 } from '../../faderCurve';
 import { lv1SpriteUrl, useZipAssetsVersion, type Lv1SkinManifest } from '../../lv1Skin';
+import { isAltResetActive } from '../../stores/uiStore';
 import {
   getAllPageGroups,
   stripShortNumber,
@@ -185,7 +186,7 @@ const CompactAllStrip = React.memo(function CompactAllStrip({
     e.stopPropagation();
     onTapStrip(strip);
     onFaderStart(strip);
-    if (e.altKey) {
+    if (isAltResetActive(e)) {
       setLocalDb(0.0);
       lockUntilRef.current = performance.now() + 260;
       emit(0.0, true);

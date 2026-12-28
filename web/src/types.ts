@@ -228,12 +228,169 @@ export interface PatchSnapshot {
 export interface SceneInfo {
   index: number;
   name: string;
+  notes?: string;
+  locked?: boolean;
+  hot?: boolean;
 }
 
 export interface ScenesState {
   list: SceneInfo[];
   current?: number | null;
+  dirty?: boolean;
+  undo_count?: number;
 }
+
+export interface SnapshotFilterEntry {
+  track: TrackId;
+  enabled?: boolean;
+  filters: number[];
+  use_global: boolean;
+}
+
+export interface ShowFiltersState {
+  recall_safe_global: number[];
+  recall_safe_tracks: SnapshotFilterEntry[];
+  scope_scene_index?: number | null;
+  scope_global: number[];
+  scope_tracks: SnapshotFilterEntry[];
+}
+
+export interface SessionHistoryItem {
+  name: string;
+  timestamp?: string;
+  notes?: string;
+}
+
+export interface SessionInfoState {
+  name: string;
+  notes?: string;
+  dirty?: boolean;
+  history: SessionHistoryItem[];
+}
+
+export interface ServerHealthInfo {
+  slot: number;
+  name: string;
+  online: boolean;
+  cpu_pct: number;
+  cpu_cores?: number[];
+  mem_used_pct: number;
+  temp_c?: number | null;
+  drop_count?: number;
+}
+
+export interface SystemHealthState {
+  sample_rate_hz: number;
+  clock_master: string;
+  soundgrid_status: number;
+  host_locked: boolean;
+  servers: ServerHealthInfo[];
+  offline_devices: string[];
+}
+
+export type MixerSettingKey =
+  | 'plugin_delay_comp'
+  | 'delay_group_scheme'
+  | 'mute_mode'
+  | 'mute_pos'
+  | 'auto_save_on_snapshot_edit';
+
+export interface MixerSettingsState {
+  tempo_bpm: number;
+  sync_tempo: boolean;
+  plugin_delay_comp: boolean;
+  delay_group_scheme: number;
+  mute_mode: number;
+  mute_pos: number;
+  auto_save_on_snapshot_edit: boolean;
+}
+
+export interface UserKeyInfo {
+  index: number;
+  label: string;
+  default_name: string;
+  custom_name: string;
+  action_type: number;
+  color_index: number;
+  assigned: boolean;
+  active: boolean;
+}
+
+export interface UserKeysState {
+  keys: UserKeyInfo[];
+}
+
+export interface SnapshotFilterDef {
+  id: number;
+  key: string;
+  label: string;
+  group: 'input' | 'processing' | 'mix' | 'routing' | 'fx' | 'mon' | 'global';
+}
+
+/** Official LV1 snapshot_settings_filters catalog (IDs 0..63). */
+export const SNAPSHOT_FILTER_CATALOG: ReadonlyArray<SnapshotFilterDef> = [
+  { id: 0, key: 'Preamp', label: 'Preamp', group: 'input' },
+  { id: 2, key: 'ChTrim', label: 'Ch Trim', group: 'input' },
+  { id: 4, key: 'GrpTrim', label: 'Grp Trim', group: 'input' },
+  { id: 27, key: 'InputAB', label: 'Input A/B', group: 'input' },
+  { id: 13, key: 'Filters', label: 'Filters', group: 'processing' },
+  { id: 1, key: 'EQ', label: 'EQ', group: 'processing' },
+  { id: 3, key: 'Dynamics', label: 'Dynamics', group: 'processing' },
+  { id: 19, key: 'Dugan', label: 'Dugan', group: 'processing' },
+  { id: 20, key: 'Rack On', label: 'Rack On', group: 'processing' },
+  { id: 26, key: 'BypassRack', label: 'Bypass Rack', group: 'processing' },
+  { id: 5, key: 'Plugin1', label: 'Slot 1', group: 'processing' },
+  { id: 6, key: 'Plugin2', label: 'Slot 2', group: 'processing' },
+  { id: 7, key: 'Plugin3', label: 'Slot 3', group: 'processing' },
+  { id: 8, key: 'Plugin4', label: 'Slot 4', group: 'processing' },
+  { id: 9, key: 'Plugin5', label: 'Slot 5', group: 'processing' },
+  { id: 10, key: 'Plugin6', label: 'Slot 6', group: 'processing' },
+  { id: 11, key: 'Plugin7', label: 'Slot 7', group: 'processing' },
+  { id: 12, key: 'Plugin8', label: 'Slot 8', group: 'processing' },
+  { id: 17, key: 'Fader', label: 'Fader', group: 'mix' },
+  { id: 16, key: 'Mute', label: 'Mute', group: 'mix' },
+  { id: 14, key: 'Pan', label: 'Pan', group: 'mix' },
+  { id: 15, key: 'Names', label: 'Names', group: 'mix' },
+  { id: 21, key: 'Output', label: 'Output', group: 'routing' },
+  { id: 28, key: 'OutputAB', label: 'Output A/B', group: 'routing' },
+  { id: 18, key: 'Route', label: 'Route', group: 'routing' },
+  { id: 54, key: 'LinkRoute', label: 'Link Route', group: 'routing' },
+  { id: 55, key: 'MuteGrpRoute', label: 'Mute Grp Route', group: 'routing' },
+  { id: 29, key: 'MuteGrps', label: 'Mute Groups', group: 'global' },
+  { id: 23, key: 'Tempo', label: 'Tempo', group: 'global' },
+  { id: 30, key: 'Aux_1', label: 'FX 1', group: 'fx' },
+  { id: 31, key: 'Aux_2', label: 'FX 2', group: 'fx' },
+  { id: 32, key: 'Aux_3', label: 'FX 3', group: 'fx' },
+  { id: 33, key: 'Aux_4', label: 'FX 4', group: 'fx' },
+  { id: 34, key: 'Aux_5', label: 'FX 5', group: 'fx' },
+  { id: 35, key: 'Aux_6', label: 'FX 6', group: 'fx' },
+  { id: 36, key: 'Aux_7', label: 'FX 7', group: 'fx' },
+  { id: 37, key: 'Aux_8', label: 'FX 8', group: 'fx' },
+  { id: 38, key: 'Mon_1', label: 'Mon 1', group: 'mon' },
+  { id: 39, key: 'Mon_2', label: 'Mon 2', group: 'mon' },
+  { id: 40, key: 'Mon_3', label: 'Mon 3', group: 'mon' },
+  { id: 41, key: 'Mon_4', label: 'Mon 4', group: 'mon' },
+  { id: 42, key: 'Mon_5', label: 'Mon 5', group: 'mon' },
+  { id: 43, key: 'Mon_6', label: 'Mon 6', group: 'mon' },
+  { id: 44, key: 'Mon_7', label: 'Mon 7', group: 'mon' },
+  { id: 45, key: 'Mon_8', label: 'Mon 8', group: 'mon' },
+  { id: 46, key: 'Mon_9', label: 'Mon 9', group: 'mon' },
+  { id: 47, key: 'Mon_10', label: 'Mon 10', group: 'mon' },
+  { id: 48, key: 'Mon_11', label: 'Mon 11', group: 'mon' },
+  { id: 49, key: 'Mon_12', label: 'Mon 12', group: 'mon' },
+  { id: 50, key: 'Mon_13', label: 'Mon 13', group: 'mon' },
+  { id: 51, key: 'Mon_14', label: 'Mon 14', group: 'mon' },
+  { id: 52, key: 'Mon_15', label: 'Mon 15', group: 'mon' },
+  { id: 53, key: 'Mon_16', label: 'Mon 16', group: 'mon' },
+  { id: 56, key: 'Mon_17', label: 'Mon 17', group: 'mon' },
+  { id: 57, key: 'Mon_18', label: 'Mon 18', group: 'mon' },
+  { id: 58, key: 'Mon_19', label: 'Mon 19', group: 'mon' },
+  { id: 59, key: 'Mon_20', label: 'Mon 20', group: 'mon' },
+  { id: 60, key: 'Mon_21', label: 'Mon 21', group: 'mon' },
+  { id: 61, key: 'Mon_22', label: 'Mon 22', group: 'mon' },
+  { id: 62, key: 'Mon_23', label: 'Mon 23', group: 'mon' },
+  { id: 63, key: 'Mon_24', label: 'Mon 24', group: 'mon' },
+];
 
 export type CueSourceCategory = 'inputs' | 'groups' | 'fx' | 'mon' | 'mains' | 'matrix';
 
@@ -289,10 +446,34 @@ export type MixerOp =
   | { op: 'apply_patch_changes'; unassign: PatchAssignment[]; assign: PatchAssignment[] }
   | { op: 'set_matrix_input_bypass'; track: TrackId; slot: number; bypass: boolean }
   | { op: 'set_matrix_input_gain'; track: TrackId; slot: number; db: number }
+  | { op: 'set_strip_color'; track: TrackId; color_index: number }
   | { op: 'set_cue_operation_mode'; mode: number }
   | { op: 'set_cue_source_by_category'; category: CueSourceCategory; tap: number }
   | { op: 'set_cue_alternate_source'; tap: number }
-  | { op: 'set_cue_alternate_track'; track: TrackId | null };
+  | { op: 'set_cue_alternate_track'; track: TrackId | null }
+  | { op: 'set_tempo'; bpm: number }
+  | { op: 'set_sync_tempo'; enabled: boolean }
+  | { op: 'set_mixer_setting'; key: MixerSettingKey; value: number }
+  | { op: 'identify_device'; mac: string; active: boolean }
+  | { op: 'new_scene'; after_index: number | null; name: string }
+  | { op: 'rename_scene'; index: number; name: string }
+  | { op: 'set_scene_notes'; index: number; notes: string }
+  | { op: 'duplicate_scene'; source_index: number; target_index: number | null }
+  | { op: 'delete_scene'; index: number }
+  | { op: 'undo_scene' }
+  | { op: 'set_scene_lock'; index: number; locked: boolean }
+  | { op: 'set_recall_safe_filter'; track: TrackId | null; filter_id: number; enabled: boolean }
+  | { op: 'set_recall_safe_track'; track: TrackId; enabled: boolean; use_global: boolean }
+  | { op: 'set_scene_scope_filter'; scene_index: number; track: TrackId | null; filter_id: number; enabled: boolean }
+  | { op: 'set_scene_scope_track'; scene_index: number; track: TrackId; enabled: boolean; use_global: boolean }
+  | { op: 'load_scene_scope'; scene_index: number }
+  | { op: 'save_session' }
+  | { op: 'set_session_notes'; notes: string }
+  | { op: 'trigger_user_key'; index: number }
+  | { op: 'set_custom_layer_slot'; view: number; page: number; slot: number; track: TrackId | null }
+  | { op: 'swap_custom_layer_slots'; view: number; page: number; slot_a: number; slot_b: number }
+  | { op: 'rename_custom_layer'; view: number; page: number; name: string }
+  | { op: 'clear_custom_layer'; view: number; page: number };
 
 export interface PluginPresetItem {
   section: string;
@@ -395,7 +576,12 @@ export type StatePatch =
   | { kind: 'routes_updated'; routes: InternalRoute[] }
   | { kind: 'patch_updated'; patch: PatchSnapshot }
   | { kind: 'lv1_ready_updated'; ready: boolean }
-  | { kind: 'session_plugins_updated'; session_plugins: SessionPluginInfo[] };
+  | { kind: 'session_plugins_updated'; session_plugins: SessionPluginInfo[] }
+  | { kind: 'show_filters_updated'; show_filters: ShowFiltersState }
+  | { kind: 'session_info_updated'; session_info: SessionInfoState }
+  | { kind: 'system_health_updated'; system_health: SystemHealthState }
+  | { kind: 'mixer_settings_updated'; mixer_settings: MixerSettingsState }
+  | { kind: 'user_keys_updated'; user_keys: UserKeysState };
 
 export type ServerReliableMsg =
   | { type: 'hello'; protocol_version: number; transport: string; rev: number }
@@ -413,6 +599,11 @@ export type ServerReliableMsg =
       routes?: InternalRoute[];
       patch?: PatchSnapshot;
       session_plugins?: SessionPluginInfo[];
+      show_filters?: ShowFiltersState;
+      session_info?: SessionInfoState;
+      system_health?: SystemHealthState;
+      mixer_settings?: MixerSettingsState;
+      user_keys?: UserKeysState;
     }
   | { type: 'delta'; rev: number; patch: StatePatch }
   | { type: 'ack'; cmd_id: number; ok: boolean; rev: number; error: string | null }

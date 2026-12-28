@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 use yourremote_core::{
     AuxBusInfo, CustomLayerDef, CustomLayoutsState, InputSectionState, InternalRoute,
     MatrixInputState, MeterExtSample, MixerStore, PatchAssignment, PatchChannelInfo,
-    PatchDeviceGender, PatchDeviceInfo, PatchEndpoint, PatchSnapshot, ProbeState, SceneInfo,
-    ScenesState, SendState, StoreOnlyBackend, StripState, TrackGroupInfo, TrackId, WmsdAddr,
+    MixerSettingsState, PatchDeviceGender, PatchDeviceInfo, PatchEndpoint, PatchSnapshot,
+    ProbeState, SceneInfo, ScenesState, SendState, ServerHealthInfo, SessionHistoryItem,
+    SessionInfoState, ShowFiltersState, SnapshotFilterEntry, StoreOnlyBackend, StripState,
+    SystemHealthState, TrackGroupInfo, TrackId, WmsdAddr,
     WmsdPropsEntry,
 };
 use yourremote_server::YourRemoteServerHandle;
@@ -862,13 +864,138 @@ fn main() {
     );
     store.set_scenes(ScenesState {
         list: vec![
-            SceneInfo { index: 0, name: "01 Opening".into() },
-            SceneInfo { index: 1, name: "02 Acoustic Set".into() },
-            SceneInfo { index: 2, name: "03 Full Band".into() },
-            SceneInfo { index: 3, name: "04 Encore".into() },
+            SceneInfo {
+                index: 0,
+                name: "01 Opening".into(),
+                notes: "Intro synth pad and acoustic guitar.".into(),
+                locked: true,
+                hot: true,
+            },
+            SceneInfo {
+                index: 1,
+                name: "02 Acoustic Set".into(),
+                notes: "Vocal reverb tails trimmed; drums muted.".into(),
+                locked: false,
+                hot: false,
+            },
+            SceneInfo {
+                index: 2,
+                name: "03 Full Band".into(),
+                notes: "All inputs open, main FOH nominal.".into(),
+                locked: false,
+                hot: true,
+            },
+            SceneInfo {
+                index: 3,
+                name: "04 Encore".into(),
+                notes: "Audience mics up +4 dB.".into(),
+                locked: false,
+                hot: false,
+            },
         ],
         current: Some(0),
+        dirty: false,
+        undo_count: 1,
     });
+    store.set_show_filters(ShowFiltersState {
+        recall_safe_global: vec![23],
+        recall_safe_tracks: vec![SnapshotFilterEntry {
+            track: TrackId { track_type: 0, index: 0 },
+            enabled: true,
+            filters: vec![0, 1, 16, 17],
+            use_global: false,
+        }],
+        scope_scene_index: Some(0),
+        scope_global: vec![0, 1, 3, 14, 16, 17, 18],
+        scope_tracks: vec![SnapshotFilterEntry {
+            track: TrackId { track_type: 0, index: 0 },
+            enabled: true,
+            filters: vec![],
+            use_global: true,
+        }],
+    });
+    store.set_session_info(SessionInfoState {
+        name: "Live Show Demo".into(),
+        notes: "Simulated 64-channel festival template.".into(),
+        dirty: false,
+        history: vec![
+            SessionHistoryItem {
+                name: "Soundcheck Pass 1".into(),
+                timestamp: "17:30".into(),
+                notes: "Line check complete".into(),
+            },
+            SessionHistoryItem {
+                name: "Pre-Doors AutoSave".into(),
+                timestamp: "18:45".into(),
+                notes: "Auto-saved snapshot".into(),
+            },
+        ],
+    });
+    store.set_system_health(SystemHealthState {
+        sample_rate_hz: 48000,
+        clock_master: "IOX-1 (SOE Master)".into(),
+        soundgrid_status: 0,
+        host_locked: false,
+        servers: vec![
+            ServerHealthInfo {
+                slot: 0,
+                name: "Server A (Extreme-C)".into(),
+                online: true,
+                cpu_pct: 34.5,
+                cpu_cores: vec![38.0, 32.0, 35.0, 33.0],
+                mem_used_pct: 41.0,
+                temp_c: Some(54.0),
+                drop_count: 0,
+            },
+            ServerHealthInfo {
+                slot: 1,
+                name: "Server B (Redundant)".into(),
+                online: true,
+                cpu_pct: 12.0,
+                cpu_cores: vec![12.0, 11.0, 13.0, 12.0],
+                mem_used_pct: 28.0,
+                temp_c: Some(46.0),
+                drop_count: 0,
+            },
+        ],
+        offline_devices: Vec::new(),
+    });
+    store.set_mixer_settings(MixerSettingsState::default());
+    {
+        let preset_labels: [(&str, i32, i8); 8] = [
+            ("Tap Tempo", 1, 2),
+            ("Next Scene", 2, 10),
+            ("Prev Scene", 3, 10),
+            ("Store Scene", 4, 1),
+            ("Talk Back", 5, 5),
+            ("Clear Solo", 6, 4),
+            ("Mute FX", 7, 14),
+            ("Drum Group", 8, 8),
+        ];
+        let keys = (0..16u8)
+            .map(|idx| {
+                if let Some(&(lbl, act, col)) = preset_labels.get(idx as usize) {
+                    yourremote_core::UserKeyInfo {
+                        index: idx,
+                        label: lbl.to_string(),
+                        default_name: lbl.to_string(),
+                        custom_name: String::new(),
+                        action_type: act,
+                        color_index: col,
+                        assigned: true,
+                        active: false,
+                    }
+                } else {
+                    yourremote_core::UserKeyInfo {
+                        index: idx,
+                        color_index: -1,
+                        ..Default::default()
+                    }
+                }
+            })
+            .collect();
+        store.set_user_keys(yourremote_core::UserKeysState { keys });
+    }
     let mut m1_page1 = vec![None; 16];
     m1_page1[0] = Some(TrackId { track_type: 0, index: 0 });
     m1_page1[1] = Some(TrackId { track_type: 0, index: 1 });

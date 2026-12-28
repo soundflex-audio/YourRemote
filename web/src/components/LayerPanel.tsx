@@ -46,6 +46,7 @@ export interface LayerPanelProps {
   onSelectModePreset?: (presetId: ModePresetId) => void;
   onChangeBaySlot?: (slot: 'top' | 'mid' | 'low', mode: OverviewBayMode) => void;
   onToggleBigFader?: () => void;
+  onRenameCustomLayer?: (pageIdx: number, name: string) => void;
 }
 
 const MiniMeterBar = React.memo(function MiniMeterBar({
@@ -109,6 +110,12 @@ interface ModesPanelDeps {
   onChangeBaySlot?: (slot: 'top' | 'mid' | 'low', mode: OverviewBayMode) => void;
   onSelectLayer: (id: string) => void;
   registerMiniMeter: LayerPanelProps['registerMiniMeter'];
+  renamingIdx: number | null;
+  renameDraft: string;
+  setRenamingIdx: (idx: number | null) => void;
+  setRenameDraft: (v: string) => void;
+  commitRename: (idx: number) => void;
+  onRenameCustomLayer?: (pageIdx: number, name: string) => void;
 }
 
 /**
@@ -133,7 +140,19 @@ export const LayerPanel = React.memo(function LayerPanel({
   onSelectModePreset,
   onChangeBaySlot,
   onToggleBigFader,
+  onRenameCustomLayer,
 }: LayerPanelProps) {
+  const [renamingIdx, setRenamingIdx] = React.useState<number | null>(null);
+  const [renameDraft, setRenameDraft] = React.useState('');
+
+  const commitRename = (idx: number) => {
+    const trimmed = renameDraft.trim();
+    if (trimmed && onRenameCustomLayer) {
+      onRenameCustomLayer(idx, trimmed.slice(0, 15));
+    }
+    setRenamingIdx(null);
+  };
+
   const depsRef = useRef<ModesPanelDeps>({
     bankMode,
     layers,
@@ -143,6 +162,12 @@ export const LayerPanel = React.memo(function LayerPanel({
     onChangeBaySlot,
     onSelectLayer,
     registerMiniMeter,
+    renamingIdx,
+    renameDraft,
+    setRenamingIdx,
+    setRenameDraft,
+    commitRename,
+    onRenameCustomLayer,
   });
   depsRef.current = {
     bankMode,
@@ -153,6 +178,12 @@ export const LayerPanel = React.memo(function LayerPanel({
     onChangeBaySlot,
     onSelectLayer,
     registerMiniMeter,
+    renamingIdx,
+    renameDraft,
+    setRenamingIdx,
+    setRenameDraft,
+    commitRename,
+    onRenameCustomLayer,
   };
 
   const customWidgets = useMemo<CustomWidgetRegistry>(() => {
@@ -288,9 +319,17 @@ export const LayerPanel = React.memo(function LayerPanel({
         : '1130';
       const src = resolveSprite(spriteId);
 
+      const isRenaming = deps.bankMode === 'custom' && deps.renamingIdx === idx;
       return (
         <div
           onClick={() => deps.onSelectLayer(layer.id)}
+          onDoubleClick={(e) => {
+            if (deps.bankMode === 'custom' && deps.onRenameCustomLayer) {
+              e.stopPropagation();
+              deps.setRenamingIdx(idx);
+              deps.setRenameDraft(layer.label);
+            }
+          }}
           style={{
             position: 'absolute',
             left: `${controller.rect.l}px`,
@@ -336,10 +375,44 @@ export const LayerPanel = React.memo(function LayerPanel({
               textOverflow: 'ellipsis',
               padding: '0 4px',
               boxSizing: 'border-box',
-              pointerEvents: 'none',
+              pointerEvents: isRenaming ? 'auto' : 'none',
             }}
           >
-            {layer.label}
+            {isRenaming ? (
+              <input
+                type="text"
+                autoFocus
+                maxLength={15}
+                value={deps.renameDraft}
+                onChange={(e) => deps.setRenameDraft(e.target.value)}
+                onClick={(e) => e.stopPropagation()}
+                onBlur={() => deps.commitRename(idx)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    deps.commitRename(idx);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    deps.setRenamingIdx(null);
+                  }
+                }}
+                style={{
+                  width: '100%',
+                  height: '18px',
+                  padding: '0 4px',
+                  border: '1px solid #30b8e8',
+                  borderRadius: '2px',
+                  background: '#0d1014',
+                  color: '#ffffff',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  textAlign: 'center',
+                  outline: 'none',
+                }}
+              />
+            ) : (
+              layer.label
+            )}
           </div>
         </div>
       );
@@ -474,6 +547,7 @@ export const LayerPanel = React.memo(function LayerPanel({
           SOF: {flippedAux.name}
         </button>
       )}
+
       <div style={{ flex: '1 1 0', minHeight: 0, width: '100%', overflow: 'hidden' }}>
         <OvvXmlModule
           bundle="OVVModesPanel"

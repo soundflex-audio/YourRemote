@@ -400,7 +400,13 @@ pub extern "C" fn WMSD_MixerParamWasChanged(
             match id {
                 0x1b7a => rt.bridge.on_meters_batch(pm),
                 1 => rt.bridge.on_cur_scene_param(pm),
-                0 | 0xbbe => rt.bridge.mark_scenes_dirty(),
+                0 | 2 | 3 | 4 | 5 | 9 | 10 | 11 | 0xbbe => rt.bridge.mark_scenes_dirty(),
+                1003 | 1004 => rt.bridge.mark_show_filters_dirty(),
+                2001 | 2004 | 2014 | 2019 => rt.bridge.mark_session_dirty(),
+                4002 | 4003 | 4005 | 4015 | 4019 | 4027 | 7056 => {
+                    rt.bridge.mark_mixer_settings_dirty()
+                }
+                6001 | 6004 | 6029 | 7004 | 7030 => rt.bridge.mark_health_dirty(),
                 0x2329 | 0x232b => rt.bridge.mark_patch_dirty(true),
                 4014 | 4018 => rt.bridge.on_cue_param_changed(id, pm),
                 _ => {}

@@ -454,6 +454,11 @@ impl AppState {
             routes: snap.routes,
             patch: snap.patch,
             session_plugins: snap.session_plugins,
+            show_filters: snap.show_filters,
+            session_info: snap.session_info,
+            system_health: snap.system_health,
+            mixer_settings: snap.mixer_settings,
+            user_keys: snap.user_keys,
         }
     }
 

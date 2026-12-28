@@ -11,7 +11,7 @@ import {
 import type { PatchTabId } from './patch/contract';
 import type { BankMode, TrackId } from './types';
 
-export type ConsolePageId = 'mixer1' | 'mixer2' | 'all' | 'channel' | 'patch';
+export type ConsolePageId = 'mixer1' | 'mixer2' | 'all' | 'channel' | 'show' | 'patch' | 'setup';
 
 export interface ConsoleRouteState {
   page: ConsolePageId;
@@ -152,7 +152,9 @@ export function readRouteFromLocation(): ConsoleRouteState {
       rawPage === 'mixer2' ||
       rawPage === 'all' ||
       rawPage === 'channel' ||
-      rawPage === 'patch'
+      rawPage === 'show' ||
+      rawPage === 'patch' ||
+      rawPage === 'setup'
     ) {
       page = rawPage;
     } else if (qs.get('mixer') === '2') {

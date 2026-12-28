@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
-import { useUiStore } from '../stores/uiStore';
+import { isAltResetActive, resolveAltResetValue, useUiStore } from '../stores/uiStore';
 import { getSpriteDimsByUrl, rememberSpriteDims } from './zipStore';
 import {
   formatParamDisplay,
@@ -57,8 +57,8 @@ export interface GuiTreeBinding {
   getControlColor?(name: string): string | undefined;
   /** Optional dynamic contrast text color override paired with `getControlColor`. */
   getControlTextColor?(name: string): string | undefined;
-  /** Optional normalized default value (0..1) for double-click reset when ParamXML lacks a linear scale. */
-  getDefaultValue?(name: string): number | undefined;
+  /** Optional normalized default value (0..1) for Alt+click and double-click reset when ParamXML lacks a linear scale. */
+  getDefaultValue?(name: string): number | null | undefined;
   onAction?(name: string, payload?: unknown): void;
   getMenuItems?(name: string): string[];
 }
@@ -95,6 +95,18 @@ export type CustomWidgetRegistry = Record<string, GuiWidgetComponent>;
 function clamp01(v: number): number {
   if (!Number.isFinite(v)) return 0;
   return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function performControlReset(
+  binding: GuiTreeBinding,
+  bindKey: string,
+  param: ParsedParam | undefined,
+): void {
+  const bindingDef = binding.getDefaultValue?.(bindKey);
+  const paramDef = param ? getNormalizedParamDefault(param) : undefined;
+  const defVal = resolveAltResetValue(bindKey, bindingDef, paramDef);
+  binding.setValue(bindKey, defVal);
+  binding.onAction?.(bindKey, { reset: true });
 }
 
 export function cssColor(c: GuiColor | undefined, fallback = '#e7e7e7'): string {
@@ -1172,7 +1184,13 @@ const RotationKnobWidget: GuiWidgetComponent = ({
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (disabled || displayOnly || editing) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.stopPropagation();
+    if (isAltResetActive(e)) {
+      e.preventDefault();
+      performControlReset(binding, bindKey, param);
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
     dragRef.current = { lastX: e.clientX, lastY: e.clientY, curVal: val };
@@ -1209,8 +1227,7 @@ const RotationKnobWidget: GuiWidgetComponent = ({
   const onDoubleClick = (e: React.MouseEvent) => {
     if (disabled || displayOnly || editing) return;
     e.stopPropagation();
-    binding.setValue(bindKey, getNormalizedParamDefault(param));
-    binding.onAction?.(bindKey, { reset: true });
+    performControlReset(binding, bindKey, param);
   };
 
   const commitDraft = () => {
@@ -1404,7 +1421,13 @@ export const TextKnobWidget: GuiWidgetComponent = ({
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (disabled || displayOnly || editing) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.stopPropagation();
+    if (isAltResetActive(e)) {
+      e.preventDefault();
+      performControlReset(binding, bindKey, param);
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
     dragRef.current = { lastX: e.clientX, lastY: e.clientY, curVal: val };
@@ -1445,8 +1468,7 @@ export const TextKnobWidget: GuiWidgetComponent = ({
       setDraft(display.replace(/[^0-9.\-+kK]/g, ''));
       setEditing(true);
     } else {
-      binding.setValue(bindKey, getNormalizedParamDefault(param));
-      binding.onAction?.(bindKey, { reset: true });
+      performControlReset(binding, bindKey, param);
     }
   };
 
@@ -1641,7 +1663,13 @@ export const SliderWidget: GuiWidgetComponent = ({
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (disabled) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.stopPropagation();
+    if (isAltResetActive(e)) {
+      e.preventDefault();
+      performControlReset(binding, bindKey, param);
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
     const direct = Boolean(controller.flags.SliderMouseTrackKnob);
@@ -1707,9 +1735,7 @@ export const SliderWidget: GuiWidgetComponent = ({
   const onDoubleClick = (e: React.MouseEvent) => {
     if (disabled) return;
     e.stopPropagation();
-    const defVal = binding.getDefaultValue?.(bindKey) ?? getNormalizedParamDefault(param);
-    binding.setValue(bindKey, defVal);
-    binding.onAction?.(bindKey, { reset: true });
+    performControlReset(binding, bindKey, param);
   };
 
   const fgClip = isHorizontal
@@ -2741,7 +2767,13 @@ export const ArcWidget: GuiWidgetComponent = ({
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (disabled || displayOnly) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.stopPropagation();
+    if (isAltResetActive(e)) {
+      e.preventDefault();
+      performControlReset(binding, bindKey, param);
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = { lastX: e.clientX, lastY: e.clientY, curVal: val };
     binding.beginGesture?.([bindKey]);
@@ -2782,9 +2814,10 @@ export const ArcWidget: GuiWidgetComponent = ({
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
-      onDoubleClick={() => {
+      onDoubleClick={(e) => {
         if (!disabled && !displayOnly) {
-          binding.setValue(bindKey, getNormalizedParamDefault(param));
+          e.stopPropagation();
+          performControlReset(binding, bindKey, param);
         }
       }}
     >
@@ -3219,7 +3252,7 @@ export const MarkerWidget: GuiWidgetComponent = ({
       }
     }
 
-    const isAlt = e.altKey;
+    const isAlt = isAltResetActive(e);
     const hasAltDrag = altDragKeys.length > 0;
     const hasOptionReset = activeOptionResetParams.length > 0;
 
@@ -3363,7 +3396,9 @@ export const MarkerWidget: GuiWidgetComponent = ({
         const rpDef =
           paramTable?.byName.get(rp.name) ??
           (rp.name === controller.primaryParam ? param : undefined);
-        binding.setValue(rp.name, getNormalizedParamDefault(rpDef));
+        const bindingDef = binding.getDefaultValue?.(rp.name);
+        const paramDef = rpDef ? getNormalizedParamDefault(rpDef) : undefined;
+        binding.setValue(rp.name, resolveAltResetValue(rp.name, bindingDef, paramDef));
       }
       binding.onAction?.(bindKey, { reset: true });
       return;
@@ -3422,7 +3457,7 @@ export const MarkerWidget: GuiWidgetComponent = ({
         onPointerCancel={(e) => finishPointer(e, true)}
         onContextMenu={onContextMenu}
         onDoubleClick={(e) => {
-          if (disabled || e.altKey) return;
+          if (disabled || isAltResetActive(e)) return;
           e.stopPropagation();
           if (onOffParam && controller.flags.MarkerSwitchOnDoubleClick) {
             binding.setValue(onOffParam.name, isOn ? 0 : 1);
@@ -3826,7 +3861,13 @@ export const DigitDisplayWidget: GuiWidgetComponent = ({
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (disabled || displayOnly) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.stopPropagation();
+    if (isAltResetActive(e)) {
+      e.preventDefault();
+      performControlReset(binding, bindKey, param);
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
     dragRef.current = {
@@ -3867,8 +3908,7 @@ export const DigitDisplayWidget: GuiWidgetComponent = ({
   const onDoubleClick = (e: React.MouseEvent) => {
     if (disabled || displayOnly) return;
     e.stopPropagation();
-    binding.setValue(bindKey, getNormalizedParamDefault(param));
-    binding.onAction?.(bindKey, { reset: true });
+    performControlReset(binding, bindKey, param);
   };
 
   const handleGlyphLoad = (src: string, img: HTMLImageElement) => {

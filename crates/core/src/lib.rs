@@ -39,6 +39,37 @@ pub struct CustomLayoutsState {
     pub mixer2: Vec<CustomLayerDef>,
 }
 
+/// One LV1 User Defined Key slot (index 0..15).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserKeyInfo {
+    pub index: u8,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub default_name: String,
+    #[serde(default)]
+    pub custom_name: String,
+    #[serde(default)]
+    pub action_type: i32,
+    #[serde(default = "default_neg1_i8")]
+    pub color_index: i8,
+    #[serde(default)]
+    pub assigned: bool,
+    #[serde(default)]
+    pub active: bool,
+}
+
+fn default_neg1_i8() -> i8 {
+    -1
+}
+
+/// Full 16-key User Defined Keys state mirrored from LV1 Setup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserKeysState {
+    #[serde(default)]
+    pub keys: Vec<UserKeyInfo>,
+}
+
 /// Membership of a Link DCA (`track_type = 12`) or Group (`track_type = 1`) for Spill view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpillGroup {
@@ -175,6 +206,12 @@ pub struct PatchSnapshot {
 pub struct SceneInfo {
     pub index: u16,
     pub name: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub hot: bool,
 }
 
 /// Session scene list and active scene index.
@@ -184,6 +221,134 @@ pub struct ScenesState {
     pub list: Vec<SceneInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<u16>,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub undo_count: u16,
+}
+
+/// Per-track Recall Safe or Scene Scope filter entry (`filter_id` uses LV1 `0..=63` enum).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFilterEntry {
+    pub track: TrackId,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub filters: Vec<u8>,
+    #[serde(default)]
+    pub use_global: bool,
+}
+
+/// Recall Safe and active Scene Scope matrices synchronized from LV1 (`WSMixerParam 1003/1004`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowFiltersState {
+    #[serde(default)]
+    pub recall_safe_global: Vec<u8>,
+    #[serde(default)]
+    pub recall_safe_tracks: Vec<SnapshotFilterEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_scene_index: Option<u16>,
+    #[serde(default)]
+    pub scope_global: Vec<u8>,
+    #[serde(default)]
+    pub scope_tracks: Vec<SnapshotFilterEntry>,
+}
+
+/// One auto-saved session history entry reported by LV1 (`WSMixerParam 2014`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHistoryItem {
+    pub name: String,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Read-mostly session summary and history (`WSMixerParam 2001/2004/2014/2019`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfoState {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub history: Vec<SessionHistoryItem>,
+}
+
+/// Telemetry for one SoundGrid Server slot (`0..=3` = Server A..D).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerHealthInfo {
+    pub slot: u8,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub cpu_pct: f32,
+    #[serde(default)]
+    pub cpu_cores: Vec<f32>,
+    #[serde(default)]
+    pub mem_used_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c: Option<f32>,
+    #[serde(default)]
+    pub drop_count: u32,
+}
+
+/// SoundGrid system and server health telemetry for topbar and Setup -> System Inventory.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SystemHealthState {
+    #[serde(default)]
+    pub sample_rate_hz: u32,
+    #[serde(default)]
+    pub clock_master: String,
+    #[serde(default)]
+    pub soundgrid_status: i32,
+    #[serde(default)]
+    pub host_locked: bool,
+    #[serde(default)]
+    pub servers: Vec<ServerHealthInfo>,
+    #[serde(default)]
+    pub offline_devices: Vec<String>,
+}
+
+fn default_tempo_bpm() -> f64 {
+    120.0
+}
+
+/// Safe remote-controllable global mixer settings (`WSMixerParam 4003/4015/4019/4027/7056`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MixerSettingsState {
+    #[serde(default = "default_tempo_bpm")]
+    pub tempo_bpm: f64,
+    #[serde(default)]
+    pub sync_tempo: bool,
+    #[serde(default)]
+    pub plugin_delay_comp: bool,
+    #[serde(default)]
+    pub delay_group_scheme: u8,
+    #[serde(default)]
+    pub mute_mode: u8,
+    #[serde(default)]
+    pub mute_pos: u8,
+    #[serde(default)]
+    pub auto_save_on_snapshot_edit: bool,
+}
+
+impl Default for MixerSettingsState {
+    fn default() -> Self {
+        Self {
+            tempo_bpm: 120.0,
+            sync_tempo: false,
+            plugin_delay_comp: true,
+            delay_group_scheme: 0,
+            mute_mode: 0,
+            mute_pos: 0,
+            auto_save_on_snapshot_edit: false,
+        }
+    }
 }
 
 /// Track category for Cue source tap-point selection (`group=12, cid=1`).
@@ -551,10 +716,34 @@ pub enum MixerOp {
     },
     SetMatrixInputBypass { track: TrackId, slot: u8, bypass: bool },
     SetMatrixInputGain { track: TrackId, slot: u8, db: f32 },
+    SetStripColor { track: TrackId, color_index: u8 },
     SetCueOperationMode { mode: u8 },
     SetCueSourceByCategory { category: CueSourceCategory, tap: u8 },
     SetCueAlternateSource { tap: u8 },
     SetCueAlternateTrack { track: Option<TrackId> },
+    SetTempo { bpm: f64 },
+    SetSyncTempo { enabled: bool },
+    SetMixerSetting { key: String, value: i32 },
+    IdentifyDevice { mac: String, active: bool },
+    NewScene { after_index: Option<u16>, name: String },
+    RenameScene { index: u16, name: String },
+    SetSceneNotes { index: u16, notes: String },
+    DuplicateScene { source_index: u16, target_index: Option<u16> },
+    DeleteScene { index: u16 },
+    UndoScene,
+    SetSceneLock { index: u16, locked: bool },
+    SetRecallSafeFilter { track: Option<TrackId>, filter_id: u8, enabled: bool },
+    SetRecallSafeTrack { track: TrackId, enabled: bool, use_global: bool },
+    SetSceneScopeFilter { scene_index: u16, track: Option<TrackId>, filter_id: u8, enabled: bool },
+    SetSceneScopeTrack { scene_index: u16, track: TrackId, enabled: bool, use_global: bool },
+    LoadSceneScope { scene_index: u16 },
+    SaveSession,
+    SetSessionNotes { notes: String },
+    TriggerUserKey { index: u8 },
+    SetCustomLayerSlot { view: u8, page: u8, slot: u8, track: Option<TrackId> },
+    SwapCustomLayerSlots { view: u8, page: u8, slot_a: u8, slot_b: u8 },
+    RenameCustomLayer { view: u8, page: u8, name: String },
+    ClearCustomLayer { view: u8, page: u8 },
 }
 
 impl MixerOp {
@@ -567,6 +756,7 @@ impl MixerOp {
             | MixerOp::SetPanWidth { track, .. }
             | MixerOp::SetPanRotate { track, .. }
             | MixerOp::SetStripName { track, .. }
+            | MixerOp::SetStripColor { track, .. }
             | MixerOp::SetInputFader { track, .. }
             | MixerOp::SetInputBank { track, .. }
             | MixerOp::SetPreampGain { track, .. }
@@ -590,7 +780,30 @@ impl MixerOp {
             | MixerOp::SetCueOperationMode { .. }
             | MixerOp::SetCueSourceByCategory { .. }
             | MixerOp::SetCueAlternateSource { .. }
-            | MixerOp::SetCueAlternateTrack { .. } => None,
+            | MixerOp::SetCueAlternateTrack { .. }
+            | MixerOp::SetTempo { .. }
+            | MixerOp::SetSyncTempo { .. }
+            | MixerOp::SetMixerSetting { .. }
+            | MixerOp::IdentifyDevice { .. }
+            | MixerOp::NewScene { .. }
+            | MixerOp::RenameScene { .. }
+            | MixerOp::SetSceneNotes { .. }
+            | MixerOp::DuplicateScene { .. }
+            | MixerOp::DeleteScene { .. }
+            | MixerOp::UndoScene
+            | MixerOp::SetSceneLock { .. }
+            | MixerOp::SetRecallSafeFilter { .. }
+            | MixerOp::SetRecallSafeTrack { .. }
+            | MixerOp::SetSceneScopeFilter { .. }
+            | MixerOp::SetSceneScopeTrack { .. }
+            | MixerOp::LoadSceneScope { .. }
+            | MixerOp::SaveSession
+            | MixerOp::SetSessionNotes { .. }
+            | MixerOp::TriggerUserKey { .. }
+            | MixerOp::SetCustomLayerSlot { .. }
+            | MixerOp::SwapCustomLayerSlots { .. }
+            | MixerOp::RenameCustomLayer { .. }
+            | MixerOp::ClearCustomLayer { .. } => None,
         }
     }
 }
@@ -1162,6 +1375,11 @@ pub enum StatePatch {
     PatchUpdated { patch: PatchSnapshot },
     Lv1ReadyUpdated { ready: bool },
     SessionPluginsUpdated { session_plugins: Vec<SessionPluginInfo> },
+    ShowFiltersUpdated { show_filters: ShowFiltersState },
+    SessionInfoUpdated { session_info: SessionInfoState },
+    SystemHealthUpdated { system_health: SystemHealthState },
+    MixerSettingsUpdated { mixer_settings: MixerSettingsState },
+    UserKeysUpdated { user_keys: UserKeysState },
 }
 
 /// Server -> Client reliable JSON message.
@@ -1197,6 +1415,16 @@ pub enum ServerReliableMsg {
         patch: PatchSnapshot,
         #[serde(default)]
         session_plugins: Vec<SessionPluginInfo>,
+        #[serde(default)]
+        show_filters: ShowFiltersState,
+        #[serde(default)]
+        session_info: SessionInfoState,
+        #[serde(default)]
+        system_health: SystemHealthState,
+        #[serde(default)]
+        mixer_settings: MixerSettingsState,
+        #[serde(default)]
+        user_keys: UserKeysState,
     },
     Delta {
         rev: u64,
@@ -1677,6 +1905,11 @@ pub struct StoreSnapshot {
     pub routes: Vec<InternalRoute>,
     pub patch: PatchSnapshot,
     pub session_plugins: Vec<SessionPluginInfo>,
+    pub show_filters: ShowFiltersState,
+    pub session_info: SessionInfoState,
+    pub system_health: SystemHealthState,
+    pub mixer_settings: MixerSettingsState,
+    pub user_keys: UserKeysState,
 }
 
 struct StoreInner {
@@ -1692,6 +1925,11 @@ struct StoreInner {
     routes: BTreeSet<InternalRoute>,
     patch: PatchSnapshot,
     session_plugins: Vec<SessionPluginInfo>,
+    show_filters: ShowFiltersState,
+    session_info: SessionInfoState,
+    system_health: SystemHealthState,
+    mixer_settings: MixerSettingsState,
+    user_keys: UserKeysState,
     meters: BTreeMap<TrackId, MeterSample>,
     ext_meters: BTreeMap<TrackId, MeterExtSample>,
     wmsd_values: BTreeMap<(WmsdAddr, i32), (f64, String)>,
@@ -1741,6 +1979,11 @@ impl MixerStore {
                 routes: BTreeSet::new(),
                 patch: PatchSnapshot::default(),
                 session_plugins: Vec::new(),
+                show_filters: ShowFiltersState::default(),
+                session_info: SessionInfoState::default(),
+                system_health: SystemHealthState::default(),
+                mixer_settings: MixerSettingsState::default(),
+                user_keys: UserKeysState::default(),
                 meters: BTreeMap::new(),
                 ext_meters: BTreeMap::new(),
                 wmsd_values: BTreeMap::new(),
@@ -1866,6 +2109,11 @@ impl MixerStore {
             routes: g.routes.iter().copied().collect(),
             patch: g.patch.clone(),
             session_plugins: g.session_plugins.clone(),
+            show_filters: g.show_filters.clone(),
+            session_info: g.session_info.clone(),
+            system_health: g.system_health.clone(),
+            mixer_settings: g.mixer_settings.clone(),
+            user_keys: g.user_keys.clone(),
         }
     }
 
@@ -1988,6 +2236,99 @@ impl MixerStore {
         }
         g.rev += 1;
         Some((g.rev, g.global.clone()))
+    }
+
+    pub fn set_show_filters(&self, show_filters: ShowFiltersState) -> Option<(u64, ShowFiltersState)> {
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        if g.show_filters == show_filters {
+            return None;
+        }
+        g.show_filters = show_filters.clone();
+        g.rev += 1;
+        Some((g.rev, show_filters))
+    }
+
+    pub fn set_session_info(&self, session_info: SessionInfoState) -> Option<(u64, SessionInfoState)> {
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        if g.session_info == session_info {
+            return None;
+        }
+        g.session_info = session_info.clone();
+        g.rev += 1;
+        Some((g.rev, session_info))
+    }
+
+    pub fn set_system_health(&self, system_health: SystemHealthState) -> Option<(u64, SystemHealthState)> {
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        if g.system_health == system_health {
+            return None;
+        }
+        g.system_health = system_health.clone();
+        g.rev += 1;
+        Some((g.rev, system_health))
+    }
+
+    pub fn set_mixer_settings(&self, mixer_settings: MixerSettingsState) -> Option<(u64, MixerSettingsState)> {
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        if g.mixer_settings == mixer_settings {
+            return None;
+        }
+        g.mixer_settings = mixer_settings.clone();
+        g.rev += 1;
+        Some((g.rev, mixer_settings))
+    }
+
+    pub fn mixer_settings(&self) -> MixerSettingsState {
+        self.inner
+            .read()
+            .map(|g| g.mixer_settings.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_user_keys(&self, user_keys: UserKeysState) -> Option<(u64, UserKeysState)> {
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        if g.user_keys == user_keys {
+            return None;
+        }
+        g.user_keys = user_keys.clone();
+        g.rev += 1;
+        Some((g.rev, user_keys))
+    }
+
+    pub fn upsert_user_key(&self, key: UserKeyInfo) -> Option<(u64, UserKeysState)> {
+        if key.index >= 16 {
+            return None;
+        }
+        let mut g = self.inner.write().expect("mixer store poisoned");
+        if g.user_keys.keys.len() < 16 {
+            let mut next: Vec<UserKeyInfo> = (0..16u8)
+                .map(|idx| UserKeyInfo {
+                    index: idx,
+                    color_index: -1,
+                    ..Default::default()
+                })
+                .collect();
+            for existing in &g.user_keys.keys {
+                if (existing.index as usize) < 16 {
+                    next[existing.index as usize] = existing.clone();
+                }
+            }
+            g.user_keys.keys = next;
+        }
+        let idx = key.index as usize;
+        if g.user_keys.keys[idx] == key {
+            return None;
+        }
+        g.user_keys.keys[idx] = key;
+        g.rev += 1;
+        Some((g.rev, g.user_keys.clone()))
+    }
+
+    pub fn custom_layouts(&self) -> CustomLayoutsState {
+        self.inner
+            .read()
+            .map(|g| g.custom_layouts.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_scenes(&self, scenes: ScenesState) -> Option<(u64, ScenesState)> {
@@ -2189,6 +2530,7 @@ impl MixerStore {
                 if g.scenes.current.is_none() {
                     return Err("no active scene to store".into());
                 }
+                g.scenes.dirty = false;
                 g.rev += 1;
                 return Ok((
                     g.rev,
@@ -2196,6 +2538,532 @@ impl MixerStore {
                         scenes: g.scenes.clone(),
                     }],
                 ));
+            }
+            MixerOp::NewScene { after_index, name } => {
+                let insert_pos = after_index
+                    .map(|i| (i as usize + 1).min(g.scenes.list.len()))
+                    .unwrap_or(g.scenes.list.len());
+                let clean = name.trim();
+                let label = if clean.is_empty() {
+                    format!("Scene {}", insert_pos + 1)
+                } else {
+                    clean.chars().take(64).collect()
+                };
+                g.scenes.list.insert(
+                    insert_pos,
+                    SceneInfo {
+                        index: insert_pos as u16,
+                        name: label,
+                        notes: String::new(),
+                        locked: false,
+                        hot: false,
+                    },
+                );
+                for (i, s) in g.scenes.list.iter_mut().enumerate() {
+                    s.index = i as u16;
+                }
+                g.scenes.current = Some(insert_pos as u16);
+                g.scenes.dirty = false;
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ScenesUpdated {
+                        scenes: g.scenes.clone(),
+                    }],
+                ));
+            }
+            MixerOp::RenameScene { index, name } => {
+                let clean: String = name.trim().chars().take(64).collect();
+                if clean.is_empty() {
+                    return Err("scene name cannot be empty".into());
+                }
+                if let Some(sc) = g.scenes.list.iter_mut().find(|s| s.index == *index) {
+                    sc.name = clean;
+                } else {
+                    return Err(format!("unknown scene index {index}"));
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ScenesUpdated {
+                        scenes: g.scenes.clone(),
+                    }],
+                ));
+            }
+            MixerOp::SetSceneNotes { index, notes } => {
+                if let Some(sc) = g.scenes.list.iter_mut().find(|s| s.index == *index) {
+                    sc.notes = notes.chars().take(1024).collect();
+                } else {
+                    return Err(format!("unknown scene index {index}"));
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ScenesUpdated {
+                        scenes: g.scenes.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::DuplicateScene {
+                source_index,
+                target_index,
+            } => {
+                let Some(src) = g
+                    .scenes
+                    .list
+                    .iter()
+                    .find(|s| s.index == source_index)
+                    .cloned()
+                else {
+                    return Err(format!("unknown source scene index {source_index}"));
+                };
+                let pos = target_index
+                    .map(|i| (i as usize).min(g.scenes.list.len()))
+                    .unwrap_or((source_index as usize + 1).min(g.scenes.list.len()));
+                let mut dup = src;
+                dup.name = format!("{} Copy", dup.name);
+                dup.locked = false;
+                g.scenes.list.insert(pos, dup);
+                for (i, s) in g.scenes.list.iter_mut().enumerate() {
+                    s.index = i as u16;
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ScenesUpdated {
+                        scenes: g.scenes.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::DeleteScene { index } => {
+                if let Some(pos) = g.scenes.list.iter().position(|s| s.index == index) {
+                    if g.scenes.list[pos].locked {
+                        return Err("cannot delete locked scene".into());
+                    }
+                    g.scenes.list.remove(pos);
+                    for (i, s) in g.scenes.list.iter_mut().enumerate() {
+                        s.index = i as u16;
+                    }
+                    if g.scenes.current == Some(index) {
+                        g.scenes.current = if g.scenes.list.is_empty() {
+                            None
+                        } else {
+                            Some(pos.min(g.scenes.list.len() - 1) as u16)
+                        };
+                    }
+                } else {
+                    return Err(format!("unknown scene index {index}"));
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ScenesUpdated {
+                        scenes: g.scenes.clone(),
+                    }],
+                ));
+            }
+            MixerOp::UndoScene => {
+                g.scenes.undo_count = g.scenes.undo_count.saturating_sub(1);
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ScenesUpdated {
+                        scenes: g.scenes.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetSceneLock { index, locked } => {
+                if let Some(sc) = g.scenes.list.iter_mut().find(|s| s.index == index) {
+                    sc.locked = locked;
+                } else {
+                    return Err(format!("unknown scene index {index}"));
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ScenesUpdated {
+                        scenes: g.scenes.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetRecallSafeFilter {
+                track,
+                filter_id,
+                enabled,
+            } => {
+                let fid = filter_id.min(63);
+                if let Some(tid) = track {
+                    let entry = match g
+                        .show_filters
+                        .recall_safe_tracks
+                        .iter_mut()
+                        .find(|e| e.track == tid)
+                    {
+                        Some(e) => e,
+                        None => {
+                            g.show_filters
+                                .recall_safe_tracks
+                                .push(SnapshotFilterEntry {
+                                    track: tid,
+                                    enabled: true,
+                                    filters: Vec::new(),
+                                    use_global: false,
+                                });
+                            g.show_filters.recall_safe_tracks.last_mut().unwrap()
+                        }
+                    };
+                    if enabled {
+                        if !entry.filters.contains(&fid) {
+                            entry.filters.push(fid);
+                            entry.filters.sort_unstable();
+                        }
+                    } else {
+                        entry.filters.retain(|&x| x != fid);
+                    }
+                } else if enabled {
+                    if !g.show_filters.recall_safe_global.contains(&fid) {
+                        g.show_filters.recall_safe_global.push(fid);
+                        g.show_filters.recall_safe_global.sort_unstable();
+                    }
+                } else {
+                    g.show_filters.recall_safe_global.retain(|&x| x != fid);
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ShowFiltersUpdated {
+                        show_filters: g.show_filters.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetRecallSafeTrack {
+                track,
+                enabled,
+                use_global,
+            } => {
+                if let Some(e) = g
+                    .show_filters
+                    .recall_safe_tracks
+                    .iter_mut()
+                    .find(|e| e.track == track)
+                {
+                    e.enabled = enabled;
+                    e.use_global = use_global;
+                    if use_global {
+                        e.filters.clear();
+                    }
+                } else {
+                    g.show_filters
+                        .recall_safe_tracks
+                        .push(SnapshotFilterEntry {
+                            track,
+                            enabled,
+                            filters: Vec::new(),
+                            use_global,
+                        });
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ShowFiltersUpdated {
+                        show_filters: g.show_filters.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetSceneScopeFilter {
+                scene_index,
+                track,
+                filter_id,
+                enabled,
+            } => {
+                let fid = filter_id.min(63);
+                g.show_filters.scope_scene_index = Some(scene_index);
+                if let Some(tid) = track {
+                    let entry = match g
+                        .show_filters
+                        .scope_tracks
+                        .iter_mut()
+                        .find(|e| e.track == tid)
+                    {
+                        Some(e) => e,
+                        None => {
+                            g.show_filters.scope_tracks.push(SnapshotFilterEntry {
+                                track: tid,
+                                enabled: true,
+                                filters: Vec::new(),
+                                use_global: false,
+                            });
+                            g.show_filters.scope_tracks.last_mut().unwrap()
+                        }
+                    };
+                    if enabled {
+                        if !entry.filters.contains(&fid) {
+                            entry.filters.push(fid);
+                            entry.filters.sort_unstable();
+                        }
+                    } else {
+                        entry.filters.retain(|&x| x != fid);
+                    }
+                } else if enabled {
+                    if !g.show_filters.scope_global.contains(&fid) {
+                        g.show_filters.scope_global.push(fid);
+                        g.show_filters.scope_global.sort_unstable();
+                    }
+                } else {
+                    g.show_filters.scope_global.retain(|&x| x != fid);
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ShowFiltersUpdated {
+                        show_filters: g.show_filters.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetSceneScopeTrack {
+                scene_index,
+                track,
+                enabled,
+                use_global,
+            } => {
+                g.show_filters.scope_scene_index = Some(scene_index);
+                if let Some(e) = g
+                    .show_filters
+                    .scope_tracks
+                    .iter_mut()
+                    .find(|e| e.track == track)
+                {
+                    e.enabled = enabled;
+                    e.use_global = use_global;
+                    if use_global {
+                        e.filters.clear();
+                    }
+                } else {
+                    g.show_filters.scope_tracks.push(SnapshotFilterEntry {
+                        track,
+                        enabled,
+                        filters: Vec::new(),
+                        use_global,
+                    });
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ShowFiltersUpdated {
+                        show_filters: g.show_filters.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::LoadSceneScope { scene_index } => {
+                g.show_filters.scope_scene_index = Some(scene_index);
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::ShowFiltersUpdated {
+                        show_filters: g.show_filters.clone(),
+                    }],
+                ));
+            }
+            MixerOp::SaveSession => {
+                g.session_info.dirty = false;
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::SessionInfoUpdated {
+                        session_info: g.session_info.clone(),
+                    }],
+                ));
+            }
+            MixerOp::SetSessionNotes { notes } => {
+                g.session_info.notes = notes.chars().take(2048).collect();
+                g.session_info.dirty = true;
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::SessionInfoUpdated {
+                        session_info: g.session_info.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::TriggerUserKey { index } => {
+                if index >= 16 {
+                    return Err(format!("invalid user key index {index}"));
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::UserKeysUpdated {
+                        user_keys: g.user_keys.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetCustomLayerSlot {
+                view,
+                page,
+                slot,
+                track,
+            } => {
+                if view > 1 || page >= 8 || slot >= 16 {
+                    return Err("invalid custom layer target".into());
+                }
+                let layers = if view == 1 {
+                    &mut g.custom_layouts.mixer2
+                } else {
+                    &mut g.custom_layouts.mixer1
+                };
+                while layers.len() <= page as usize {
+                    let n = layers.len() + 1;
+                    layers.push(CustomLayerDef {
+                        name: format!("Page-{n}"),
+                        slots: vec![None; 16],
+                    });
+                }
+                let def = &mut layers[page as usize];
+                if def.slots.len() < 16 {
+                    def.slots.resize(16, None);
+                }
+                def.slots[slot as usize] = track;
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::CustomLayoutsUpdated {
+                        custom_layouts: g.custom_layouts.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SwapCustomLayerSlots {
+                view,
+                page,
+                slot_a,
+                slot_b,
+            } => {
+                if view > 1 || page >= 8 || slot_a >= 16 || slot_b >= 16 {
+                    return Err("invalid custom layer swap target".into());
+                }
+                let layers = if view == 1 {
+                    &mut g.custom_layouts.mixer2
+                } else {
+                    &mut g.custom_layouts.mixer1
+                };
+                while layers.len() <= page as usize {
+                    let n = layers.len() + 1;
+                    layers.push(CustomLayerDef {
+                        name: format!("Page-{n}"),
+                        slots: vec![None; 16],
+                    });
+                }
+                let def = &mut layers[page as usize];
+                if def.slots.len() < 16 {
+                    def.slots.resize(16, None);
+                }
+                def.slots.swap(slot_a as usize, slot_b as usize);
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::CustomLayoutsUpdated {
+                        custom_layouts: g.custom_layouts.clone(),
+                    }],
+                ));
+            }
+            MixerOp::RenameCustomLayer { view, page, name } => {
+                if *view > 1 || *page >= 8 {
+                    return Err("invalid custom layer target".into());
+                }
+                let layers = if *view == 1 {
+                    &mut g.custom_layouts.mixer2
+                } else {
+                    &mut g.custom_layouts.mixer1
+                };
+                while layers.len() <= *page as usize {
+                    let n = layers.len() + 1;
+                    layers.push(CustomLayerDef {
+                        name: format!("Page-{n}"),
+                        slots: vec![None; 16],
+                    });
+                }
+                let trimmed = name.trim();
+                let next_name: String = if trimmed.is_empty() {
+                    format!("Page-{}", *page + 1)
+                } else {
+                    trimmed.chars().take(63).collect()
+                };
+                layers[*page as usize].name = next_name;
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::CustomLayoutsUpdated {
+                        custom_layouts: g.custom_layouts.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::ClearCustomLayer { view, page } => {
+                if view > 1 || page >= 8 {
+                    return Err("invalid custom layer target".into());
+                }
+                let layers = if view == 1 {
+                    &mut g.custom_layouts.mixer2
+                } else {
+                    &mut g.custom_layouts.mixer1
+                };
+                while layers.len() <= page as usize {
+                    let n = layers.len() + 1;
+                    layers.push(CustomLayerDef {
+                        name: format!("Page-{n}"),
+                        slots: vec![None; 16],
+                    });
+                }
+                layers[page as usize].slots = vec![None; 16];
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::CustomLayoutsUpdated {
+                        custom_layouts: g.custom_layouts.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetTempo { bpm } => {
+                g.mixer_settings.tempo_bpm = (bpm.clamp(20.0, 300.0) * 10.0).round() / 10.0;
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::MixerSettingsUpdated {
+                        mixer_settings: g.mixer_settings.clone(),
+                    }],
+                ));
+            }
+            &MixerOp::SetSyncTempo { enabled } => {
+                g.mixer_settings.sync_tempo = enabled;
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::MixerSettingsUpdated {
+                        mixer_settings: g.mixer_settings.clone(),
+                    }],
+                ));
+            }
+            MixerOp::SetMixerSetting { key, value } => {
+                match key.as_str() {
+                    "plugin_delay_comp" => g.mixer_settings.plugin_delay_comp = *value != 0,
+                    "delay_group_scheme" => {
+                        g.mixer_settings.delay_group_scheme = (*value).clamp(0, 2) as u8
+                    }
+                    "mute_mode" => g.mixer_settings.mute_mode = (*value).clamp(0, 3) as u8,
+                    "mute_pos" => g.mixer_settings.mute_pos = (*value).clamp(0, 3) as u8,
+                    "auto_save_on_snapshot_edit" => {
+                        g.mixer_settings.auto_save_on_snapshot_edit = *value != 0
+                    }
+                    _ => return Err(format!("unknown mixer setting key: {key}")),
+                }
+                g.rev += 1;
+                return Ok((
+                    g.rev,
+                    vec![StatePatch::MixerSettingsUpdated {
+                        mixer_settings: g.mixer_settings.clone(),
+                    }],
+                ));
+            }
+            MixerOp::IdentifyDevice { .. } => {
+                return Ok((g.rev, Vec::new()));
             }
             MixerOp::ApplyPatchChanges { unassign, assign } => {
                 for rm in unassign {
@@ -2275,6 +3143,9 @@ impl MixerStore {
                 if !clean.is_empty() {
                     strip.name = clean;
                 }
+            }
+            &MixerOp::SetStripColor { color_index, .. } => {
+                strip.color_index = color_index.min(31);
             }
             &MixerOp::SetInputFader { db, .. } => {
                 strip.input_fader_db = Some(db.clamp(-144.0, 10.0));
@@ -2400,7 +3271,30 @@ impl MixerStore {
             | MixerOp::SetCueOperationMode { .. }
             | MixerOp::SetCueSourceByCategory { .. }
             | MixerOp::SetCueAlternateSource { .. }
-            | MixerOp::SetCueAlternateTrack { .. } => unreachable!(),
+            | MixerOp::SetCueAlternateTrack { .. }
+            | MixerOp::SetTempo { .. }
+            | MixerOp::SetSyncTempo { .. }
+            | MixerOp::SetMixerSetting { .. }
+            | MixerOp::IdentifyDevice { .. }
+            | MixerOp::NewScene { .. }
+            | MixerOp::RenameScene { .. }
+            | MixerOp::SetSceneNotes { .. }
+            | MixerOp::DuplicateScene { .. }
+            | MixerOp::DeleteScene { .. }
+            | MixerOp::UndoScene
+            | MixerOp::SetSceneLock { .. }
+            | MixerOp::SetRecallSafeFilter { .. }
+            | MixerOp::SetRecallSafeTrack { .. }
+            | MixerOp::SetSceneScopeFilter { .. }
+            | MixerOp::SetSceneScopeTrack { .. }
+            | MixerOp::LoadSceneScope { .. }
+            | MixerOp::SaveSession
+            | MixerOp::SetSessionNotes { .. }
+            | MixerOp::TriggerUserKey { .. }
+            | MixerOp::SetCustomLayerSlot { .. }
+            | MixerOp::SwapCustomLayerSlots { .. }
+            | MixerOp::RenameCustomLayer { .. }
+            | MixerOp::ClearCustomLayer { .. } => unreachable!(),
         }
         let updated = strip.clone();
         g.rev += 1;

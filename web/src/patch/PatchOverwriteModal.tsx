@@ -10,8 +10,8 @@ export interface PatchOverwriteModalProps {
 }
 
 /**
- * Native LV1 V17 flat dark overwrite confirmation modal (`WCOutputReassignmentDialog_Patch` style),
- * built on `@radix-ui/react-alert-dialog` (portal isolation, focus trap, safe default focus on Cancel).
+ * LV1 flat dark overwrite confirmation dialog (aligned with HostDialogModal),
+ * built on `@radix-ui/react-alert-dialog` for portal isolation and focus trapping.
  */
 export const PatchOverwriteModal: React.FC<PatchOverwriteModalProps> = ({
   request,
@@ -38,38 +38,13 @@ export const PatchOverwriteModal: React.FC<PatchOverwriteModalProps> = ({
             onCancel();
           }}
         >
-          <div className="yr-patch-modal-head">
-            <svg
-              className="yr-patch-modal-warn-icon"
-              viewBox="0 0 24 24"
-              fill="none"
-              aria-hidden="true"
-            >
-              <path
-                d="M12 3L22 20H2L12 3Z"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M12 9V14"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-              <circle cx="12" cy="17.2" r="1.2" fill="currentColor" />
-            </svg>
-            <div className="yr-patch-modal-title-wrap">
-              <AlertDialog.Title className="yr-patch-modal-title">
-                {heading}
-              </AlertDialog.Title>
-              <AlertDialog.Description className="yr-patch-modal-subtitle">
-                {subtitle}
-              </AlertDialog.Description>
-            </div>
-            {isBatch && (
-              <span className="yr-patch-modal-count-badge">{count} conflicts</span>
-            )}
+          <div className="yr-patch-modal-title-wrap">
+            <AlertDialog.Title className="yr-patch-modal-title">
+              {heading}
+            </AlertDialog.Title>
+            <AlertDialog.Description className="yr-patch-modal-subtitle">
+              {subtitle}
+            </AlertDialog.Description>
           </div>
 
           <div className="yr-patch-modal-body">
@@ -77,7 +52,7 @@ export const PatchOverwriteModal: React.FC<PatchOverwriteModalProps> = ({
               <thead>
                 <tr>
                   <th>Target</th>
-                  <th>Current Source -&gt; New Source</th>
+                  <th>Connection</th>
                 </tr>
               </thead>
               <tbody>
@@ -123,7 +98,7 @@ export const PatchOverwriteModal: React.FC<PatchOverwriteModalProps> = ({
                   onConfirm(request);
                 }}
               >
-                {isBatch ? `Reassign All (${count})` : 'Reassign'}
+                {isBatch ? `Reassign (${count})` : 'Reassign'}
               </button>
             </AlertDialog.Action>
           </div>

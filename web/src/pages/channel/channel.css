@@ -6,8 +6,8 @@
   width: 100%;
   height: 100%;
   min-height: 0;
-  background: #0d1117;
-  color: #e6edf5;
+  background: #101010;
+  color: #ececec;
   font-family: 'Montserrat', system-ui, -apple-system, sans-serif;
   user-select: none;
   box-sizing: border-box;
@@ -22,8 +22,8 @@
   flex-wrap: wrap;
   gap: 8px;
   padding: 6px 12px;
-  background: #121720;
-  border-bottom: 1px solid #232c3a;
+  background: #171717;
+  border-bottom: 1px solid #2b2b2b;
   flex-shrink: 0;
 }
 
@@ -38,16 +38,16 @@
   height: 28px;
   padding: 0 10px;
   border-radius: 4px;
-  border: 1px solid #2d3848;
-  background: #1a222d;
-  color: #dce6f2;
+  border: 1px solid #373737;
+  background: #212121;
+  color: #e4e4e4;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .yr-ch-nav-btn:hover:not(:disabled) {
-  background: #232e3d;
+  background: #2c2c2c;
   border-color: #38c9ff;
 }
 
@@ -90,8 +90,8 @@
   border-radius: 4px;
   font-size: 11px;
   font-weight: 600;
-  background: #161d28;
-  border: 1px solid #283446;
+  background: #1c1c1c;
+  border: 1px solid #323232;
   color: #9eb1c7;
 }
 
@@ -109,7 +109,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background: #0a0e14;
+  background: #0d0d0d;
   overflow: hidden;
   padding: 4px;
   box-sizing: border-box;
@@ -118,7 +118,7 @@
 .yr-ch-xml-canvas-box {
   position: relative;
   flex-shrink: 0;
-  background: #11151b;
+  background: #141414;
   box-shadow: 0 6px 28px rgba(0, 0, 0, 0.55);
   overflow: hidden;
 }
@@ -135,7 +135,7 @@
   z-index: 6000;
   display: flex;
   flex-direction: column;
-  background: #121720;
+  background: #171717;
   border: 1px solid #2f435a;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.72);
   overflow: hidden;
@@ -411,7 +411,6 @@
 .yr-ws-bar-menu-item:hover:not(:disabled) {
   background: #38c9ff;
   color: #090909;
-  font-weight: 700;
 }
 
 .yr-ws-bar-menu-item.is-selected {
@@ -629,7 +628,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: #0e131b;
+  background: #121212;
 }
 
 /* Custom EMO-Track NonAlignedSlotsContainer */
@@ -660,8 +659,8 @@
   height: 16px;
   padding: 0 5px;
   border-radius: 2px;
-  border: 1px solid #2f3c4e;
-  background: #182230;
+  border: 1px solid #3a3a3a;
+  background: #212121;
   color: #93a7be;
   font-size: 9px;
   font-weight: 700;
@@ -676,23 +675,21 @@
 
 /* Custom EMO-Track WCIOListGraph */
 .yr-emo-io-list {
-  color: #dce6f2;
+  color: #e4e4e4;
   font-family: 'Montserrat', sans-serif;
 }
 
 .yr-emo-io-head {
   font-size: 11px;
   font-weight: 700;
-  color: #7ee3ff;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  color: #e6e6e6;
   padding-bottom: 4px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+  border-bottom: 1px solid #383838;
 }
 
 .yr-emo-io-empty {
   font-size: 11px;
-  color: #879ab0;
+  color: #8e8e8e;
   padding: 10px 4px;
 }
 
@@ -700,15 +697,16 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 6px;
+  padding: 4px 6px;
   border-radius: 3px;
-  background: rgba(16, 22, 31, 0.82);
-  border: 1px solid rgba(56, 201, 255, 0.25);
+  background: #0c0c0c;
+  border: 1px solid #4e4e4e;
   cursor: pointer;
 }
 
 .yr-emo-io-row:hover {
-  border-color: #38c9ff;
+  border-color: #33c7ff;
+  background: #161616;
 }
 
 .yr-emo-io-num {
@@ -731,9 +729,9 @@
   width: 18px;
   height: 18px;
   border-radius: 3px;
-  border: 1px solid #445265;
-  background: #1d2633;
-  color: #cbd5e1;
+  border: 1px solid #505050;
+  background: #252525;
+  color: #d3d3d3;
   font-size: 9px;
   font-weight: 700;
   cursor: pointer;
@@ -752,9 +750,9 @@
   gap: 6px;
   padding: 0 8px;
   border-radius: 3px;
-  border: 1px solid #485466;
-  background: #141920;
-  color: #cbd5e1;
+  border: 1px solid #525252;
+  background: #181818;
+  color: #d3d3d3;
   font-family: 'Montserrat', sans-serif;
   font-size: 12px;
   font-weight: 700;
@@ -771,20 +769,20 @@
 
 .yr-emo-in-local-btn.is-connected {
   border-color: #38c9ff;
-  background: #102432;
-  color: #e9f8ff;
+  background: #202020;
+  color: #f4f4f4;
 }
 
 .yr-emo-in-local-btn:hover {
   border-color: #7ee3ff;
-  background: #1a2d3d;
+  background: #292929;
 }
 
 .yr-emo-in-local-badge {
   flex: 0 0 auto;
   padding: 1px 5px;
   border-radius: 2px;
-  background: #232d3b;
+  background: #2c2c2c;
   color: #8ce7ff;
   font-size: 9.5px;
   font-weight: 800;
@@ -812,7 +810,7 @@
   border: none;
   border-radius: 3px;
   background: transparent;
-  color: #dce6f2;
+  color: #e4e4e4;
   font-family: 'Montserrat', sans-serif;
   cursor: pointer;
   box-sizing: border-box;
@@ -846,7 +844,7 @@
   min-width: 0;
   text-align: center;
   font-weight: 700;
-  color: #cfd8e4;
+  color: #d7d7d7;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -859,7 +857,7 @@
 .yr-emo-sc-caret {
   flex: 0 0 auto;
   font-size: 10px;
-  color: #a9b8ca;
+  color: #b6b6b6;
 }
 
 /* Channel Output Drawer Hardware Direct Out controls */
@@ -867,10 +865,10 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid #586577;
+  border: 1px solid #636363;
   border-radius: 3px;
-  background: #1d2530;
-  color: #e6edf5;
+  background: #242424;
+  color: #ececec;
   font-family: 'Montserrat', sans-serif;
   font-size: 12px;
   font-weight: 700;
@@ -902,9 +900,9 @@
   height: 20px;
   padding: 0 7px;
   border-radius: 3px;
-  border: 1px solid #38c9ff;
-  background: rgba(56, 201, 255, 0.14);
-  color: #8ce7ff;
+  border: 1px solid #7e7e7e;
+  background: #0c0c0c;
+  color: #ececec;
   font-family: inherit;
   font-size: 10px;
   font-weight: 700;
@@ -913,7 +911,8 @@
 }
 
 .yr-emo-io-add-btn:hover {
-  background: #38c9ff;
+  background: #33c7ff;
+  border-color: #33c7ff;
   color: #090909;
 }
 
@@ -921,8 +920,8 @@
   flex: 0 0 auto;
   padding: 1px 4px;
   border-radius: 2px;
-  background: #232d3b;
-  color: #cbd5e1;
+  background: #2c2c2c;
+  color: #d3d3d3;
   font-size: 9.5px;
   font-weight: 800;
 }
@@ -987,6 +986,6 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #0a0d12;
+  background: #0d0d0d;
   overflow: hidden;
 }

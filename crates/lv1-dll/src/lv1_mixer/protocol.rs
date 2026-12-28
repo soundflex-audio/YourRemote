@@ -13,9 +13,10 @@ use std::ffi::c_void;
 
 use yourremote_core::{
     default_strip_color, is_wmsd_write_allowed, AuxBusInfo, CustomLayerDef, InputSectionState,
-    InternalRoute, MatrixInputState, PatchAssignment, PatchChannelInfo, PatchDeviceGender,
-    PatchDeviceInfo, PatchEndpoint, SceneInfo, SendState, StripState, TrackId, WmsdAddr,
-    WmsdPropsEntry, WmsdValueEntry,
+    InternalRoute, MatrixInputState, MixerSettingsState, PatchAssignment, PatchChannelInfo,
+    PatchDeviceGender, PatchDeviceInfo, PatchEndpoint, SceneInfo, SendState, ServerHealthInfo,
+    SessionInfoState, ShowFiltersState, SnapshotFilterEntry, StripState, SystemHealthState,
+    TrackId, UserKeyInfo, WmsdAddr, WmsdPropsEntry, WmsdValueEntry,
 };
 
 use super::native_abi;
@@ -1163,6 +1164,9 @@ pub(super) fn read_scene_list(core: usize, api_get_param: usize) -> Vec<SceneInf
             } else {
                 name
             },
+            notes: String::new(),
+            locked: false,
+            hot: false,
         });
     }
     out
@@ -1195,6 +1199,768 @@ pub(super) fn send_store_snapshot(core: usize, api_send_msg: usize, scene_index:
     write_u16_le(&mut buf, 0x3e, 0x100);
     write_i32_le(&mut buf, 0x40, scene_index as i32);
     call_host_ptr(core, api_send_msg, buf.as_mut_ptr())
+}
+
+// ---------------------------------------------------------------------------
+// Extended WSMixerParam & WSMixerCommand helpers (Tempo, Health, Show, Setup)
+// ---------------------------------------------------------------------------
+
+const SCENE_BATCH_CMD_SIZE: usize = 0x20BF9;
+const SNAPSHOT_FILTER_SIZE: usize = 0x8C;
+const ALL_SNAPSHOT_FILTERS_SIZE: usize = 0x1FCA;
+const ALL_MEM_CPU_SIZE: usize = 0x241;
+
+/// Initialize an inline Waves 24-byte FixedString header (`ptr`, `cap`, `end`) pointing to `base + off + 24`.
+unsafe fn init_fixed_str(base: *mut u8, off: usize, cap: usize) {
+    let inline = base.add(off + 24);
+    std::ptr::write_unaligned(base.add(off) as *mut *mut u8, inline);
+    std::ptr::write_unaligned(base.add(off + 8) as *mut u64, cap as u64);
+    std::ptr::write_unaligned(base.add(off + 16) as *mut *mut u8, inline);
+    *inline = 0;
+}
+
+/// Write a UTF-8/ASCII string into an initialized inline Waves FixedString buffer.
+unsafe fn write_fixed_str(base: *mut u8, off: usize, cap: usize, text: &str) {
+    init_fixed_str(base, off, cap);
+    let inline = base.add(off + 24);
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(cap);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), inline, n);
+    *inline.add(n) = 0;
+    std::ptr::write_unaligned(base.add(off + 16) as *mut *mut u8, inline.add(n));
+}
+
+/// Read an initialized Waves FixedString back as a clean UTF-8 string.
+unsafe fn read_fixed_str(base: *const u8, off: usize, max_len: usize) -> String {
+    let ptr = std::ptr::read_unaligned(base.add(off) as *const *const u8);
+    if !ptr.is_null() && win_safe::is_readable(ptr, 1) {
+        read_cstr_clean(ptr, max_len)
+    } else {
+        read_cstr_clean(base.add(off + 24), max_len)
+    }
+}
+
+fn init_mixer_msg_header(buf: &mut [u8], size: usize, msg_id: u32) {
+    write_u32_le(buf, 0x00, size as u32);
+    write_u64_le(buf, 0x04, 3); // struct type 3 = mixer message
+    write_u32_le(buf, 0x20, msg_id);
+    write_u32_le(buf, 0x34, 1);
+    write_u16_le(buf, 0x38, 0x100);
+    write_i32_le(buf, 0x3a, -1);
+    write_u16_le(buf, 0x3e, 0x100);
+}
+
+/// Read a standard 0x35-byte scalar `WSMixerParam` (`+0x28 = param_id`, `+0x2c = i32 value`).
+pub(super) fn read_i32_param(core: usize, api_get_param: usize, param_id: u32) -> Option<i32> {
+    if api_get_param == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 0x35 + 32];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, param_id);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
+    let rc = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
+    if rc == 0 {
+        Some(read_i32_le(&buf, 0x2c))
+    } else {
+        None
+    }
+}
+
+/// Write a standard 0x35-byte scalar `WSMixerParam` (`+0x28 = param_id`, `+0x2c = i32 value`).
+pub(super) fn write_i32_param(
+    core: usize,
+    api_set_param: usize,
+    param_id: u32,
+    val: i32,
+) -> isize {
+    if api_set_param == 0 {
+        return -1;
+    }
+    let mut buf = [0u8; 0x35 + 32];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, param_id);
+    write_i32_le(&mut buf, 0x2c, val);
+    buf[0x34] = 1;
+    call_host_ptr(core, api_set_param, buf.as_mut_ptr())
+}
+
+/// Read global Tempo BPM via `WSMixerParam 4019` (`WSMixerParamDouble`, `0x3D` bytes, `f64` at `+0x35`).
+pub(super) fn read_tempo_bpm(core: usize, api_get_param: usize) -> Option<f64> {
+    if api_get_param == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 0x3D + 32];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 4019);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
+    let rc = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
+    if rc == 0 {
+        let bpm = f64::from_le_bytes(buf[0x35..0x3D].try_into().ok()?);
+        if bpm.is_finite() && (20.0..=300.0).contains(&bpm) {
+            return Some((bpm * 10.0).round() / 10.0);
+        }
+    }
+    None
+}
+
+/// Build `WSMixerParam 4019` (`WSMixerParamDouble`, `0x3D` bytes) buffer.
+pub(super) fn build_tempo_param_buf(bpm: f64) -> [u8; 0x3D + 32] {
+    let mut buf = [0u8; 0x3D + 32];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 4019);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
+    let clamped = (bpm.clamp(20.0, 300.0) * 10.0).round() / 10.0;
+    buf[0x35..0x3D].copy_from_slice(&clamped.to_le_bytes());
+    buf
+}
+
+/// Write global Tempo BPM via `WSMixerParam 4019`.
+pub(super) fn write_tempo_bpm(core: usize, api_set_param: usize, bpm: f64) -> isize {
+    if api_set_param == 0 {
+        return -1;
+    }
+    let mut buf = build_tempo_param_buf(bpm);
+    call_host_ptr(core, api_set_param, buf.as_mut_ptr())
+}
+
+/// Read safe global mixer settings from LV1 (`4002/4003/4005/4015/4019/4027/7056`).
+pub(super) fn read_mixer_settings(core: usize, api_get_param: usize) -> MixerSettingsState {
+    let mut s = MixerSettingsState::default();
+    if let Some(bpm) = read_tempo_bpm(core, api_get_param) {
+        s.tempo_bpm = bpm;
+    }
+    if let Some(v) = read_i32_param(core, api_get_param, 4027) {
+        s.sync_tempo = v != 0;
+    }
+    if let Some(v) = read_i32_param(core, api_get_param, 4003) {
+        s.plugin_delay_comp = v != 0;
+    }
+    if let Some(v) = read_i32_param(core, api_get_param, 4002) {
+        s.delay_group_scheme = v.clamp(0, 2) as u8;
+    }
+    if let Some(v) = read_i32_param(core, api_get_param, 4015) {
+        s.mute_mode = v.clamp(0, 3) as u8;
+    }
+    if let Some(v) = read_i32_param(core, api_get_param, 4005) {
+        s.auto_save_on_snapshot_edit = v != 0;
+    }
+    if let Some(mp) = read_mute_pos(core, api_get_param) {
+        s.mute_pos = mp;
+    }
+    s
+}
+
+/// Read global Mute Position byte via `WSMixerParam 7056` (`0xB7` bytes).
+fn read_mute_pos(core: usize, api_get_param: usize) -> Option<u8> {
+    if api_get_param == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 0xB7 + 32];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 7056);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
+    let rc = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
+    if rc == 0 {
+        Some(buf[0x35].min(3))
+    } else {
+        None
+    }
+}
+
+/// Write a named safe mixer setting to LV1.
+pub(super) fn write_mixer_setting(
+    core: usize,
+    api_set_param: usize,
+    api_get_param: usize,
+    key: &str,
+    value: i32,
+) -> Result<isize, String> {
+    match key {
+        "plugin_delay_comp" => Ok(write_i32_param(
+            core,
+            api_set_param,
+            4003,
+            if value != 0 { 1 } else { 0 },
+        )),
+        "delay_group_scheme" => Ok(write_i32_param(core, api_set_param, 4002, value.clamp(0, 2))),
+        "mute_mode" => Ok(write_i32_param(core, api_set_param, 4015, value.clamp(0, 3))),
+        "auto_save_on_snapshot_edit" => Ok(write_i32_param(
+            core,
+            api_set_param,
+            4005,
+            if value != 0 { 1 } else { 0 },
+        )),
+        "mute_pos" => {
+            let mut buf = [0u8; 0xB7 + 32];
+            write_u64_le(&mut buf, 0x04, 2);
+            write_u32_le(&mut buf, 0x28, 7056);
+            write_i32_le(&mut buf, 0x2c, -1);
+            buf[0x34] = 1;
+            if api_get_param != 0 {
+                let _ = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
+            }
+            buf[0x35] = value.clamp(0, 3) as u8;
+            Ok(call_host_ptr(core, api_set_param, buf.as_mut_ptr()))
+        }
+        _ => Err(format!("Unknown mixer setting '{key}'")),
+    }
+}
+
+/// Read SOE / Clock Master device name via `WSMixerParam 6001` (`0x452` bytes).
+fn read_soe_master(core: usize, api_get_param: usize) -> String {
+    if api_get_param == 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u8; 0x452 + 64];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 6001);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
+    unsafe {
+        init_fixed_str(buf.as_mut_ptr(), 53, 1023);
+    }
+    write_u32_le(&mut buf, 1101, 0x0101_0101);
+    buf[1105] = 1;
+    let rc = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
+    if rc == 0 {
+        unsafe { read_fixed_str(buf.as_ptr(), 53, 128) }
+    } else {
+        String::new()
+    }
+}
+
+/// Read LV1 host lock state via `WSMixerParam 7030` (`0x44D` bytes).
+fn read_host_lock_status(core: usize, api_get_param: usize) -> bool {
+    if api_get_param == 0 {
+        return false;
+    }
+    let mut buf = vec![0u8; 0x44D + 64];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 7030);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
+    unsafe {
+        init_fixed_str(buf.as_mut_ptr(), 53, 1023);
+    }
+    let rc = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
+    rc == 0 && read_i32_le(&buf, 0x2c) != 0
+}
+
+/// Read Server A..D CPU / memory telemetry via `WSMixerParam 6014` (`0x45`) and `6044` (`0x241`).
+fn read_server_health(core: usize, api_get_param: usize, slot: u8) -> Option<ServerHealthInfo> {
+    if api_get_param == 0 {
+        return None;
+    }
+    let mut cpu_buf = [0u8; 0x45 + 32];
+    write_u64_le(&mut cpu_buf, 0x04, 2);
+    write_u32_le(&mut cpu_buf, 0x28, 6014);
+    write_i32_le(&mut cpu_buf, 0x2c, -1);
+    cpu_buf[0x34] = 1;
+    write_i32_le(&mut cpu_buf, 53, -1);
+    write_i32_le(&mut cpu_buf, 57, -1);
+    write_i32_le(&mut cpu_buf, 61, -1);
+    write_u32_le(&mut cpu_buf, 65, slot as u32);
+    let rc_cpu = call_host_ptr(core, api_get_param, cpu_buf.as_mut_ptr());
+    if rc_cpu != 0 {
+        return None;
+    }
+    let raw_cpu = read_i32_le(&cpu_buf, 53);
+    let raw_mem = read_i32_le(&cpu_buf, 61);
+
+    let mut cores = Vec::new();
+    let mut mem_from_all = raw_mem;
+    let mut all_buf = vec![0u8; ALL_MEM_CPU_SIZE + 64];
+    write_u64_le(&mut all_buf, 0x04, 2);
+    write_u32_le(&mut all_buf, 0x28, 6044);
+    write_i32_le(&mut all_buf, 0x2c, -1);
+    all_buf[0x34] = 1;
+    write_u32_le(&mut all_buf, 573, slot as u32);
+    if call_host_ptr(core, api_get_param, all_buf.as_mut_ptr()) == 0 {
+        let m = read_i32_le(&all_buf, 53);
+        if (0..=100).contains(&m) {
+            mem_from_all = m;
+        }
+        let n_cores = read_i32_le(&all_buf, 57).clamp(0, 32) as usize;
+        for c in 0..n_cores {
+            let v = read_i32_le(&all_buf, 61 + c * 4);
+            if (0..=100).contains(&v) {
+                cores.push(v as f32);
+            }
+        }
+    }
+
+    let online = (0..=100).contains(&raw_cpu) || !cores.is_empty();
+    let letter = (b'A' + slot.min(3)) as char;
+    Some(ServerHealthInfo {
+        slot,
+        name: format!("Server {letter}"),
+        online,
+        cpu_pct: if (0..=100).contains(&raw_cpu) {
+            raw_cpu as f32
+        } else {
+            0.0
+        },
+        cpu_cores: cores,
+        mem_used_pct: if (0..=100).contains(&mem_from_all) {
+            mem_from_all as f32
+        } else {
+            0.0
+        },
+        temp_c: None,
+        drop_count: 0,
+    })
+}
+
+/// Read full SoundGrid system health snapshot for topbar and Setup -> System Inventory.
+pub(super) fn read_system_health(core: usize, api_get_param: usize) -> SystemHealthState {
+    let sample_rate_hz = read_i32_param(core, api_get_param, 6004)
+        .filter(|&sr| sr > 0)
+        .map(|sr| sr as u32)
+        .unwrap_or(0);
+    let soundgrid_status = read_i32_param(core, api_get_param, 7004).unwrap_or(0);
+    let clock_master = read_soe_master(core, api_get_param);
+    let host_locked = read_host_lock_status(core, api_get_param);
+    // Actual offline rack devices come from patch device online flags rather than the hardware template catalog.
+    let offline_devices = Vec::new();
+    let mut servers = Vec::with_capacity(4);
+    for slot in 0..4u8 {
+        if let Some(s) = read_server_health(core, api_get_param, slot) {
+            servers.push(s);
+        }
+    }
+    SystemHealthState {
+        sample_rate_hz,
+        clock_master,
+        soundgrid_status,
+        host_locked,
+        servers,
+        offline_devices,
+    }
+}
+
+/// Build `WSMixerParam 7012` (`IdentifyDevice`) buffer and send via `SetMixerParam`.
+pub(super) fn write_identify_device(
+    core: usize,
+    api_set_param: usize,
+    mac: &str,
+    active: bool,
+) -> isize {
+    if api_set_param == 0 || mac.trim().is_empty() {
+        return -1;
+    }
+    let mut buf = vec![0u8; 0x4B0 + 64];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 7012);
+    write_i32_le(&mut buf, 0x2c, if active { 1 } else { 0 });
+    buf[0x34] = 1;
+    unsafe {
+        write_fixed_str(buf.as_mut_ptr(), 53, 1023, mac.trim());
+    }
+    write_i32_le(&mut buf, 1157, 3); // SoundGrid I/O device kind
+    call_host_ptr(core, api_set_param, buf.as_mut_ptr())
+}
+
+/// Read Hot Scene indices via `WSMixerParam 10` (`0x59` bytes).
+pub(super) fn read_hot_scenes(core: usize, api_get_param: usize) -> Vec<u16> {
+    if api_get_param == 0 {
+        return Vec::new();
+    }
+    let mut buf = [0u8; 0x59 + 32];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 10);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
+    for i in 0..8 {
+        write_i32_le(&mut buf, 57 + i * 4, -1);
+    }
+    if call_host_ptr(core, api_get_param, buf.as_mut_ptr()) != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..8 {
+        let idx = read_i32_le(&buf, 57 + i * 4);
+        if (0..1000).contains(&idx) {
+            out.push(idx as u16);
+        }
+    }
+    out
+}
+
+/// Rename a scene via `WSMixerParam 3` (`WSMixerParamSceneName`, `0x44E` bytes).
+pub(super) fn write_scene_name(
+    core: usize,
+    api_set_param: usize,
+    index: u16,
+    name: &str,
+) -> isize {
+    if api_set_param == 0 {
+        return -1;
+    }
+    let mut buf = vec![0u8; 0x44E + 64];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 3);
+    write_i32_le(&mut buf, 0x2c, index as i32);
+    buf[0x34] = 1;
+    unsafe {
+        write_fixed_str(buf.as_mut_ptr(), 53, 1023, name.trim());
+    }
+    buf[1101] = 0;
+    call_host_ptr(core, api_set_param, buf.as_mut_ptr())
+}
+
+/// Write scene lock status via `WSMixerParam 5` (`0x35` bytes).
+pub(super) fn write_scene_lock(
+    core: usize,
+    api_set_param: usize,
+    _index: u16,
+    locked: bool,
+) -> isize {
+    write_i32_param(core, api_set_param, 5, if locked { 1 } else { 0 })
+}
+
+/// Best-effort write scene notes via `WSMixerParam 4` (`0xE9` bytes).
+pub(super) fn write_scene_notes(
+    core: usize,
+    api_set_param: usize,
+    index: u16,
+    notes: &str,
+) -> isize {
+    if api_set_param == 0 {
+        return -1;
+    }
+    let mut buf = vec![0u8; 0xE9 + 64];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 4);
+    write_i32_le(&mut buf, 0x2c, index as i32);
+    buf[0x34] = 1;
+    write_i32_le(&mut buf, 77, index as i32);
+    unsafe {
+        write_fixed_str(buf.as_mut_ptr(), 81, 127, notes);
+    }
+    call_host_ptr(core, api_set_param, buf.as_mut_ptr())
+}
+
+/// Build `NewScene` command (`0x20BF9` bytes, msg=1 via `api[6]`).
+pub(super) fn build_new_scene_cmd(after_index: Option<u16>, name: &str) -> Vec<u8> {
+    let mut buf = vec![0u8; SCENE_BATCH_CMD_SIZE + 64];
+    init_mixer_msg_header(&mut buf, SCENE_BATCH_CMD_SIZE, 1);
+    write_i32_le(&mut buf, 0x40, after_index.map(|i| i as i32).unwrap_or(-1));
+    let bytes = name.trim().as_bytes();
+    let n = bytes.len().min(127);
+    buf[0x48..0x48 + n].copy_from_slice(&bytes[..n]);
+    buf[0x48 + n] = 0;
+    buf
+}
+
+pub(super) fn send_new_scene(
+    core: usize,
+    api_send_msg: usize,
+    after_index: Option<u16>,
+    name: &str,
+) -> isize {
+    let mut buf = build_new_scene_cmd(after_index, name);
+    call_host_ptr(core, api_send_msg, buf.as_mut_ptr())
+}
+
+/// Build `PasteScenes` command (`0x20BF9` bytes, msg=6 via `api[6]`).
+pub(super) fn build_duplicate_scene_cmd(
+    source_index: u16,
+    target_index: Option<u16>,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; SCENE_BATCH_CMD_SIZE + 64];
+    init_mixer_msg_header(&mut buf, SCENE_BATCH_CMD_SIZE, 6);
+    write_u32_le(&mut buf, 1097, 1);
+    write_u32_le(&mut buf, 1101, source_index as u32);
+    write_i32_le(
+        &mut buf,
+        134101,
+        target_index.map(|i| i as i32).unwrap_or(-1),
+    );
+    buf
+}
+
+pub(super) fn send_duplicate_scene(
+    core: usize,
+    api_send_msg: usize,
+    source_index: u16,
+    target_index: Option<u16>,
+) -> isize {
+    let mut buf = build_duplicate_scene_cmd(source_index, target_index);
+    call_host_ptr(core, api_send_msg, buf.as_mut_ptr())
+}
+
+/// Build `DeleteScenes` command (`0x20BF9` bytes, msg=7 via `api[6]`).
+pub(super) fn build_delete_scene_cmd(index: u16) -> Vec<u8> {
+    let mut buf = vec![0u8; SCENE_BATCH_CMD_SIZE + 64];
+    init_mixer_msg_header(&mut buf, SCENE_BATCH_CMD_SIZE, 7);
+    write_u32_le(&mut buf, 1097, 1);
+    write_u32_le(&mut buf, 1101, index as u32);
+    buf
+}
+
+pub(super) fn send_delete_scene(core: usize, api_send_msg: usize, index: u16) -> isize {
+    let mut buf = build_delete_scene_cmd(index);
+    call_host_ptr(core, api_send_msg, buf.as_mut_ptr())
+}
+
+/// Send `UndoScene` command (`0x449` bytes, msg=5 via `api[6]`).
+pub(super) fn send_undo_scene(core: usize, api_send_msg: usize) -> isize {
+    let mut buf = vec![0u8; 0x449 + 64];
+    init_mixer_msg_header(&mut buf, 0x449, 5);
+    call_host_ptr(core, api_send_msg, buf.as_mut_ptr())
+}
+
+/// Send `SaveSession` command (`0x449` bytes, msg=2001 via `api[6]`).
+pub(super) fn send_save_session(core: usize, api_send_msg: usize) -> isize {
+    let mut buf = vec![0u8; 0x449 + 64];
+    init_mixer_msg_header(&mut buf, 0x449, 2001);
+    call_host_ptr(core, api_send_msg, buf.as_mut_ptr())
+}
+
+/// Read current session name and dirty flag (`WSMixerParam 2001` & `2019`).
+pub(super) fn read_session_info(core: usize, api_get_param: usize) -> SessionInfoState {
+    let mut name = String::new();
+    if api_get_param != 0 {
+        let mut buf = vec![0u8; 0x865 + 64];
+        write_u64_le(&mut buf, 0x04, 2);
+        write_u32_le(&mut buf, 0x28, 2001);
+        write_i32_le(&mut buf, 0x2c, -1);
+        buf[0x34] = 1;
+        unsafe {
+            init_fixed_str(buf.as_mut_ptr(), 53, 1023);
+            init_fixed_str(buf.as_mut_ptr(), 1101, 1023);
+        }
+        if call_host_ptr(core, api_get_param, buf.as_mut_ptr()) == 0 {
+            name = unsafe { read_fixed_str(buf.as_ptr(), 53, 256) };
+        }
+    }
+    let dirty = read_i32_param(core, api_get_param, 2019)
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    SessionInfoState {
+        name,
+        notes: String::new(),
+        dirty,
+        history: Vec::new(),
+    }
+}
+
+/// Build `WSMixerParam 1003` (`WSMixerParamSnapshotSettingsFilter`, `0x8C` bytes).
+pub(super) fn build_snapshot_filter_buf(
+    is_track_state: bool,
+    is_recall_safe: bool,
+    scene_index: Option<u16>,
+    track: Option<TrackId>,
+    filter_id: u8,
+    enabled: bool,
+    use_global: bool,
+) -> [u8; SNAPSHOT_FILTER_SIZE + 32] {
+    let mut buf = [0u8; SNAPSHOT_FILTER_SIZE + 32];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 1003);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
+    buf[117] = if is_track_state { 1 } else { 0 };
+    buf[118] = if is_recall_safe { 1 } else { 0 };
+    write_i32_le(&mut buf, 119, scene_index.map(|i| i as i32).unwrap_or(-1));
+    match track {
+        Some(t) => {
+            write_i32_le(&mut buf, 123, t.track_type as i32);
+            write_i32_le(&mut buf, 127, t.index as i32);
+        }
+        None => {
+            write_i32_le(&mut buf, 123, -1);
+            write_i32_le(&mut buf, 127, -1);
+        }
+    }
+    write_i32_le(&mut buf, 131, filter_id.min(63) as i32);
+    buf[135] = if enabled { 1 } else { 0 };
+    // Mode field at +136: 0 = Global filter set, 1 = Per-channel filter overrides.
+    write_i32_le(&mut buf, 136, if use_global { 0 } else { 1 });
+    buf
+}
+
+pub(super) fn write_snapshot_filter(
+    core: usize,
+    api_set_param: usize,
+    is_recall_safe: bool,
+    scene_index: Option<u16>,
+    track: Option<TrackId>,
+    filter_id: u8,
+    enabled: bool,
+) -> isize {
+    if api_set_param == 0 {
+        return -1;
+    }
+    let mut buf = build_snapshot_filter_buf(
+        false,
+        is_recall_safe,
+        scene_index,
+        track,
+        filter_id,
+        enabled,
+        track.is_none(),
+    );
+    call_host_ptr(core, api_set_param, buf.as_mut_ptr())
+}
+
+pub(super) fn write_snapshot_track_state(
+    core: usize,
+    api_set_param: usize,
+    is_recall_safe: bool,
+    scene_index: Option<u16>,
+    track: TrackId,
+    enabled: bool,
+    use_global: bool,
+) -> isize {
+    if api_set_param == 0 {
+        return -1;
+    }
+    let mut buf = build_snapshot_filter_buf(
+        true,
+        is_recall_safe,
+        scene_index,
+        Some(track),
+        0,
+        enabled,
+        use_global,
+    );
+    call_host_ptr(core, api_set_param, buf.as_mut_ptr())
+}
+
+/// Query `WSMixerParam 1004` (`WSMixerParamAllSnapshotSettingsFilters`, `0x1FCA` bytes).
+fn query_all_snapshot_filters(
+    core: usize,
+    api_get_param: usize,
+    is_recall_safe: bool,
+    scene_index: Option<u16>,
+    tracks_for_flags: &[TrackId],
+    query_track: Option<TrackId>,
+) -> Option<(Vec<(TrackId, bool, bool)>, Vec<u8>)> {
+    if api_get_param == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; ALL_SNAPSHOT_FILTERS_SIZE + 64];
+    write_u64_le(&mut buf, 0x04, 2);
+    write_u32_le(&mut buf, 0x28, 1004);
+    write_i32_le(&mut buf, 0x2c, -1);
+    buf[0x34] = 1;
+    let n_tracks = tracks_for_flags.len().min(256);
+    for (i, t) in tracks_for_flags.iter().take(n_tracks).enumerate() {
+        let off = 53 + i * 14;
+        write_i32_le(&mut buf, off, t.track_type as i32);
+        write_i32_le(&mut buf, off + 4, t.index as i32);
+    }
+    write_i32_le(&mut buf, 3637, n_tracks as i32);
+    match query_track {
+        Some(t) => {
+            write_i32_le(&mut buf, 3641, t.track_type as i32);
+            write_i32_le(&mut buf, 3645, t.index as i32);
+        }
+        None => {
+            write_i32_le(&mut buf, 3641, -1);
+            write_i32_le(&mut buf, 3645, -1);
+        }
+    }
+    write_i32_le(&mut buf, 8129, 0);
+    buf[8133] = if is_recall_safe { 1 } else { 0 };
+    write_i32_le(&mut buf, 8134, scene_index.map(|i| i as i32).unwrap_or(-1));
+    let rc = call_host_ptr(core, api_get_param, buf.as_mut_ptr());
+    if rc != 0 {
+        return None;
+    }
+    let mut track_flags = Vec::with_capacity(n_tracks);
+    for (i, &t) in tracks_for_flags.iter().take(n_tracks).enumerate() {
+        let off = 53 + i * 14;
+        if buf[off + 8] != 0 {
+            let enabled = buf[off + 9] != 0;
+            let use_global = read_i32_le(&buf, off + 10) == 0;
+            track_flags.push((t, enabled, use_global));
+        }
+    }
+    let fcount = read_i32_le(&buf, 8129).clamp(0, 64) as usize;
+    let mut checked = Vec::new();
+    for i in 0..fcount {
+        let off = 3649 + i * 70;
+        let fid = read_i32_le(&buf, off);
+        if (0..=63).contains(&fid) && buf[off + 69] != 0 {
+            checked.push(fid as u8);
+        }
+    }
+    checked.sort_unstable();
+    Some((track_flags, checked))
+}
+
+/// Read Recall Safe and active Scene Scope matrices via `WSMixerParam 1004`.
+pub(super) fn read_show_filters(
+    core: usize,
+    api_get_param: usize,
+    tracks: &[TrackId],
+    scope_scene: Option<u16>,
+) -> ShowFiltersState {
+    let mut out = ShowFiltersState {
+        scope_scene_index: scope_scene,
+        ..Default::default()
+    };
+    if let Some((flags, global)) =
+        query_all_snapshot_filters(core, api_get_param, true, None, tracks, None)
+    {
+        out.recall_safe_global = global;
+        for (tid, enabled, use_global) in flags {
+            let filters = if use_global {
+                Vec::new()
+            } else {
+                query_all_snapshot_filters(core, api_get_param, true, None, &[], Some(tid))
+                    .map(|(_, f)| f)
+                    .unwrap_or_default()
+            };
+            if enabled || !use_global || !filters.is_empty() {
+                out.recall_safe_tracks.push(SnapshotFilterEntry {
+                    track: tid,
+                    enabled,
+                    filters,
+                    use_global,
+                });
+            }
+        }
+    }
+    if let Some(sc_idx) = scope_scene {
+        if let Some((flags, global)) =
+            query_all_snapshot_filters(core, api_get_param, false, Some(sc_idx), tracks, None)
+        {
+            out.scope_global = global;
+            for (tid, enabled, use_global) in flags {
+                let filters = if use_global {
+                    Vec::new()
+                } else {
+                    query_all_snapshot_filters(
+                        core,
+                        api_get_param,
+                        false,
+                        Some(sc_idx),
+                        &[],
+                        Some(tid),
+                    )
+                    .map(|(_, f)| f)
+                    .unwrap_or_default()
+                };
+                if enabled || !use_global || !filters.is_empty() {
+                    out.scope_tracks.push(SnapshotFilterEntry {
+                        track: tid,
+                        enabled,
+                        filters,
+                        use_global,
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -2068,25 +2834,24 @@ pub(super) fn parse_ws_layers_block(data: &[u8], max_layers: usize) -> Vec<Custo
     layers
 }
 
-pub(super) fn send_ask_custom_layers(
+pub(super) const USER_KEY_COUNT: usize = 16;
+pub(super) const USER_KEY_REC_BYTES: usize = 151;
+pub(super) const USER_KEY_IM_SIZE: usize = 0x9d + USER_KEY_REC_BYTES; // 308 (0x134)
+pub(super) const CUSTOM_LAYERS_IM_SIZE: usize = 13656; // 0x3558
+const CUSTOM_LAYER_TOTAL_RECS: usize = 32;
+const INTERMAPPER_SRC_MYREMOTE: i32 = 0x18;
+const INTERMAPPER_DST_SETUP: i32 = 5;
+
+fn send_intermapper_payload(
     core: usize,
     api_send_msg: usize,
-    view: i32,
+    payload: &[u8],
     log: fn(&str),
 ) -> Result<isize, String> {
     #[cfg(windows)]
     {
         let fns = win_interop::resolve_memobj(log)
             .ok_or_else(|| "WCStMemObj exports not found in loaded Waves DLLs".to_string())?;
-        let mut im = [0u8; 0x9d];
-        unsafe {
-            let p = im.as_mut_ptr();
-            std::ptr::write_unaligned(p.add(0x00) as *mut u32, 0x9d);
-            std::ptr::write_unaligned(p.add(0x04) as *mut i32, 0x3a); // AskForCstmLayersData
-            std::ptr::write_unaligned(p.add(0x08) as *mut i32, 0x18); // MyRemote surface sender ID
-            std::ptr::write_unaligned(p.add(0x0c) as *mut i32, view); // 0 = Mixer 1, 1 = Mixer 2
-            *p.add(0x9c) = 1; // AskForSurfaceNotification flag (WCMixerConnector +0x9c)
-        }
         let mut env = [0u8; 0x461 + 64];
         let rc = unsafe {
             let p = env.as_mut_ptr();
@@ -2100,7 +2865,7 @@ pub(super) fn send_ask_custom_layers(
             std::ptr::write_unaligned(p.add(0x40) as *mut i32, -1);
             let mo = p.add(0x449) as *mut c_void;
             (fns.ctor)(mo);
-            let _ = (fns.assign)(mo, im.as_ptr(), im.len());
+            let _ = (fns.assign)(mo, payload.as_ptr(), payload.len());
             let r = call_host_ptr(core, api_send_msg, p);
             (fns.dtor)(mo);
             r
@@ -2109,9 +2874,191 @@ pub(super) fn send_ask_custom_layers(
     }
     #[cfg(not(windows))]
     {
-        let _ = (core, api_send_msg, view, log);
+        let _ = (core, api_send_msg, payload, log);
         Err("unsupported platform".into())
     }
+}
+
+pub(super) fn send_ask_custom_layers(
+    core: usize,
+    api_send_msg: usize,
+    view: i32,
+    log: fn(&str),
+) -> Result<isize, String> {
+    let mut im = [0u8; 0x9d];
+    write_u32_le(&mut im, 0x00, 0x9d);
+    write_i32_le(&mut im, 0x04, 0x3a); // AskForCstmLayersData
+    write_i32_le(&mut im, 0x08, INTERMAPPER_SRC_MYREMOTE);
+    write_i32_le(&mut im, 0x0c, view); // 0 = Mixer 1, 1 = Mixer 2
+    im[0x9c] = 1; // AskForSurfaceNotification
+    send_intermapper_payload(core, api_send_msg, &im, log)
+}
+
+/// Parse one 308-byte InterMapper User Defined Key notification (`msg_id == 7`).
+pub(super) fn parse_ws_user_key(data: &[u8]) -> Option<(UserKeyInfo, [u8; USER_KEY_REC_BYTES])> {
+    if data.len() < USER_KEY_IM_SIZE {
+        return None;
+    }
+    let idx_f64 = f64::from_le_bytes(data[0x14..0x1c].try_into().ok()?);
+    if !idx_f64.is_finite() {
+        return None;
+    }
+    let idx_i32 = idx_f64.round() as i32;
+    if !(0..USER_KEY_COUNT as i32).contains(&idx_i32) {
+        return None;
+    }
+    let mut raw = [0u8; USER_KEY_REC_BYTES];
+    raw.copy_from_slice(&data[0x9d..USER_KEY_IM_SIZE]);
+    let action_type = read_i32_le(&raw, 0);
+    let default_name = read_cstr_bounded_slice(&raw[16..81]);
+    let custom_name = read_cstr_bounded_slice(&raw[81..146]);
+    let raw_color = read_i32_le(&raw, 146);
+    let color_index = if (0..=31).contains(&raw_color) {
+        raw_color as i8
+    } else {
+        -1
+    };
+    let active = raw[150] != 0;
+    let label = if !custom_name.is_empty() {
+        custom_name.clone()
+    } else {
+        default_name.clone()
+    };
+    let assigned = action_type != 0 || !custom_name.is_empty();
+    Some((
+        UserKeyInfo {
+            index: idx_i32 as u8,
+            label,
+            default_name,
+            custom_name,
+            action_type,
+            color_index,
+            assigned,
+            active,
+        },
+        raw,
+    ))
+}
+
+/// Build an InterMapper request asking LV1 Setup (`dst = 5`) to broadcast all 16 User Keys.
+pub(super) fn build_ask_user_keys_im() -> [u8; 0x9d] {
+    let mut im = [0u8; 0x9d];
+    write_u32_le(&mut im, 0x00, 0x9d);
+    write_i32_le(&mut im, 0x04, 7); // UserDefined
+    write_i32_le(&mut im, 0x08, INTERMAPPER_SRC_MYREMOTE);
+    write_i32_le(&mut im, 0x0c, INTERMAPPER_DST_SETUP);
+    im[0x9c] = 1; // AskForSurfaceNotification
+    im
+}
+
+/// Build an InterMapper `0x25` (`WSSurfaceUserKeyInfo_App`) trigger packet for LV1 Setup (`dst = 5`).
+pub(super) fn build_trigger_user_key_im(
+    index: u8,
+    raw_rec: &[u8; USER_KEY_REC_BYTES],
+) -> [u8; USER_KEY_IM_SIZE] {
+    let mut im = [0u8; USER_KEY_IM_SIZE];
+    write_u32_le(&mut im, 0x00, USER_KEY_IM_SIZE as u32);
+    write_i32_le(&mut im, 0x04, 0x25); // Setup UserKey action
+    write_i32_le(&mut im, 0x08, INTERMAPPER_SRC_MYREMOTE);
+    write_i32_le(&mut im, 0x0c, INTERMAPPER_DST_SETUP);
+    im[0x14..0x1c].copy_from_slice(&(f64::from(index)).to_le_bytes());
+    im[0x9c] = 0;
+    im[0x9d..USER_KEY_IM_SIZE].copy_from_slice(raw_rec);
+    im
+}
+
+pub(super) fn send_ask_user_keys(
+    core: usize,
+    api_send_msg: usize,
+    log: fn(&str),
+) -> Result<isize, String> {
+    let im = build_ask_user_keys_im();
+    send_intermapper_payload(core, api_send_msg, &im, log)
+}
+
+pub(super) fn send_trigger_user_key(
+    core: usize,
+    api_send_msg: usize,
+    index: u8,
+    raw_rec: &[u8; USER_KEY_REC_BYTES],
+    log: fn(&str),
+) -> Result<isize, String> {
+    let im = build_trigger_user_key_im(index, raw_rec);
+    send_intermapper_payload(core, api_send_msg, &im, log)
+}
+
+fn init_custom_layers_im_buf() -> Vec<u8> {
+    let mut buf = vec![0u8; CUSTOM_LAYERS_IM_SIZE];
+    write_u32_le(&mut buf, 0x00, CUSTOM_LAYERS_IM_SIZE as u32);
+    write_i32_le(&mut buf, 0x04, -1);
+    write_i32_le(&mut buf, 0x08, -1);
+    write_i32_le(&mut buf, 0x0c, -1);
+    for r in 0..CUSTOM_LAYER_TOTAL_RECS {
+        let base = 0x9d + r * LAYOUT_REC_BYTES;
+        for s in 0..16usize {
+            write_i32_le(&mut buf, base + 0x80 + s * 8, -1);
+            write_i32_le(&mut buf, base + 0x84 + s * 8, -1);
+        }
+    }
+    write_i32_le(&mut buf, 12581, -1);
+    buf[12586..12594].copy_from_slice(&(-1i64).to_le_bytes());
+    buf[12594..12602].copy_from_slice(&(-1i64).to_le_bytes());
+    write_i32_le(&mut buf, 12614, -1);
+    buf
+}
+
+/// Build a 13656-byte InterMapper `msg_id = 0` Custom Layers update packet for Mixer 1 (`0`) or Mixer 2 (`1`).
+/// Preserves untouched trailing metadata and extra records from the cached `0x3a` reply when available.
+pub(super) fn encode_custom_layers_push_im(
+    base_raw: Option<&[u8]>,
+    view: u8,
+    active_page: u8,
+    layers: &[CustomLayerDef],
+) -> Vec<u8> {
+    let mut buf = match base_raw {
+        Some(raw) if raw.len() >= CUSTOM_LAYERS_IM_SIZE => raw[..CUSTOM_LAYERS_IM_SIZE].to_vec(),
+        _ => init_custom_layers_im_buf(),
+    };
+    write_u32_le(&mut buf, 0x00, CUSTOM_LAYERS_IM_SIZE as u32);
+    write_i32_le(&mut buf, 0x04, 0); // full custom layers state update
+    write_i32_le(&mut buf, 0x08, INTERMAPPER_SRC_MYREMOTE);
+    write_i32_le(&mut buf, 0x0c, i32::from(view));
+    write_i32_le(&mut buf, 0x10, 0);
+    buf[0x14..0x1c].copy_from_slice(&(f64::from(active_page)).to_le_bytes());
+    buf[0x9c] = 0;
+
+    for (idx, layer) in layers.iter().take(CUSTOM_LAYER_COUNT).enumerate() {
+        let rec_off = 0x9d + idx * LAYOUT_REC_BYTES;
+        buf[rec_off..rec_off + 128].fill(0);
+        let bytes = layer.name.as_bytes();
+        let copy_len = bytes.len().min(127);
+        buf[rec_off..rec_off + copy_len].copy_from_slice(&bytes[..copy_len]);
+        for s in 0..16usize {
+            let (tt, tr) = match layer.slots.get(s).copied().flatten() {
+                Some(tid) => (i32::from(tid.track_type), i32::from(tid.index)),
+                None => (-1, -1),
+            };
+            write_i32_le(&mut buf, rec_off + 0x80 + s * 8, tt);
+            write_i32_le(&mut buf, rec_off + 0x84 + s * 8, tr);
+        }
+    }
+    // Commit flag checked by Overview InterMapper `case 0` before copying the 32 layer records.
+    write_i32_le(&mut buf, 12577, 1);
+    buf
+}
+
+pub(super) fn send_push_custom_layers(
+    core: usize,
+    api_send_msg: usize,
+    base_raw: Option<&[u8]>,
+    view: u8,
+    active_page: u8,
+    layers: &[CustomLayerDef],
+    log: fn(&str),
+) -> Result<(isize, Vec<u8>), String> {
+    let payload = encode_custom_layers_push_im(base_raw, view, active_page, layers);
+    let rc = send_intermapper_payload(core, api_send_msg, &payload, log)?;
+    Ok((rc, payload))
 }
 
 #[cfg(test)]
@@ -2275,6 +3222,71 @@ mod tests {
     }
 
     #[test]
+    fn tempo_4019_and_snapshot_filter_1003_preserve_wire_offsets() {
+        let tempo = build_tempo_param_buf(128.46);
+        assert_eq!(read_i32_le(&tempo, 0x04), 2);
+        assert_eq!(read_i32_le(&tempo, 0x28), 4019);
+        assert_eq!(tempo[0x34], 1);
+        let bpm = f64::from_le_bytes(tempo[0x35..0x3D].try_into().unwrap());
+        assert!((bpm - 128.5).abs() < 1e-9);
+
+        let rs = build_snapshot_filter_buf(
+            false,
+            true,
+            None,
+            Some(TrackId { track_type: 0, index: 3 }),
+            17,
+            true,
+            false,
+        );
+        assert_eq!(read_i32_le(&rs, 0x28), 1003);
+        assert_eq!(rs[117], 0);
+        assert_eq!(rs[118], 1);
+        assert_eq!(read_i32_le(&rs, 119), -1);
+        assert_eq!(read_i32_le(&rs, 123), 0);
+        assert_eq!(read_i32_le(&rs, 127), 3);
+        assert_eq!(read_i32_le(&rs, 131), 17);
+        assert_eq!(rs[135], 1);
+        assert_eq!(read_i32_le(&rs, 136), 1);
+
+        let sc = build_snapshot_filter_buf(
+            true,
+            false,
+            Some(2),
+            Some(TrackId { track_type: 1, index: 0 }),
+            0,
+            true,
+            true,
+        );
+        assert_eq!(sc[117], 1);
+        assert_eq!(sc[118], 0);
+        assert_eq!(read_i32_le(&sc, 119), 2);
+        assert_eq!(sc[135], 1);
+        assert_eq!(read_i32_le(&sc, 123), 1);
+        assert_eq!(read_i32_le(&sc, 136), 0);
+    }
+
+    #[test]
+    fn scene_batch_commands_preserve_wire_offsets() {
+        let new_cmd = build_new_scene_cmd(Some(4), "Chorus");
+        assert_eq!(read_i32_le(&new_cmd, 0x00) as usize, SCENE_BATCH_CMD_SIZE);
+        assert_eq!(read_i32_le(&new_cmd, 0x20), 1);
+        assert_eq!(read_i32_le(&new_cmd, 0x40), 4);
+        assert_eq!(&new_cmd[0x48..0x4E], b"Chorus");
+
+        let dup_cmd = build_duplicate_scene_cmd(2, Some(5));
+        assert_eq!(read_i32_le(&dup_cmd, 0x20), 6);
+        assert_eq!(read_i32_le(&dup_cmd, 1097), 1);
+        assert_eq!(read_i32_le(&dup_cmd, 1101), 2);
+        assert_eq!(read_i32_le(&dup_cmd, 134101), 5);
+
+        let del_cmd = build_delete_scene_cmd(3);
+        assert_eq!(read_i32_le(&del_cmd, 0x20), 7);
+        assert_eq!(read_i32_le(&del_cmd, 1097), 1);
+        assert_eq!(read_i32_le(&del_cmd, 1101), 3);
+    }
+
+    #[test]
     fn controls_batch_7033_preserves_wire_offsets() {
         let entries = [
             (TrackId { track_type: 0, index: 0 }, 2.0),
@@ -2297,5 +3309,82 @@ mod tests {
         assert_eq!(read_i32_le(&buf, e1 + 0x40), 1);
         assert_eq!(f64::from_le_bytes(buf[e1 + 0x48..e1 + 0x50].try_into().unwrap()), 2.0);
         assert_eq!(read_i32_le(&buf, e1 + 0x1d0), -1);
+    }
+
+    #[test]
+    fn user_key_308_wire_parse_and_trigger_preserve_offsets() {
+        let mut msg = [0u8; USER_KEY_IM_SIZE];
+        write_u32_le(&mut msg, 0x00, USER_KEY_IM_SIZE as u32);
+        write_i32_le(&mut msg, 0x04, 7);
+        write_i32_le(&mut msg, 0x08, 5);
+        msg[0x14..0x1c].copy_from_slice(&3.0f64.to_le_bytes());
+        write_i32_le(&mut msg, 0x9d, 4); // action_type
+        msg[0x9d + 16..0x9d + 25].copy_from_slice(b"Tap Tempo");
+        msg[0x9d + 81..0x9d + 88].copy_from_slice(b"My Tap!");
+        write_i32_le(&mut msg, 0x9d + 146, 12); // color_index
+        msg[0x9d + 150] = 1; // active
+
+        let (info, raw) = parse_ws_user_key(&msg).expect("parsed user key");
+        assert_eq!(info.index, 3);
+        assert_eq!(info.default_name, "Tap Tempo");
+        assert_eq!(info.custom_name, "My Tap!");
+        assert_eq!(info.label, "My Tap!");
+        assert_eq!(info.color_index, 12);
+        assert!(info.assigned);
+        assert!(info.active);
+
+        let ask = build_ask_user_keys_im();
+        assert_eq!(read_u32_le(&ask, 0x00), 0x9d);
+        assert_eq!(read_i32_le(&ask, 0x04), 7);
+        assert_eq!(read_i32_le(&ask, 0x08), 0x18);
+        assert_eq!(read_i32_le(&ask, 0x0c), 5);
+        assert_eq!(ask[0x9c], 1);
+
+        let trig = build_trigger_user_key_im(3, &raw);
+        assert_eq!(read_u32_le(&trig, 0x00), USER_KEY_IM_SIZE as u32);
+        assert_eq!(read_i32_le(&trig, 0x04), 0x25);
+        assert_eq!(read_i32_le(&trig, 0x08), 0x18);
+        assert_eq!(read_i32_le(&trig, 0x0c), 5);
+        assert_eq!(f64::from_le_bytes(trig[0x14..0x1c].try_into().unwrap()), 3.0);
+        assert_eq!(trig[0x9c], 0);
+        assert_eq!(&trig[0x9d..USER_KEY_IM_SIZE], &raw);
+    }
+
+    #[test]
+    fn custom_layers_13656_push_preserves_wire_offsets_and_base_tail() {
+        let mut base = vec![0u8; CUSTOM_LAYERS_IM_SIZE];
+        write_i32_le(&mut base, 12573, 8);
+        base[13000] = 0x5a;
+        let layers = vec![CustomLayerDef {
+            name: "Drums".into(),
+            slots: vec![
+                Some(TrackId {
+                    track_type: 0,
+                    index: 4,
+                }),
+                None,
+            ],
+        }];
+        let out = encode_custom_layers_push_im(Some(&base), 1, 2, &layers);
+        assert_eq!(out.len(), CUSTOM_LAYERS_IM_SIZE);
+        assert_eq!(read_u32_le(&out, 0x00) as usize, CUSTOM_LAYERS_IM_SIZE);
+        assert_eq!(read_i32_le(&out, 0x04), 0);
+        assert_eq!(read_i32_le(&out, 0x08), 0x18);
+        assert_eq!(read_i32_le(&out, 0x0c), 1);
+        assert_eq!(f64::from_le_bytes(out[0x14..0x1c].try_into().unwrap()), 2.0);
+        assert_eq!(out[0x9c], 0);
+        assert_eq!(read_i32_le(&out, 12573), 8);
+        assert_eq!(read_i32_le(&out, 12577), 1);
+        assert_eq!(out[13000], 0x5a);
+        let parsed = parse_ws_layers_block(&out, 1);
+        assert_eq!(parsed[0].name, "Drums");
+        assert_eq!(
+            parsed[0].slots[0],
+            Some(TrackId {
+                track_type: 0,
+                index: 4
+            })
+        );
+        assert!(parsed[0].slots[1].is_none());
     }
 }

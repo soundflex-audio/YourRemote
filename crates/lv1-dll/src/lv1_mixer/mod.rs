@@ -41,18 +41,21 @@ use protocol::{
     call_ctl_get_props_range, call_ctl_get_value_entry, call_ctl_set_ex, call_ctl_set_text,
     call_meters_register, call_patch_assignments_batch, call_query_channels, call_route_set,
     detect_aux_buses, exec_wmsd_set, extract_ctl_text, find_meter_entry, is_scene_locked,
-    is_valid_plugin_param, parse_ws_layers_block, read_all_patch_assignments, read_all_routes,
-    read_cur_scene_index, read_full_strip, read_gr_meter_slot, read_meter_slot, read_patch_devices,
-    read_scene_list, read_single_send, read_strip_sends, send_ask_custom_layers, send_recall_scene,
-    send_store_snapshot, strip_supports_sends, CTL_SIZE, CUE_TRACK, CUSTOM_LAYER_COUNT,
-    LAYOUT_REC_BYTES, METER_EXT_MASK, METER_TABLE_INDEX_OFFSET, MUTE_ALL_TRACK, MUTE_GROUP_TT,
-    TALK_TRACK,
+    is_valid_plugin_param, parse_ws_layers_block, parse_ws_user_key, read_all_patch_assignments,
+    read_all_routes, read_cur_scene_index, read_full_strip, read_gr_meter_slot, read_meter_slot,
+    read_patch_devices, read_scene_list, read_single_send, read_strip_sends,
+    send_ask_custom_layers, send_ask_user_keys, send_push_custom_layers, send_recall_scene,
+    send_store_snapshot, send_trigger_user_key, strip_supports_sends, CTL_SIZE, CUE_TRACK,
+    CUSTOM_LAYERS_IM_SIZE, CUSTOM_LAYER_COUNT, LAYOUT_REC_BYTES, METER_EXT_MASK,
+    METER_TABLE_INDEX_OFFSET, MUTE_ALL_TRACK, MUTE_GROUP_TT, TALK_TRACK, USER_KEY_COUNT,
+    USER_KEY_IM_SIZE, USER_KEY_REC_BYTES,
 };
 
 const METER_SEND_INTERVAL: Duration = Duration::from_millis(30); // ~33 Hz
 const RESYNC_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_STARTUP_RESCAN_ATTEMPTS: u8 = 6;
 const CUSTOM_LAYERS_REQ_INTERVAL: Duration = Duration::from_millis(1500);
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Track types that represent real mixer strips in eMotion LV1 (including Cue=7 and Talkback=8).
 const STRIP_TRACK_TYPES: &[u8] = &[0, 1, 2, 25, 6, 12, 3, 4, 5, 7, 8];
@@ -220,6 +223,12 @@ struct BridgeQueues {
     plugin_scan_dirty: bool,
     plugin_scan_due: Instant,
     scenes_dirty: bool,
+    show_filters_dirty: bool,
+    scope_scene_target: Option<u16>,
+    session_dirty: bool,
+    mixer_settings_dirty: bool,
+    health_dirty: bool,
+    last_health_poll: Instant,
     spill_dirty: bool,
     spill_dirty_delay: u8,
     patch_dirty: bool,
@@ -244,6 +253,8 @@ pub struct Lv1Bridge {
     queues: Mutex<BridgeQueues>,
     busy: AtomicBool,
     last_slow_log: Mutex<Instant>,
+    raw_user_keys: Mutex<[[u8; USER_KEY_REC_BYTES]; USER_KEY_COUNT]>,
+    raw_custom_layers: Mutex<[Option<Vec<u8>>; 2]>,
     wake_hwnd: AtomicUsize,
     wake_pending: AtomicBool,
     wake_init_tried: AtomicBool,
@@ -288,6 +299,12 @@ impl Lv1Bridge {
                 plugin_scan_dirty: false,
                 plugin_scan_due: Instant::now(),
                 scenes_dirty: false,
+                show_filters_dirty: false,
+                scope_scene_target: None,
+                session_dirty: false,
+                mixer_settings_dirty: false,
+                health_dirty: false,
+                last_health_poll: Instant::now() - Duration::from_secs(10),
                 spill_dirty: false,
                 spill_dirty_delay: 0,
                 patch_dirty: false,
@@ -303,6 +320,8 @@ impl Lv1Bridge {
             }),
             busy: AtomicBool::new(false),
             last_slow_log: Mutex::new(Instant::now() - Duration::from_secs(5)),
+            raw_user_keys: Mutex::new([[0u8; USER_KEY_REC_BYTES]; USER_KEY_COUNT]),
+            raw_custom_layers: Mutex::new([None, None]),
             wake_hwnd: AtomicUsize::new(0),
             wake_pending: AtomicBool::new(false),
             wake_init_tried: AtomicBool::new(false),
@@ -596,6 +615,30 @@ impl Lv1Bridge {
         }
     }
 
+    pub fn mark_show_filters_dirty(&self) {
+        if let Ok(mut q) = self.queues.lock() {
+            q.show_filters_dirty = true;
+        }
+    }
+
+    pub fn mark_session_dirty(&self) {
+        if let Ok(mut q) = self.queues.lock() {
+            q.session_dirty = true;
+        }
+    }
+
+    pub fn mark_mixer_settings_dirty(&self) {
+        if let Ok(mut q) = self.queues.lock() {
+            q.mixer_settings_dirty = true;
+        }
+    }
+
+    pub fn mark_health_dirty(&self) {
+        if let Ok(mut q) = self.queues.lock() {
+            q.health_dirty = true;
+        }
+    }
+
     pub fn mark_patch_dirty(&self, refresh_devices: bool) {
         if let Ok(mut q) = self.queues.lock() {
             q.patch_dirty = true;
@@ -694,15 +737,32 @@ impl Lv1Bridge {
         }
         let msg_id = unsafe { std::ptr::read_unaligned(data.add(0x04) as *const u32) };
         let src_view = unsafe { std::ptr::read_unaligned(data.add(0x08) as *const i32) };
+        let slice = unsafe { std::slice::from_raw_parts(data, size) };
+
+        if msg_id == 7 && matches!(src_view, 5 | 16) && size >= USER_KEY_IM_SIZE {
+            if let Some((info, raw)) = parse_ws_user_key(slice) {
+                let idx = info.index as usize;
+                if let Ok(mut raw_keys) = self.raw_user_keys.lock() {
+                    raw_keys[idx] = raw;
+                }
+                if let Some((rev, user_keys)) = self.store.upsert_user_key(info) {
+                    self.emit_delta(rev, StatePatch::UserKeysUpdated { user_keys });
+                }
+            }
+            return;
+        }
+
         if src_view != 0 && src_view != 1 {
             return;
         }
 
         if msg_id == 0x3a && size >= 0x9d + CUSTOM_LAYER_COUNT * LAYOUT_REC_BYTES {
-            let layers = parse_ws_layers_block(
-                unsafe { std::slice::from_raw_parts(data, size) },
-                CUSTOM_LAYER_COUNT,
-            );
+            if size >= CUSTOM_LAYERS_IM_SIZE {
+                if let Ok(mut cache) = self.raw_custom_layers.lock() {
+                    cache[src_view as usize] = Some(slice[..CUSTOM_LAYERS_IM_SIZE].to_vec());
+                }
+            }
+            let layers = parse_ws_layers_block(slice, CUSTOM_LAYER_COUNT);
             let non_empty_slots: usize = layers
                 .iter()
                 .map(|l| l.slots.iter().filter(|s| s.is_some()).count())
@@ -1002,9 +1062,35 @@ impl Lv1Bridge {
 
         // 3c. Handle incremental refreshes for Scenes, Spill Groups, Patch, and Mixer 1/2 Custom Layers.
         if initialized {
-            let (need_scenes, need_spill, need_patch, need_patch_devices, custom_mask) = {
+            let has_clients = self
+                .publisher
+                .lock()
+                .ok()
+                .and_then(|p| p.as_ref().map(|pub_| pub_.has_active_clients()))
+                .unwrap_or(false);
+            let (
+                need_scenes,
+                need_filters,
+                scope_target,
+                need_session,
+                need_settings,
+                need_health,
+                need_spill,
+                need_patch,
+                need_patch_devices,
+                custom_mask,
+            ) = {
                 let Ok(mut q) = self.queues.lock() else { return };
                 let ns = std::mem::take(&mut q.scenes_dirty);
+                let nf = std::mem::take(&mut q.show_filters_dirty);
+                let st = q.scope_scene_target;
+                let nsess = std::mem::take(&mut q.session_dirty);
+                let nset = std::mem::take(&mut q.mixer_settings_dirty);
+                let nh = std::mem::take(&mut q.health_dirty)
+                    || (has_clients && q.last_health_poll.elapsed() >= HEALTH_POLL_INTERVAL);
+                if nh {
+                    q.last_health_poll = Instant::now();
+                }
                 let nsp = if q.spill_dirty {
                     if q.spill_dirty_delay > 0 {
                         q.spill_dirty_delay -= 1;
@@ -1026,10 +1112,22 @@ impl Lv1Bridge {
                 } else {
                     0
                 };
-                (ns, nsp, np, npd, cm)
+                (ns, nf, st, nsess, nset, nh, nsp, np, npd, cm)
             };
             if need_scenes {
                 self.refresh_scenes(core, api[5], true);
+            }
+            if need_filters {
+                self.refresh_show_filters(core, api[5], scope_target, true);
+            }
+            if need_session {
+                self.refresh_session_info(core, api[5], true);
+            }
+            if need_settings {
+                self.refresh_mixer_settings(core, api[5], true);
+            }
+            if need_health {
+                self.refresh_system_health(core, api[5], true);
             }
             if need_spill {
                 self.refresh_spill_groups(core, api[3], true);
@@ -1247,10 +1345,15 @@ impl Lv1Bridge {
                 self.read_global_controls(core, api_get, api[5]);
                 self.refresh_aux_buses(core, api_get, false);
                 self.refresh_scenes(core, api[5], false);
+                self.refresh_mixer_settings(core, api[5], false);
+                self.refresh_session_info(core, api[5], false);
+                self.refresh_system_health(core, api[5], false);
+                self.refresh_show_filters(core, api[5], None, false);
                 self.refresh_spill_groups(core, api[3], false);
                 self.refresh_patch(core, api[5], api[3], true, false);
                 self.request_custom_layers(core, api[6], 0);
                 self.request_custom_layers(core, api[6], 1);
+                self.request_user_keys(core, api[6]);
 
                 let snap = self.store.full_snapshot();
                 if !snap.aux_buses.is_empty() {
@@ -1593,11 +1696,87 @@ impl Lv1Bridge {
         if api_get_param == 0 {
             return;
         }
-        let list = read_scene_list(core, api_get_param);
+        let mut list = read_scene_list(core, api_get_param);
         let current = read_cur_scene_index(core, api_get_param);
-        if let Some((rev, scenes)) = self.store.set_scenes(ScenesState { list, current }) {
+        let hot_list = protocol::read_hot_scenes(core, api_get_param);
+        let dirty = protocol::read_i32_param(core, api_get_param, 9)
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        let undo_count = protocol::read_i32_param(core, api_get_param, 11)
+            .filter(|&v| v > 0)
+            .map(|v| v.min(u16::MAX as i32) as u16)
+            .unwrap_or(0);
+        let cur_locked = is_scene_locked(core, api_get_param).unwrap_or(false);
+        for sc in &mut list {
+            sc.hot = hot_list.contains(&sc.index);
+            if Some(sc.index) == current {
+                sc.locked = cur_locked;
+            }
+        }
+        if let Some((rev, scenes)) = self.store.set_scenes(ScenesState {
+            list,
+            current,
+            dirty,
+            undo_count,
+        }) {
             if emit {
                 self.emit_delta(rev, StatePatch::ScenesUpdated { scenes });
+            }
+        }
+    }
+
+    fn refresh_show_filters(
+        &self,
+        core: usize,
+        api_get_param: usize,
+        scope_scene: Option<u16>,
+        emit: bool,
+    ) {
+        if api_get_param == 0 {
+            return;
+        }
+        let strips = self.store.strips_snapshot();
+        let track_ids: Vec<TrackId> = strips.iter().map(|s| s.id).collect();
+        let filters = protocol::read_show_filters(core, api_get_param, &track_ids, scope_scene);
+        if let Some((rev, show_filters)) = self.store.set_show_filters(filters) {
+            if emit {
+                self.emit_delta(rev, StatePatch::ShowFiltersUpdated { show_filters });
+            }
+        }
+    }
+
+    fn refresh_session_info(&self, core: usize, api_get_param: usize, emit: bool) {
+        if api_get_param == 0 {
+            return;
+        }
+        let info = protocol::read_session_info(core, api_get_param);
+        if let Some((rev, session_info)) = self.store.set_session_info(info) {
+            if emit {
+                self.emit_delta(rev, StatePatch::SessionInfoUpdated { session_info });
+            }
+        }
+    }
+
+    fn refresh_mixer_settings(&self, core: usize, api_get_param: usize, emit: bool) {
+        if api_get_param == 0 {
+            return;
+        }
+        let settings = protocol::read_mixer_settings(core, api_get_param);
+        if let Some((rev, mixer_settings)) = self.store.set_mixer_settings(settings) {
+            if emit {
+                self.emit_delta(rev, StatePatch::MixerSettingsUpdated { mixer_settings });
+            }
+        }
+    }
+
+    fn refresh_system_health(&self, core: usize, api_get_param: usize, emit: bool) {
+        if api_get_param == 0 {
+            return;
+        }
+        let health = protocol::read_system_health(core, api_get_param);
+        if let Some((rev, system_health)) = self.store.set_system_health(health) {
+            if emit {
+                self.emit_delta(rev, StatePatch::SystemHealthUpdated { system_health });
             }
         }
     }
@@ -1692,6 +1871,22 @@ impl Lv1Bridge {
                     "AskForCstmLayersData(Mixer {}) skipped: {e}",
                     view + 1
                 ));
+            }
+        }
+    }
+
+    fn request_user_keys(&self, core: usize, api_send_msg: usize) {
+        if api_send_msg == 0 {
+            return;
+        }
+        match send_ask_user_keys(core, api_send_msg, self.log) {
+            Ok(rc) => {
+                if rc != 0 {
+                    (self.log)(&format!("AskForUserKeys -> rc={rc}"));
+                }
+            }
+            Err(e) => {
+                (self.log)(&format!("AskForUserKeys skipped: {e}"));
             }
         }
     }
@@ -1949,6 +2144,335 @@ impl Lv1Bridge {
                 let (_, patches) = self.store.apply_op(op)?;
                 return Ok(patches);
             }
+            &MixerOp::SetTempo { bpm } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let rc = protocol::write_tempo_bpm(core, api[4], bpm);
+                if rc != 0 {
+                    return Err(format!("LV1 Tempo write failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            &MixerOp::SetSyncTempo { enabled } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let rc = protocol::write_i32_param(core, api[4], 4027, if enabled { 1 } else { 0 });
+                if rc != 0 {
+                    return Err(format!("LV1 Sync Tempo write failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            MixerOp::SetMixerSetting { key, value } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let rc = protocol::write_mixer_setting(core, api[4], api[5], key, *value)?;
+                if rc != 0 {
+                    return Err(format!("LV1 Mixer setting '{key}' write failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            MixerOp::IdentifyDevice { mac, active } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let rc = protocol::write_identify_device(core, api[4], mac, *active);
+                if rc != 0 {
+                    return Err(format!("LV1 IdentifyDevice write failed (rc={rc})"));
+                }
+                return Ok(Vec::new());
+            }
+            MixerOp::NewScene { after_index, name } => {
+                if api[6] == 0 {
+                    return Err("LV1 SendMixerMessage API unavailable".into());
+                }
+                let rc = protocol::send_new_scene(core, api[6], *after_index, name);
+                if rc != 0 {
+                    return Err(format!("LV1 NewScene failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                self.mark_scenes_dirty();
+                return Ok(patches);
+            }
+            MixerOp::RenameScene { index, name } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let rc = protocol::write_scene_name(core, api[4], *index, name);
+                if rc != 0 {
+                    return Err(format!("LV1 RenameScene failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                self.mark_scenes_dirty();
+                return Ok(patches);
+            }
+            MixerOp::SetSceneNotes { index, notes } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let _ = protocol::write_scene_notes(core, api[4], *index, notes);
+                let (_, patches) = self.store.apply_op(op)?;
+                self.mark_scenes_dirty();
+                return Ok(patches);
+            }
+            &MixerOp::DuplicateScene {
+                source_index,
+                target_index,
+            } => {
+                if api[6] == 0 {
+                    return Err("LV1 SendMixerMessage API unavailable".into());
+                }
+                let rc = protocol::send_duplicate_scene(core, api[6], source_index, target_index);
+                if rc != 0 {
+                    return Err(format!("LV1 DuplicateScene failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                self.mark_scenes_dirty();
+                return Ok(patches);
+            }
+            &MixerOp::DeleteScene { index } => {
+                if api[6] == 0 {
+                    return Err("LV1 SendMixerMessage API unavailable".into());
+                }
+                let rc = protocol::send_delete_scene(core, api[6], index);
+                if rc != 0 {
+                    return Err(format!("LV1 DeleteScene failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                self.mark_scenes_dirty();
+                return Ok(patches);
+            }
+            MixerOp::UndoScene => {
+                if api[6] == 0 {
+                    return Err("LV1 SendMixerMessage API unavailable".into());
+                }
+                let rc = protocol::send_undo_scene(core, api[6]);
+                if rc != 0 {
+                    return Err(format!("LV1 UndoScene failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                self.mark_scenes_dirty();
+                return Ok(patches);
+            }
+            &MixerOp::SetSceneLock { index, locked } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let rc = protocol::write_scene_lock(core, api[4], index, locked);
+                if rc != 0 {
+                    return Err(format!("LV1 SetSceneLock failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                self.mark_scenes_dirty();
+                return Ok(patches);
+            }
+            &MixerOp::SetRecallSafeFilter {
+                track,
+                filter_id,
+                enabled,
+            } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let mut rc = protocol::write_snapshot_filter(
+                    core, api[4], true, None, track, filter_id, enabled,
+                );
+                if rc != 0 {
+                    if let Some(tid) = track {
+                        let _ = protocol::write_snapshot_track_state(
+                            core, api[4], true, None, tid, true, false,
+                        );
+                        rc = protocol::write_snapshot_filter(
+                            core, api[4], true, None, track, filter_id, enabled,
+                        );
+                    }
+                }
+                if rc != 0 {
+                    return Err(format!("LV1 SetRecallSafeFilter failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                self.mark_show_filters_dirty();
+                return Ok(patches);
+            }
+            &MixerOp::SetRecallSafeTrack {
+                track,
+                enabled,
+                use_global,
+            } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let rc = protocol::write_snapshot_track_state(
+                    core, api[4], true, None, track, enabled, use_global,
+                );
+                if rc != 0 {
+                    return Err(format!("LV1 SetRecallSafeTrack failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                self.mark_show_filters_dirty();
+                return Ok(patches);
+            }
+            &MixerOp::SetSceneScopeFilter {
+                scene_index,
+                track,
+                filter_id,
+                enabled,
+            } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let mut rc = protocol::write_snapshot_filter(
+                    core,
+                    api[4],
+                    false,
+                    Some(scene_index),
+                    track,
+                    filter_id,
+                    enabled,
+                );
+                if rc != 0 {
+                    if let Some(tid) = track {
+                        let _ = protocol::write_snapshot_track_state(
+                            core,
+                            api[4],
+                            false,
+                            Some(scene_index),
+                            tid,
+                            true,
+                            false,
+                        );
+                        rc = protocol::write_snapshot_filter(
+                            core,
+                            api[4],
+                            false,
+                            Some(scene_index),
+                            track,
+                            filter_id,
+                            enabled,
+                        );
+                    }
+                }
+                if rc != 0 {
+                    return Err(format!("LV1 SetSceneScopeFilter failed (rc={rc})"));
+                }
+                if let Ok(mut q) = self.queues.lock() {
+                    q.scope_scene_target = Some(scene_index);
+                    q.show_filters_dirty = true;
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            &MixerOp::SetSceneScopeTrack {
+                scene_index,
+                track,
+                enabled,
+                use_global,
+            } => {
+                if api[4] == 0 {
+                    return Err("LV1 SetMixerParam API unavailable".into());
+                }
+                let rc = protocol::write_snapshot_track_state(
+                    core,
+                    api[4],
+                    false,
+                    Some(scene_index),
+                    track,
+                    enabled,
+                    use_global,
+                );
+                if rc != 0 {
+                    return Err(format!("LV1 SetSceneScopeTrack failed (rc={rc})"));
+                }
+                if let Ok(mut q) = self.queues.lock() {
+                    q.scope_scene_target = Some(scene_index);
+                    q.show_filters_dirty = true;
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            &MixerOp::LoadSceneScope { scene_index } => {
+                if let Ok(mut q) = self.queues.lock() {
+                    q.scope_scene_target = Some(scene_index);
+                }
+                self.refresh_show_filters(core, api[5], Some(scene_index), false);
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            MixerOp::SaveSession => {
+                if api[6] == 0 {
+                    return Err("LV1 SendMixerMessage API unavailable".into());
+                }
+                let rc = protocol::send_save_session(core, api[6]);
+                if rc != 0 {
+                    return Err(format!("LV1 SaveSession failed (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                self.mark_session_dirty();
+                return Ok(patches);
+            }
+            MixerOp::SetSessionNotes { .. } => {
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            &MixerOp::TriggerUserKey { index } => {
+                if usize::from(index) >= USER_KEY_COUNT {
+                    return Err(format!("invalid user key index {index}"));
+                }
+                let raw = self
+                    .raw_user_keys
+                    .lock()
+                    .map(|keys| keys[usize::from(index)])
+                    .unwrap_or([0u8; USER_KEY_REC_BYTES]);
+                let rc = send_trigger_user_key(core, api[6], index, &raw, self.log)?;
+                if rc != 0 {
+                    return Err(format!("LV1 rejected user key {index} trigger (rc={rc})"));
+                }
+                let (_, patches) = self.store.apply_op(op)?;
+                return Ok(patches);
+            }
+            MixerOp::SetCustomLayerSlot { view, page, .. }
+            | MixerOp::SwapCustomLayerSlots { view, page, .. }
+            | MixerOp::RenameCustomLayer { view, page, .. }
+            | MixerOp::ClearCustomLayer { view, page } => {
+                let view = *view;
+                let page = *page;
+                let (_, patches) = self.store.apply_op(op)?;
+                let layouts = self.store.custom_layouts();
+                let layers = if view == 1 {
+                    &layouts.mixer2
+                } else {
+                    &layouts.mixer1
+                };
+                let base_raw = self
+                    .raw_custom_layers
+                    .lock()
+                    .ok()
+                    .and_then(|c| c[usize::from(view.min(1))].clone());
+                let (rc, sent_buf) = send_push_custom_layers(
+                    core,
+                    api[6],
+                    base_raw.as_deref(),
+                    view,
+                    page,
+                    layers,
+                    self.log,
+                )?;
+                if rc != 0 {
+                    return Err(format!("LV1 rejected custom layer update (rc={rc})"));
+                }
+                if let Ok(mut cache) = self.raw_custom_layers.lock() {
+                    cache[usize::from(view.min(1))] = Some(sent_buf);
+                }
+                if let Ok(mut q) = self.queues.lock() {
+                    q.custom_dirty_mask |= 1u8 << view.min(1);
+                }
+                return Ok(patches);
+            }
             _ => {}
         }
 
@@ -2037,6 +2561,9 @@ impl Lv1Bridge {
                     return Err("strip name cannot be empty".into());
                 }
                 call_ctl_set_text(core, api_set, id, 8, -1, -1, -1, &clean)
+            }
+            &MixerOp::SetStripColor { color_index, .. } => {
+                call_ctl_set_ex(core, api_set, id, 18, -1, -1, -1, 0, color_index.min(31) as f64)
             }
             &MixerOp::SetInputFader { db, .. } => call_ctl_set_ex(
                 core,
@@ -2163,7 +2690,30 @@ impl Lv1Bridge {
             | MixerOp::SetCueOperationMode { .. }
             | MixerOp::SetCueSourceByCategory { .. }
             | MixerOp::SetCueAlternateSource { .. }
-            | MixerOp::SetCueAlternateTrack { .. } => unreachable!(),
+            | MixerOp::SetCueAlternateTrack { .. }
+            | MixerOp::SetTempo { .. }
+            | MixerOp::SetSyncTempo { .. }
+            | MixerOp::SetMixerSetting { .. }
+            | MixerOp::IdentifyDevice { .. }
+            | MixerOp::NewScene { .. }
+            | MixerOp::RenameScene { .. }
+            | MixerOp::SetSceneNotes { .. }
+            | MixerOp::DuplicateScene { .. }
+            | MixerOp::DeleteScene { .. }
+            | MixerOp::UndoScene
+            | MixerOp::SetSceneLock { .. }
+            | MixerOp::SetRecallSafeFilter { .. }
+            | MixerOp::SetRecallSafeTrack { .. }
+            | MixerOp::SetSceneScopeFilter { .. }
+            | MixerOp::SetSceneScopeTrack { .. }
+            | MixerOp::LoadSceneScope { .. }
+            | MixerOp::SaveSession
+            | MixerOp::SetSessionNotes { .. }
+            | MixerOp::TriggerUserKey { .. }
+            | MixerOp::SetCustomLayerSlot { .. }
+            | MixerOp::SwapCustomLayerSlots { .. }
+            | MixerOp::RenameCustomLayer { .. }
+            | MixerOp::ClearCustomLayer { .. } => unreachable!(),
         };
         if rc != 0 {
             return Err(format!("LV1 host set returned rc={rc}"));

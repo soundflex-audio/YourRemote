@@ -1,0 +1,696 @@
+/* ==========================================================================
+   LV1 v17 Show Page (Scenes + Scope + Notes, Recall Safe, Sessions)
+   ========================================================================== */
+
+.lv1-show-root {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  background: #0a0b0d;
+  color: #eaeaea;
+  overflow: hidden;
+  user-select: none;
+}
+
+/* ---------- Left Vertical Tab Rail (Scenes / Recall Safe / Sessions) ---------- */
+
+.lv1-show-rail {
+  flex: 0 0 76px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 7px;
+  background: #0e0e0e;
+  border-right: 1px solid #2f2f2f;
+  box-sizing: border-box;
+}
+
+.lv1-show-rail-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 6px 4px;
+  border: 1px solid #787878;
+  border-radius: 5px;
+  background: #0b0c0e;
+  color: #f1f1f1;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.15;
+  text-align: center;
+  cursor: pointer;
+}
+
+.lv1-show-rail-btn:hover {
+  border-color: #b5b5b5;
+  background: #1a1a1a;
+}
+
+.lv1-show-rail-btn.is-active {
+  background: #2cb8ea;
+  border-color: #6fd8ff;
+  color: #0e0e0e;
+  font-weight: 700;
+}
+
+/* ---------- Main 2-Column Body ---------- */
+
+.lv1-show-body {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  padding: 8px;
+  gap: 8px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.lv1-show-left-col {
+  flex: 0 0 284px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  background: #0f0f0f;
+  border: 1px solid #333333;
+  border-radius: 4px;
+  box-sizing: border-box;
+  min-height: 0;
+}
+
+.lv1-show-left-col.is-blank {
+  background: #0b0b0b;
+}
+
+.lv1-show-right-col {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+/* ---------- Scene / Session Action Button Rows ---------- */
+
+.lv1-show-cmd-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.lv1-show-cmd-btn {
+  height: 26px;
+  padding: 0 4px;
+  border: 1px solid #7b7b7b;
+  border-radius: 4px;
+  background: #0e0e0e;
+  color: #eaeaea;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lv1-show-cmd-btn:hover:not(:disabled) {
+  background: #202020;
+  border-color: #bbbbbb;
+}
+
+.lv1-show-cmd-btn.is-active {
+  background: #2cb8ea;
+  border-color: #6fd8ff;
+  color: #0e0e0e;
+}
+
+.lv1-show-cmd-btn:disabled {
+  opacity: 0.34;
+  border-color: #3e3e3e;
+  cursor: default;
+}
+
+.lv1-show-step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 10px;
+}
+
+.lv1-show-step-btn {
+  width: 48px;
+  height: 22px;
+  border: 1px solid #7b7b7b;
+  border-radius: 3px;
+  background: #0e0e0e;
+  color: #f1f1f1;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lv1-show-step-btn:hover:not(:disabled) {
+  background: #212121;
+}
+
+.lv1-show-step-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.lv1-show-list-hdr {
+  font-size: 12px;
+  font-weight: 700;
+  color: #eaeaea;
+  text-align: center;
+}
+
+/* ---------- Dark-Grey List Box (matching LV1 v17) ---------- */
+
+.lv1-show-listbox {
+  flex: 1 1 0;
+  min-height: 0;
+  background: #404040;
+  border: 1px solid #272727;
+  border-radius: 2px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.lv1-show-list-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 8px;
+  border: none;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.22);
+  background: transparent;
+  color: #f3f3f3;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.lv1-show-list-row:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.lv1-show-list-row.is-recalled {
+  background: #2f7d42;
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.lv1-show-list-row.is-selected {
+  background: #2ba8dc;
+  color: #0f0f0f;
+  font-weight: 700;
+}
+
+.lv1-show-row-idx {
+  flex: 0 0 auto;
+  min-width: 20px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+.lv1-show-row-name {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lv1-show-row-tag {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #f0c94b;
+}
+
+.lv1-show-rename-input {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 20px;
+  padding: 0 4px;
+  border: 1px solid #ffffff;
+  border-radius: 2px;
+  background: #131313;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.lv1-show-left-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.lv1-show-footer-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: #d5d5d5;
+  white-space: nowrap;
+}
+
+.lv1-show-hot-select {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid #7b7b7b;
+  border-radius: 3px;
+  background: #0e0e0e;
+  color: #f1f1f1;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lv1-show-tpl-btns {
+  display: flex;
+  gap: 6px;
+  flex: 1 1 0;
+}
+
+.lv1-show-tpl-btns > .lv1-show-cmd-btn {
+  flex: 1 1 0;
+}
+
+/* ---------- Scope / Recall Safe Panel (v17 24-param + Track Grid) ---------- */
+
+.lv1-sf-panel {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: #0f0f0f;
+  border: 1px solid #333333;
+  border-radius: 4px;
+  box-sizing: border-box;
+  overflow-y: auto;
+}
+
+.lv1-sf-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.lv1-sf-ctrl-col {
+  flex: 0 0 156px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lv1-sf-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #f3f3f3;
+  line-height: 24px;
+}
+
+.lv1-sf-ctrl-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.lv1-sf-param-grid {
+  flex: 1 1 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 6px 8px;
+}
+
+.lv1-sf-btn {
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid #7b7b7b;
+  border-radius: 4px;
+  background: #0b0c0e;
+  color: #eaeaea;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.lv1-sf-btn:hover:not(:disabled) {
+  background: #1f1f1f;
+  border-color: #bbbbbb;
+}
+
+.lv1-sf-btn:disabled {
+  opacity: 0.34;
+  border-color: #3c3c3c;
+  cursor: default;
+}
+
+.lv1-sf-panel.is-scope .lv1-sf-btn.is-active {
+  background: #2cb8ea;
+  border-color: #79dcff;
+  color: #0f0f0f;
+  font-weight: 700;
+}
+
+.lv1-sf-panel.is-recallsafe .lv1-sf-btn.is-active {
+  background: #ebb233;
+  border-color: #ffd875;
+  color: #141108;
+  font-weight: 700;
+}
+
+.lv1-sf-btn.is-filter-on {
+  background: #ffffff;
+  border-color: #ffffff;
+  color: #0e0e0e;
+  font-weight: 700;
+}
+
+/* ---------- Track Square Grids ---------- */
+
+.lv1-sf-block-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.lv1-sf-vlabel {
+  flex: 0 0 18px;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 600;
+  color: #c8c8c8;
+  letter-spacing: 0.04em;
+  border-left: 1px solid #414141;
+}
+
+.lv1-sf-vlabel.is-short {
+  flex: 0 0 18px;
+}
+
+.lv1-sf-grid-16 {
+  flex: 1 1 0;
+  display: grid;
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.lv1-sf-mid-blocks {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.lv1-sf-subblock {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.lv1-sf-subblock:nth-child(1) { flex: 4 1 0; }
+.lv1-sf-subblock:nth-child(2) { flex: 2 1 0; }
+.lv1-sf-subblock:nth-child(3) { flex: 6 1 0; }
+.lv1-sf-subblock:nth-child(4) { flex: 4 1 0; }
+
+.lv1-sf-grid-4 {
+  flex: 1 1 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.lv1-sf-grid-2 {
+  flex: 1 1 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.lv1-sf-grid-6 {
+  flex: 1 1 0;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.lv1-sf-bottom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.lv1-sf-mtx-wrap {
+  flex: 0 1 54%;
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.lv1-sf-grid-8 {
+  flex: 1 1 0;
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.lv1-sf-mains-wrap {
+  display: grid;
+  grid-template-columns: repeat(3, 52px);
+  gap: 8px;
+}
+
+.lv1-sf-sq {
+  height: 24px;
+  padding: 0;
+  border-radius: 3px;
+  border: 1px solid #2e2e2e;
+  background: #0e0e0e;
+  color: #505050;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}
+
+.lv1-sf-sq.is-present {
+  border-color: #898989;
+  color: #eaeaea;
+  cursor: pointer;
+}
+
+.lv1-sf-sq.is-present:hover:not(:disabled) {
+  background: #1f1f1f;
+  border-color: #c9c9c9;
+}
+
+.lv1-sf-panel.is-scope .lv1-sf-sq.is-active {
+  background: #2cb8ea;
+  border-color: #79dcff;
+  color: #0f0f0f;
+  font-weight: 700;
+}
+
+.lv1-sf-panel.is-recallsafe .lv1-sf-sq.is-active {
+  background: #ebb233;
+  border-color: #ffd875;
+  color: #141108;
+  font-weight: 700;
+}
+
+.lv1-sf-sq.is-focused {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+}
+
+/* ---------- Notes / Details Lower Boxes ---------- */
+
+.lv1-show-notes-panel {
+  flex: 0 0 132px;
+  display: flex;
+  flex-direction: column;
+  background: #0f0f0f;
+  border: 1px solid #333333;
+  border-radius: 4px;
+  padding: 8px 12px;
+  box-sizing: border-box;
+  gap: 6px;
+}
+
+.lv1-show-notes-panel.is-tall {
+  flex: 2 1 0;
+  min-height: 0;
+}
+
+.lv1-show-details-panel {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #0f0f0f;
+  border: 1px solid #333333;
+  border-radius: 4px;
+  padding: 8px 12px;
+  box-sizing: border-box;
+  gap: 8px;
+}
+
+.lv1-show-section-title {
+  text-align: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: #efefef;
+}
+
+.lv1-show-notes-area {
+  flex: 1 1 0;
+  width: 100%;
+  min-height: 0;
+  resize: none;
+  padding: 8px 10px;
+  border: 1px solid #272727;
+  border-radius: 3px;
+  background: #0b0b0b;
+  color: #eaeaea;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  outline: none;
+  box-sizing: border-box;
+  user-select: text;
+}
+
+.lv1-show-notes-area:focus {
+  border-color: #2cb8ea;
+}
+
+.lv1-show-details-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+  font-size: 12px;
+}
+
+.lv1-show-detail-row {
+  display: flex;
+  justify-content: space-between;
+  padding: 4px 0;
+  border-bottom: 1px solid #1f1f1f;
+}
+
+.lv1-show-detail-k {
+  color: #979797;
+}
+
+.lv1-show-detail-v {
+  color: #eaeaea;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Delete Confirmation Dialog ---------- */
+
+.lv1-show-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.lv1-show-dialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 3010;
+  width: 340px;
+  padding: 16px 18px;
+  background: #2f2f2f;
+  border: 1px solid #616161;
+  border-radius: 6px;
+  color: #f1f1f1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lv1-show-dialog-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.lv1-show-dialog-desc {
+  margin: 0;
+  font-size: 12px;
+  color: #cbcbcb;
+  line-height: 1.45;
+}
+
+.lv1-show-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* LV1 v17 Show page neutral charcoal & button polish */
+.lv1-show-rail-btn {
+  border-color: #969696;
+  background: #000000;
+}
+
+.lv1-show-cmd-btn {
+  white-space: nowrap;
+  font-size: 10.5px;
+  padding: 0 4px;
+  border-color: #888888;
+  background: #0a0a0a;
+}
+
+.lv1-show-list {
+  background: #3b3b3b;
+}
+
+.lv1-sf-btn {
+  border-color: #888888;
+  background: #080808;
+}
+
+.lv1-sf-sq.is-present {
+  border-color: #888888;
+  background: #080808;
+}

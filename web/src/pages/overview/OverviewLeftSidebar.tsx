@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import type { GuiTreeBinding } from '../../guitree';
-import type { AuxBusInfo, TopBayMode } from '../../types';
+import { getContrastText, getLv1PaletteColor } from '../../faderCurve';
+import type { AuxBusInfo, TopBayMode, UserKeysState } from '../../types';
 import { bayModeLabel, type OverviewBayConfig, type OverviewBayMode } from './modes';
 import { OvvXmlModule } from './OvvXmlModule';
 
@@ -16,6 +17,8 @@ export interface OverviewLeftSidebarProps {
   fxBuses: AuxBusInfo[];
   monBuses: AuxBusInfo[];
   flippedAux: AuxBusInfo | null;
+  userKeys?: UserKeysState;
+  onTriggerUserKey?: (index: number) => void;
   onSelectTopBayMode: (mode: TopBayMode) => void;
   onToggleFlipAux: (auxIndex: number) => void;
   onClearFlipAux: () => void;
@@ -240,6 +243,8 @@ export const OverviewLeftSidebar = React.memo(function OverviewLeftSidebar({
   fxBuses,
   monBuses,
   flippedAux,
+  userKeys,
+  onTriggerUserKey,
   onSelectTopBayMode,
   onToggleFlipAux,
   onClearFlipAux,
@@ -337,6 +342,47 @@ export const OverviewLeftSidebar = React.memo(function OverviewLeftSidebar({
               <span className="lv1-sof-bus">{flippedAux.name}</span>
               <span className="lv1-sof-hint">Click to Exit</span>
             </button>
+          )}
+          {userKeys && userKeys.keys.length > 0 && (
+            <div className="lv1-left-uk-section" aria-label="User Keys">
+              <div className="lv1-left-uk-grid">
+                {Array.from({ length: 16 }, (_, idx) => {
+                  const key = userKeys.keys.find((k) => k.index === idx);
+                  const isAssigned = Boolean(
+                    key &&
+                      (key.action_type !== 0 ||
+                        (key.custom_name.trim().length > 0 &&
+                          key.custom_name.trim() !== key.default_name.trim())),
+                  );
+                  const rawLabel =
+                    key?.custom_name?.trim() || key?.label?.trim() || key?.default_name?.trim() || `User ${idx + 1}`;
+                  const accent =
+                    isAssigned && key && key.color_index >= 0
+                      ? getLv1PaletteColor(key.color_index)
+                      : null;
+                  const activeText = accent ? getContrastText(accent) : undefined;
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      className={`lv1-left-uk-btn${isAssigned ? '' : ' is-unassigned'}${key?.active ? ' is-active' : ''}`}
+                      style={
+                        key?.active && accent
+                          ? { backgroundColor: accent, color: activeText, borderColor: accent }
+                          : accent
+                            ? { borderColor: accent }
+                            : undefined
+                      }
+                      aria-pressed={Boolean(key?.active)}
+                      aria-label={`User Key ${idx + 1}: ${rawLabel}`}
+                      onClick={() => onTriggerUserKey?.(idx)}
+                    >
+                      <span className="lv1-left-uk-lbl">{rawLabel}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           )}
         </div>
       )}

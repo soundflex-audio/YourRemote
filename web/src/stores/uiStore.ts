@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { dbToNorm } from '../faderCurve.ts';
 import { defaultOverviewBayConfig, type OverviewBayConfig, type OverviewBayMode } from '../pages/overview/modes.ts';
 import type { PatchOverwriteRequest, PatchTabId } from '../patch/contract.ts';
 import { readRouteFromLocation, type ConsolePageId, type ConsoleRouteState } from '../router.ts';
@@ -50,6 +51,8 @@ export interface UiStoreState {
   portraitMode: 'vertical' | 'horizontal';
   layerDrawerOpen: boolean;
   ctrlHeld: boolean;
+  altHeld: boolean;
+  latchModifiers: boolean;
 
   selectConsolePage: (page: ConsolePageId) => void;
   setActivePatchTab: (tab: PatchTabId) => void;
@@ -60,6 +63,8 @@ export interface UiStoreState {
   setPortraitMode: (next: StateUpdate<'vertical' | 'horizontal'>) => void;
   setLayerDrawerOpen: (next: StateUpdate<boolean>) => void;
   setCtrlHeld: (held: boolean) => void;
+  setAltHeld: (held: boolean) => void;
+  setLatchModifiers: (latch: boolean) => void;
   updateCurrentView: (updater: (prev: MixerViewState) => MixerViewState) => void;
   setActiveLayerId: (id: string) => void;
   setSelectedKey: (key: string, stripsMap: ReadonlyMap<string, StripState>) => void;
@@ -197,6 +202,8 @@ function buildInitialUiData(route: ConsoleRouteState) {
     portraitMode: 'vertical' as const,
     layerDrawerOpen: false,
     ctrlHeld: false,
+    altHeld: false,
+    latchModifiers: false,
   };
 }
 
@@ -253,6 +260,12 @@ export const useUiStore = create<UiStoreState>()((set) => ({
 
   setCtrlHeld: (ctrlHeld) =>
     set((prev) => (prev.ctrlHeld === ctrlHeld ? prev : { ctrlHeld })),
+
+  setAltHeld: (altHeld) =>
+    set((prev) => (prev.altHeld === altHeld ? prev : { altHeld })),
+
+  setLatchModifiers: (latchModifiers) =>
+    set((prev) => (prev.latchModifiers === latchModifiers ? prev : { latchModifiers })),
 
   updateCurrentView: (updater) =>
     set((prev) => {
@@ -418,3 +431,40 @@ export const useUiStore = create<UiStoreState>()((set) => ({
 
   resetWithRoute: (route) => set(buildInitialUiData(route ?? defaultRouteState())),
 }));
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+/** Returns true when physical Alt key or touch Alt modifier is active. */
+export function isAltResetActive(
+  event?: { altKey?: boolean } | null,
+  altHeldOverride?: boolean,
+): boolean {
+  const held = altHeldOverride !== undefined ? altHeldOverride : useUiStore.getState().altHeld;
+  return Boolean(event?.altKey || held);
+}
+
+/** Resolves normalized [0..1] reset target for Alt+click and double-click resets. */
+export function resolveAltResetValue(
+  bindKey: string,
+  bindingDefault: number | null | undefined,
+  paramDefault?: number | null,
+): number {
+  if (typeof bindingDefault === 'number' && Number.isFinite(bindingDefault)) {
+    return clamp01(bindingDefault);
+  }
+  if (typeof paramDefault === 'number' && Number.isFinite(paramDefault)) {
+    return clamp01(paramDefault);
+  }
+  const lower = bindKey.toLowerCase();
+  if (lower.includes('pan')) return 0.5;
+  if (lower.includes('fader') || lower.includes('trim') || lower.includes('send')) {
+    return dbToNorm(0);
+  }
+  if (lower.includes('preamp') || (lower.includes('input') && lower.includes('gain'))) {
+    return 0;
+  }
+  if (lower.includes('gain')) return 0.5;
+  return 0.5;
+}

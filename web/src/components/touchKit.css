@@ -1,0 +1,319 @@
+/* Shared touch-kit styles: LV1 v17 Tap Tempo Control & 4x8 Color Palette Dialog */
+
+.tk-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------- Tap Tempo Control (native LV1 compact inline BPM + circular Tap) ---------- */
+
+.tk-tempo-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 2px 3px 2px 4px;
+  gap: 3px;
+  border: 1px solid #6e6e6e;
+  border-radius: 6px;
+  background: #0b0b0b;
+  box-sizing: border-box;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.tk-tempo-pill:hover {
+  border-color: #a8a8a8;
+}
+
+.tk-tempo-pill:focus-within {
+  border-color: #33c7ff;
+}
+
+.tk-tempo-readout {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  height: 100%;
+  width: 34px;
+  flex: 0 0 34px;
+  padding: 0;
+  box-sizing: border-box;
+  line-height: 1;
+}
+
+.tk-tempo-led {
+  width: 22px;
+  height: 4px;
+  border-radius: 2px;
+  background: #8eff00;
+  box-shadow: 0 0 4px rgba(142, 255, 0, 0.65);
+  animation-name: tk-tempo-pulse;
+  animation-timing-function: ease-out;
+  animation-iteration-count: infinite;
+}
+
+.tk-tempo-led.is-synced {
+  background: #33c7ff;
+  box-shadow: 0 0 4px rgba(51, 199, 255, 0.75);
+}
+
+.tk-tempo-led.is-paused {
+  animation: none;
+  opacity: 0.25;
+}
+
+@keyframes tk-tempo-pulse {
+  0% {
+    opacity: 1;
+  }
+  40% {
+    opacity: 0.35;
+  }
+  100% {
+    opacity: 0.18;
+  }
+}
+
+.tk-tempo-inline-input {
+  width: 100%;
+  height: 13px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.tk-tempo-inline-input::selection {
+  background: #1629a8;
+  color: #ffffff;
+}
+
+.tk-tempo-inline-input:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.tk-tempo-unit {
+  font-size: 7.5px;
+  font-weight: 700;
+  color: #e0e0e0;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  user-select: none;
+}
+
+.tk-tempo-tap-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 27px;
+  width: 27px;
+  padding: 0;
+  border-radius: 50%;
+  background: #e6e6e6;
+  border: none;
+  color: #090909;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+  flex-shrink: 0;
+}
+
+.tk-tempo-tap-btn:hover:not(:disabled) {
+  background: #f5f5f5;
+}
+
+.tk-tempo-tap-btn.is-tapping {
+  background: #33c7ff;
+  color: #090909;
+}
+
+.tk-tempo-tap-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lv1-shell.compact-bar .tk-tempo-tap-btn {
+  height: 22px;
+  width: 22px;
+  font-size: 9px;
+}
+
+.lv1-shell.compact-bar .tk-tempo-led {
+  width: 18px;
+  height: 3px;
+}
+
+.lv1-shell.compact-bar .tk-tempo-inline-input {
+  font-size: 10.5px;
+  height: 11px;
+}
+
+/* ---------- LV1 v17 4x8 Color Palette Dialog ---------- */
+
+.tk-color-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  background: rgba(0, 0, 0, 0.48);
+}
+
+.tk-color-dialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 3010;
+  width: 344px;
+  padding: 16px 20px 14px;
+  background: #323232;
+  border: 1px solid #656565;
+  border-radius: 6px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.72);
+  color: #f1f1f1;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  outline: none;
+}
+
+.tk-color-dialog-title {
+  margin: 0;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: #efefef;
+  letter-spacing: 0.01em;
+}
+
+.tk-color-grid-4x8 {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 0;
+  border: 1px solid #121212;
+  background: #121212;
+}
+
+.tk-color-cell {
+  height: 24px;
+  border: 1px solid #181818;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  position: relative;
+}
+
+.tk-color-cell:hover {
+  z-index: 1;
+  outline: 1px solid rgba(255, 255, 255, 0.75);
+  outline-offset: -1px;
+}
+
+.tk-color-cell.is-selected {
+  z-index: 2;
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+}
+
+.tk-color-channel-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.tk-color-preview-pill {
+  min-width: 120px;
+  height: 24px;
+  padding: 0 12px;
+  border-radius: 4px;
+  border: 1px solid rgba(0, 0, 0, 0.45);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.tk-color-step-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tk-color-step-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 3px;
+  border: 1px solid #787878;
+  background: #161616;
+  color: #f1f1f1;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tk-color-step-btn:hover {
+  background: #272727;
+}
+
+.tk-color-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 2px;
+}
+
+.tk-color-footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tk-color-action-btn {
+  min-width: 68px;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 4px;
+  border: 1px solid #a1a1a1;
+  background: #101010;
+  color: #f3f3f3;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tk-color-action-btn:hover {
+  background: #222222;
+  border-color: #d6d6d6;
+}
+
+.tk-color-action-btn.is-primary {
+  border-color: #d6d6d6;
+}

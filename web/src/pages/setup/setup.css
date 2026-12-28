@@ -1,0 +1,748 @@
+/* ==========================================================================
+   LV1 v17 Setup Page (System Inventory, Mixer Settings, U/I Settings)
+   and Compact Topbar Health Pill
+   ========================================================================== */
+
+
+
+/* ---------- Setup Page Shell & Left Rail ---------- */
+
+.lv1-setup-root {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  background: #0a0b0d;
+  color: #eaeaea;
+  overflow: hidden;
+  user-select: none;
+}
+
+.lv1-setup-rail {
+  flex: 0 0 76px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 7px;
+  background: #0e0e0e;
+  border-right: 1px solid #2f2f2f;
+  box-sizing: border-box;
+}
+
+.lv1-setup-rail-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 46px;
+  padding: 6px 4px;
+  border: 1px solid #787878;
+  border-radius: 5px;
+  background: #0b0c0e;
+  color: #f1f1f1;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.15;
+  text-align: center;
+  cursor: pointer;
+}
+
+.lv1-setup-rail-btn:hover {
+  border-color: #b5b5b5;
+  background: #1a1a1a;
+}
+
+.lv1-setup-rail-btn.is-active {
+  background: #2cb8ea;
+  border-color: #6fd8ff;
+  color: #0e0e0e;
+  font-weight: 700;
+}
+
+/* ---------- System Inventory View ---------- */
+
+.lv1-setup-inv-wrap {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px;
+  gap: 8px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.lv1-inv-topbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-end;
+  gap: 18px;
+  padding: 2px 2px 6px;
+  background: transparent;
+  border: none;
+  flex-wrap: wrap;
+}
+
+.lv1-inv-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lv1-inv-field-lbl {
+  font-size: 11px;
+  font-weight: 700;
+  color: #e6e6e6;
+}
+
+.lv1-inv-field-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lv1-inv-field-box {
+  height: 24px;
+  min-width: 72px;
+  padding: 0 8px;
+  border: 1px solid #6a6a6a;
+  border-radius: 3px;
+  background: #0a0a0a;
+  color: #f0f0f0;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  font-variant-numeric: tabular-nums;
+}
+
+.lv1-inv-field-box.is-ro {
+  border-color: transparent;
+  background: #383838;
+  color: #f0f0f0;
+}
+
+.lv1-inv-field-box.is-wide {
+  min-width: 150px;
+}
+
+width: 170px;
+}
+
+.lv1-inv-field-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lv1-inv-racks {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1.55fr 1.55fr 1.45fr 0.85fr 1.55fr;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.lv1-inv-col {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  gap: 5px;
+}
+
+.lv1-inv-col-hdr {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 0 2px;
+  flex-shrink: 0;
+}
+
+.lv1-inv-col-hdr.is-blue { color: #47a8f5; }
+.lv1-inv-col-hdr.is-green { color: #2bd46c; }
+.lv1-inv-col-hdr.is-orange { color: #f0842c; }
+.lv1-inv-col-hdr.is-yellow { color: #d8c648; }
+.lv1-inv-col-hdr.is-white { color: #f1f1f1; }
+
+.lv1-inv-slot-grid-2x4 {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.lv1-inv-slot-grid-io {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(4, minmax(0, 1fr));
+  grid-auto-flow: column;
+  gap: 4px;
+}
+
+.lv1-inv-slot-grid-1x4 {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr;
+  grid-template-rows: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.lv1-inv-slot {
+  background: #08090b;
+  border: 1px solid #2f2f2f;
+  border-radius: 3px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow: hidden;
+  min-height: 0;
+}
+
+.lv1-inv-slot-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #0f0f0f;
+  color: #979797;
+  flex-shrink: 0;
+}
+
+.lv1-inv-slot-hdr.is-driver {
+  background: #3898ec;
+  color: #101010;
+}
+
+.lv1-inv-slot-hdr.is-online {
+  background: #22c55e;
+  color: #0f0f0f;
+}
+
+.lv1-inv-slot-hdr.is-offline {
+  background: #b93535;
+  color: #fff2f2;
+}
+
+.lv1-inv-slot-hdr.is-server {
+  background: #eb7a24;
+  color: #160c04;
+}
+
+.lv1-inv-slot-hdr.is-control {
+  background: #272727;
+  color: #e6c84a;
+}
+
+.lv1-inv-slot-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lv1-inv-slot-body {
+  flex: 1 1 0;
+  min-height: 0;
+  padding: 5px 6px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  font-size: 10px;
+}
+
+.lv1-inv-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.lv1-inv-on {
+  color: #46e06e;
+  font-weight: 700;
+}
+
+.lv1-inv-off {
+  color: #ff6262;
+  font-weight: 700;
+}
+
+.lv1-inv-meta {
+  color: #8fd472;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lv1-inv-meta.is-dim {
+  color: #919191;
+}
+
+.lv1-inv-cpu-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 14px;
+}
+
+.lv1-inv-cpu-bar {
+  width: 4px;
+  background: #313131;
+  border-radius: 1px;
+}
+
+.lv1-inv-cpu-bar.is-lit {
+  background: #46e06e;
+}
+
+.lv1-inv-cpu-bar.is-warn {
+  background: #f0b83c;
+}
+
+.lv1-inv-cpu-bar.is-hot {
+  background: #ff5d5d;
+}
+
+.lv1-inv-slot-foot {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 5px;
+  border-top: 1px solid #222222;
+  background: #0f0f0f;
+}
+
+.lv1-inv-id-btn {
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid #727272;
+  border-radius: 2px;
+  background: #171717;
+  color: #f1f1f1;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.lv1-inv-id-btn:hover:not(:disabled) {
+  background: #2cb8ea;
+  border-color: #79dcff;
+  color: #0f0f0f;
+}
+
+.lv1-inv-id-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* ---------- Routing View Table ---------- */
+
+.lv1-inv-routing {
+  flex: 1 1 0;
+  min-height: 0;
+  background: #0f0f0f;
+  border: 1px solid #2f2f2f;
+  border-radius: 3px;
+  overflow-y: auto;
+}
+
+.lv1-inv-routing-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10px;
+}
+
+.lv1-inv-routing-table th {
+  position: sticky;
+  top: 0;
+  background: #202020;
+  color: #d5d5d5;
+  font-weight: 700;
+  text-align: left;
+  padding: 5px 6px;
+  border-bottom: 1px solid #343434;
+}
+
+.lv1-inv-routing-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid #1e1e1e;
+  color: #e4e4e4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 96px;
+}
+
+.lv1-inv-routing-table td.is-num {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Mixer Settings & U/I Settings 4-Column v17 Grid ---------- */
+
+.lv1-setup-cols {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px;
+  box-sizing: border-box;
+  overflow-y: auto;
+}
+
+.lv1-setup-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lv1-setup-card {
+  background: #0f0f0f;
+  border: 1px solid #333333;
+  border-radius: 4px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+}
+
+.lv1-setup-card.is-grow {
+  flex: 1 1 0;
+}
+
+.lv1-setup-card-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f3f3f3;
+  margin-bottom: 2px;
+}
+
+.lv1-setup-sublabel {
+  font-size: 10px;
+  color: #a3a3a3;
+  margin-top: -4px;
+}
+
+.lv1-setup-radio-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 2px 0;
+  background: transparent;
+  border: none;
+  color: #eaeaea;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lv1-setup-radio-row:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.lv1-setup-dot {
+  flex: 0 0 12px;
+  width: 12px;
+  height: 12px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 1px solid #919191;
+  background: #0c0c0c;
+  box-sizing: border-box;
+}
+
+.lv1-setup-dot.is-on {
+  background: #2cb8ea;
+  border-color: #79dcff;
+  box-shadow: 0 0 6px rgba(44, 184, 234, 0.55);
+}
+
+.lv1-setup-radio-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.lv1-setup-radio-sub {
+  font-size: 10px;
+  color: #929292;
+}
+
+.lv1-setup-mute-row {
+  display: grid;
+  grid-template-columns: 1fr 56px 56px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.lv1-setup-pill-btn {
+  height: 22px;
+  border-radius: 4px;
+  border: 1px solid #717171;
+  background: #171717;
+  color: #dcdcdc;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.lv1-setup-pill-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lv1-setup-pill-btn.is-red {
+  background: #e54343;
+  border-color: #ff7a7a;
+  color: #ffffff;
+}
+
+.lv1-setup-pill-btn.is-purple {
+  background: #6c46f0;
+  border-color: #9e82ff;
+  color: #ffffff;
+}
+
+.lv1-setup-tempo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lv1-setup-tempo-input {
+  width: 72px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid #606060;
+  border-radius: 3px;
+  background: #171717;
+  color: #f1f1f1;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- U/I Settings Right Column: User Assignable Keys 1..16 ---------- */
+
+.lv1-setup-uk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lv1-setup-uk-row {
+  display: grid;
+  grid-template-columns: 24px 86px 1fr;
+  align-items: center;
+  gap: 6px;
+}
+
+.lv1-setup-uk-num {
+  height: 22px;
+  border: 1px solid #606060;
+  border-radius: 3px;
+  background: #121212;
+  color: #dfdfdf;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.lv1-setup-uk-name {
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid #4f4f4f;
+  border-radius: 3px;
+  background: #171717;
+  color: #eaeaea;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lv1-setup-uk-fn {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid #606060;
+  border-radius: 3px;
+  background: #191919;
+  color: #e2e2e2;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lv1-setup-uk-fn:hover {
+  border-color: #2cb8ea;
+  background: #232323;
+}
+
+.lv1-setup-uk-fn.is-unassigned {
+  color: #848484;
+}
+
+/* LV1 v17 Inventory & User Keys visual polish */
+.lv1-inv-col-hdr.is-srv-offset {
+  padding-left: 16px;
+}
+
+.lv1-inv-srv-grid {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 12px repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.lv1-inv-srv-letter {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #cccccc;
+}
+
+.lv1-inv-slot {
+  background: #060606;
+  border-color: #363636;
+}
+
+.lv1-inv-slot-hdr.is-empty {
+  background: transparent;
+  color: #dcdcdc;
+}
+
+.lv1-inv-slot-hdr.is-control {
+  background: transparent;
+  color: #f0f0f0;
+}
+
+.lv1-inv-slot-caret {
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.lv1-inv-body-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lv1-inv-master-badge {
+  color: #4aa8ff;
+  font-weight: 700;
+  font-size: 10px;
+}
+
+.lv1-inv-btn-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.lv1-inv-id-btn {
+  height: 18px;
+  min-width: 24px;
+  padding: 0 5px;
+  border: 1px solid #8a8a8a;
+  border-radius: 2px;
+  background: #0b0b0b;
+  color: #f0f0f0;
+}
+
+.lv1-inv-routing {
+  background: #222222;
+  border-color: #383838;
+}
+
+.lv1-inv-routing-table th {
+  background: #353535;
+  color: #e6e6e6;
+  border-bottom-color: #4a4a4a;
+}
+
+.lv1-inv-routing-table td {
+  border-bottom-color: #2f2f2f;
+  color: #ececec;
+}
+
+.lv1-setup-uk-hdr {
+  display: grid;
+  grid-template-columns: 88px 1fr;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #d6d6d6;
+  padding: 0 2px 2px;
+}
+
+.lv1-setup-uk-name {
+  background: transparent;
+  border: none;
+  padding: 0 4px;
+  color: #ececec;
+}
+
+.lv1-setup-uk-fn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: #141414;
+  border: 1px solid #787878;
+  border-radius: 4px;
+  padding: 0 7px;
+}
+
+.lv1-setup-uk-fn-lbl {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.lv1-setup-uk-fn-caret {
+  font-size: 10px;
+  opacity: 0.72;
+  flex-shrink: 0;
+}

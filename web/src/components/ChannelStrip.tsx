@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getContrastText, getLv1PaletteColor } from '../faderCurve';
+import { dbToNorm, getContrastText, getLv1PaletteColor } from '../faderCurve';
 import type { CustomWidgetRegistry, GuiWidgetComponent } from '../guitree';
+import { isAltResetActive } from '../stores/uiStore';
 import type { Lv1SkinManifest } from '../lv1Skin';
 import {
   EMPTY_PATCH_SNAPSHOT,
@@ -9,6 +10,11 @@ import {
   type PatchChangeRequest,
   type PatchTabId,
 } from '../patch';
+import {
+  CustomLayoutDropdown,
+  CustomLayoutSubmenu,
+  type CustomSlotContext,
+} from './CustomLayoutMenu';
 import {
   DuganIemBay,
   DynEqBay,
@@ -67,6 +73,7 @@ export interface ChannelStripProps {
   patch?: PatchSnapshot;
   onRequestPatchChange?: (req: PatchChangeRequest) => void;
   onOpenPatchTab?: (tab: PatchTabId) => void;
+  customSlot?: CustomSlotContext | null;
   registerMeter: (key: string, fn: ((m: MeterReading) => void) | null) => void;
 }
 
@@ -130,6 +137,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
   patch,
   onRequestPatchChange,
   onOpenPatchTab,
+  customSlot = null,
   registerMeter,
 }: ChannelStripProps) {
   const version = useWmsdStoreVersion(wmsdStore, strip.id);
@@ -196,8 +204,8 @@ export const ChannelStrip = React.memo(function ChannelStrip({
 
   // Build shared strip-level binding + custom widget registry (one per strip render)
   const makeBinding = useCallback(
-    (bayAuxBuses?: ReadonlyArray<AuxBusInfo>) =>
-      createOverviewGuiTreeBinding({
+    (bayAuxBuses?: ReadonlyArray<AuxBusInfo>) => {
+      const inner = createOverviewGuiTreeBinding({
         strip,
         selected,
         wmsdStore,
@@ -213,7 +221,24 @@ export const ChannelStrip = React.memo(function ChannelStrip({
         onOp,
         onSelect,
         onOpenChannel,
-      }),
+      });
+      return {
+        ...inner,
+        getDefaultValue: (key: string) => {
+          if (key === 'Fader') return dbToNorm(0);
+          if (key === 'Ovv Pan' || key === 'PanArc') return 0.5;
+          if (key.includes('Trim')) return dbToNorm(0);
+          if (key.includes('Gain')) return 0;
+          return inner.getDefaultValue?.(key);
+        },
+        onAction: (key: string, payload?: unknown) => {
+          if ((payload as { reset?: boolean } | undefined)?.reset) {
+            onSelect(tk);
+          }
+          inner.onAction?.(key, payload);
+        },
+      };
+    },
     [
       strip,
       selected,
@@ -228,6 +253,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
       onOp,
       onSelect,
       onOpenChannel,
+      tk,
       version,
     ],
   );
@@ -242,6 +268,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
     onSelect,
     onRequestPatchChange,
     onOpenPatchTab,
+    customSlot,
   });
   inputIoDepsRef.current = {
     strip,
@@ -250,6 +277,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
     onSelect,
     onRequestPatchChange,
     onOpenPatchTab,
+    customSlot,
   };
 
   const inputIoCustomWidgets = useMemo<CustomWidgetRegistry>(() => {
@@ -260,11 +288,40 @@ export const ChannelStrip = React.memo(function ChannelStrip({
         const isStereo = st.channels >= 2;
         const activeBank: 0 | 1 = st.input?.bank === 1 ? 1 : 0;
         const hasHwInput = st.id.track_type === 0 || st.id.track_type === 8;
-        if (!hasHwInput) return null;
-        if (leg === 1 && !isStereo) return null;
-
         const stripColor = getLv1PaletteColor(st.color_index);
         const textColor = getContrastText(stripColor);
+
+        if (!hasHwInput) {
+          if (leg !== 0 || !deps.customSlot) return null;
+          return (
+            <CustomLayoutDropdown ctx={deps.customSlot} currentTrack={st.id}>
+              <button
+                type="button"
+                className="yr-ovv-insrc-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  deps.onSelect(trackKey(st.id));
+                }}
+                style={{
+                  left: 0,
+                  top: '2px',
+                  width: `${controller.rect.w || 94}px`,
+                  height: '40px',
+                  zIndex: controller.zIndex + 2,
+                  color: textColor,
+                  fontSize: '12px',
+                  justifyContent: 'flex-end',
+                  paddingRight: '6px',
+                }}
+                aria-label="Custom Layout Menu"
+              >
+                <span className="yr-ovv-insrc-caret" aria-hidden="true">▾</span>
+              </button>
+            </CustomLayoutDropdown>
+          );
+        }
+        if (leg === 1 && !isStereo) return null;
+
         const label = formatStripInputCapLabel(deps.patch, st.id, activeBank, leg);
         const allStrips = Array.from(deps.stripsMap.values());
         const topPx = leg === 0 ? 2 : 22;
@@ -281,6 +338,11 @@ export const ChannelStrip = React.memo(function ChannelStrip({
             leg={leg}
             onRequestPatchChange={deps.onRequestPatchChange}
             onOpenPatchTab={deps.onOpenPatchTab}
+            extraMenuContent={
+              deps.customSlot ? (
+                <CustomLayoutSubmenu ctx={deps.customSlot} currentTrack={st.id} />
+              ) : undefined
+            }
             side="bottom"
             align="start"
           >
@@ -489,6 +551,7 @@ export const ChannelStrip = React.memo(function ChannelStrip({
       <div
         style={{ width: '100%', height: stripPanelH, flexShrink: 0, overflow: 'hidden' }}
         onDoubleClick={(e) => {
+          if (isAltResetActive(e)) return;
           // Double-clicking the lower sub-bar of OVVStripPanel opens the Channel page
           const rect = e.currentTarget.getBoundingClientRect();
           if (e.clientY - rect.top > rect.height * 0.56) {
@@ -599,6 +662,7 @@ export interface EmptyChannelSlotProps {
   skin: Lv1SkinManifest;
   showTopBay: boolean;
   bigFader?: boolean;
+  customSlot?: CustomSlotContext | null;
 }
 
 /** Official LV1 empty strip column rendered directly from `OVVEmpty.bundle` (`ovEA`..`ovEE`). */
@@ -606,6 +670,7 @@ export const EmptyChannelSlot = React.memo(function EmptyChannelSlot({
   skin,
   showTopBay,
   bigFader = true,
+  customSlot = null,
 }: EmptyChannelSlotProps) {
   const layout = skin.layout;
 
@@ -623,8 +688,19 @@ export const EmptyChannelSlot = React.memo(function EmptyChannelSlot({
     >
       {showTopBay && (
         <>
-          <div style={{ width: '100%', height: `${layout.input_io_h}px`, flexShrink: 0 }}>
+          <div style={{ width: '100%', height: `${layout.input_io_h}px`, flexShrink: 0, position: 'relative' }}>
             <OvvXmlModule bundle="OVVEmpty" subComp="ovEA" binding={EMPTY_BINDING} scaleMode="native" scale={1} />
+            {customSlot && (
+              <CustomLayoutDropdown ctx={customSlot} currentTrack={null}>
+                <button
+                  type="button"
+                  className="yr-custom-empty-cap-btn"
+                  aria-label={`Assign Custom Slot ${customSlot.slot + 1}`}
+                >
+                  <span aria-hidden="true">⌄</span>
+                </button>
+              </CustomLayoutDropdown>
+            )}
           </div>
           <div style={{ width: '100%', height: `${layout.input_h}px`, flexShrink: 0 }}>
             <OvvXmlModule bundle="OVVEmpty" subComp="ovEB" binding={EMPTY_BINDING} scaleMode="native" scale={1} />

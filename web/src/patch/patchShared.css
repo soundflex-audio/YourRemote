@@ -1,18 +1,12 @@
-/* Shared LV1 V17 flat dark styling for Patch Overwrite Modal, Cascading I/O Menus, and Strip Patch Caps */
-
 /* ==========================================================================
-   Native LV1 Overwrite Confirmation Modal (WCOutputReassignmentDialog_Patch)
+   LV1 Native Patch Overwrite Confirmation Dialog (aligned with HostDialogModal)
    ========================================================================== */
 
 .yr-patch-modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 10200;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  background: rgba(0, 0, 0, 0.64);
+  background: rgba(0, 0, 0, 0.56);
 }
 
 .yr-patch-modal-card {
@@ -21,100 +15,74 @@
   left: 50%;
   transform: translate(-50%, -50%);
   z-index: 10201;
-  width: min(560px, calc(100vw - 32px));
+  width: min(500px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);
   display: flex;
   flex-direction: column;
-  background: #2b2b2b;
-  border: 1px solid #969696;
-  border-radius: 2px;
+  gap: 12px;
+  padding: 16px 18px 14px;
+  background: #2d2d2d;
+  border: 1px solid #8a8a8a;
+  border-radius: 4px;
   color: #f0f0f0;
-  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.72);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
   font-family: 'Montserrat', 'Segoe UI', system-ui, -apple-system, sans-serif;
-  overflow: hidden;
+  box-sizing: border-box;
   outline: none;
 }
 
-.yr-patch-modal-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 12px 16px;
-  background: #1f1f1f;
-  border-bottom: 1px solid #4a4a4a;
-}
-
-.yr-patch-modal-warn-icon {
-  flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
-  color: #f59e0b;
-}
-
 .yr-patch-modal-title-wrap {
-  flex: 1 1 auto;
-  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .yr-patch-modal-title {
-  font-size: 14px;
+  margin: 0;
+  font-size: 13.5px;
   font-weight: 700;
-  color: #f5f5f5;
+  color: #f2f2f2;
   line-height: 1.25;
 }
 
 .yr-patch-modal-subtitle {
-  font-size: 11.5px;
+  margin: 0;
+  font-size: 12px;
   font-weight: 500;
-  color: #b8b8b8;
-  line-height: 1.3;
-}
-
-.yr-patch-modal-count-badge {
-  flex: 0 0 auto;
-  padding: 2px 8px;
-  border-radius: 2px;
-  background: rgba(245, 158, 11, 0.16);
-  border: 1px solid rgba(245, 158, 11, 0.55);
-  color: #fbbf24;
-  font-size: 11px;
-  font-weight: 700;
-  white-space: nowrap;
+  color: #cccccc;
+  line-height: 1.35;
 }
 
 .yr-patch-modal-body {
-  padding: 12px 16px;
+  background: #141414;
+  border: 1px solid #444444;
+  border-radius: 3px;
   overflow-y: auto;
-  max-height: 300px;
+  max-height: 260px;
 }
 
 .yr-patch-modal-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: 11.5px;
 }
 
 .yr-patch-modal-table th {
   text-align: left;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: #a3a3a3;
-  padding: 6px 8px;
+  color: #cccccc;
+  padding: 6px 10px;
   background: #222222;
-  border-bottom: 1px solid #525252;
+  border-bottom: 1px solid #3f3f3f;
   position: sticky;
   top: 0;
   z-index: 1;
 }
 
 .yr-patch-modal-table td {
-  padding: 7px 8px;
-  border-bottom: 1px solid #3c3c3c;
+  padding: 6px 10px;
+  border-bottom: 1px solid #2b2b2b;
   vertical-align: middle;
   line-height: 1.3;
 }
@@ -125,7 +93,7 @@
 
 .yr-patch-modal-target {
   font-weight: 700;
-  color: #f2f2f2;
+  color: #f0f0f0;
   white-space: nowrap;
 }
 
@@ -137,19 +105,17 @@
 }
 
 .yr-patch-modal-prev {
-  color: #fca5a5;
+  color: #a8a8a8;
   font-weight: 600;
-  text-decoration: line-through;
-  text-decoration-color: rgba(252, 165, 165, 0.55);
 }
 
 .yr-patch-modal-arrow {
-  color: #8a8a8a;
+  color: #787878;
   font-weight: 700;
 }
 
 .yr-patch-modal-next {
-  color: #38c9ff;
+  color: #33c7ff;
   font-weight: 700;
 }
 
@@ -158,44 +124,39 @@
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding: 12px 16px;
-  background: #232323;
-  border-top: 1px solid #4a4a4a;
 }
 
 .yr-patch-modal-btn {
-  min-width: 86px;
-  height: 29px;
-  padding: 0 14px;
-  border-radius: 3px;
-  border: 1px solid #9e9e9e;
-  background: #141414;
-  color: #f2f2f2;
+  min-width: 78px;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 4px;
+  border: 1px solid #a0a0a0;
+  background: #0c0c0c;
+  color: #f0f0f0;
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
   cursor: pointer;
 }
 
 .yr-patch-modal-btn:hover {
-  background: #202020;
+  background: #1e1e1e;
   border-color: #dcdcdc;
 }
 
 .yr-patch-modal-btn:focus-visible {
-  outline: 2px solid #38c9ff;
+  outline: 2px solid #33c7ff;
   outline-offset: 1px;
 }
 
 .yr-patch-modal-btn.is-confirm {
-  background: #164e63;
-  border-color: #38c9ff;
-  color: #e0f7ff;
+  border-color: #d4d4d4;
 }
 
 .yr-patch-modal-btn.is-confirm:hover {
-  background: #38c9ff;
-  border-color: #38c9ff;
+  background: #33c7ff;
+  border-color: #33c7ff;
   color: #090909;
 }
 

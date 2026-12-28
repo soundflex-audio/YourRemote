@@ -4,7 +4,7 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  color: #e6edf5;
+  color: #ececec;
   font-family: 'Montserrat', system-ui, -apple-system, sans-serif;
   user-select: none;
   box-sizing: border-box;
@@ -29,11 +29,11 @@
   justify-content: center;
   gap: 6px;
   padding: 28px 16px;
-  color: #8b98aa;
+  color: #969696;
   font-size: 12px;
-  background: #10151c;
-  border: 1px dashed #26303f;
-  border-radius: 6px;
+  background: #0a0a0a;
+  border: 1px solid #343434;
+  border-radius: 4px;
   text-align: center;
 }
 
@@ -57,8 +57,8 @@
   height: 26px;
   padding: 0 10px;
   border-radius: 4px;
-  border: 1px solid #2b3545;
-  background: #141a22;
+  border: 1px solid #343434;
+  background: #191919;
   color: #9fb0c5;
   font-size: 11px;
   font-weight: 600;
@@ -67,8 +67,8 @@
 }
 
 .yr-plg-tab:hover {
-  background: #1c2430;
-  color: #e6edf5;
+  background: #232323;
+  color: #ececec;
 }
 
 .yr-plg-tab.is-active {
@@ -91,8 +91,8 @@
   justify-content: space-between;
   gap: 6px;
   padding: 8px 6px;
-  background: #121821;
-  border: 1px solid #232c3a;
+  background: #171717;
+  border: 1px solid #2b2b2b;
   border-radius: 6px;
   min-height: 92px;
   box-sizing: border-box;
@@ -114,8 +114,8 @@
   font-size: 11px;
   font-weight: 700;
   color: #38c9ff;
-  background: #0b0f14;
-  border: 1px solid #222b38;
+  background: #0e0e0e;
+  border: 1px solid #2a2a2a;
   border-radius: 3px;
   padding: 2px 6px;
   min-width: 58px;
@@ -130,7 +130,7 @@
   font-weight: 700;
   font-family: inherit;
   color: #ffffff;
-  background: #0d1622;
+  background: #151515;
   border: 1px solid #38c9ff;
   border-radius: 3px;
   text-align: center;
@@ -160,8 +160,8 @@
   height: 28px;
   padding: 0 10px;
   border-radius: 4px;
-  border: 1px solid #2d3848;
-  background: #19202a;
+  border: 1px solid #373737;
+  background: #1f1f1f;
   color: #9cb0c6;
   font-size: 11px;
   font-weight: 700;
@@ -197,8 +197,8 @@
 .yr-plg-seg-btn {
   padding: 3px 6px;
   border-radius: 3px;
-  border: 1px solid #2b3545;
-  background: #171e28;
+  border: 1px solid #343434;
+  background: #1d1d1d;
   color: #95a7bd;
   font-size: 10px;
   font-weight: 600;
@@ -223,8 +223,8 @@
   justify-content: center;
   align-items: center;
   padding: 6px;
-  background: #0a0d12;
-  border: 1px solid #222c3a;
+  background: #0d0d0d;
+  border: 1px solid #2b2b2b;
   border-radius: 6px;
   box-sizing: border-box;
 }
@@ -237,9 +237,9 @@
   border-radius: 3px;
   font-size: 10px;
   font-weight: 700;
-  background: #1b2432;
+  background: #232323;
   color: #a7b8cc;
-  border: 1px solid #2d3b4e;
+  border: 1px solid #393939;
 }
 
 .yr-plg-badge.is-cyan {
