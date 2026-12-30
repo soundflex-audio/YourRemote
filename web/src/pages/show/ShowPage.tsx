@@ -7,6 +7,7 @@ import type {
   ShowFiltersState,
   StripState,
 } from '../../types';
+import { NewSceneDialog } from '../../components/NewSceneDialog';
 import { ShowFilterPanel } from './ShowFilterPanel';
 import {
   findAdjacentSceneIndex,
@@ -44,6 +45,7 @@ export const ShowPage: React.FC<ShowPageProps> = ({
   const [sessionNotesDraft, setSessionNotesDraft] = useState(sessionInfo.notes ?? '');
   const [showHistoryList, setShowHistoryList] = useState(false);
   const [deleteConfirmIdx, setDeleteConfirmIdx] = useState<number | null>(null);
+  const [newSceneDialogOpen, setNewSceneDialogOpen] = useState(false);
 
   const effectiveSceneIdx = useMemo(
     () => resolveSelectedSceneIndex(scenes, selectedSceneIdx),
@@ -157,13 +159,7 @@ export const ShowPage: React.FC<ShowPageProps> = ({
               <button
                 type="button"
                 className="lv1-show-cmd-btn"
-                onClick={() =>
-                  onOp({
-                    op: 'new_scene',
-                    after_index: effectiveSceneIdx,
-                    name: `Scene ${scenes.list.length + 1}`,
-                  })
-                }
+                onClick={() => setNewSceneDialogOpen(true)}
               >
                 New
               </button>
@@ -513,6 +509,20 @@ export const ShowPage: React.FC<ShowPageProps> = ({
           </AlertDialog.Content>
         </AlertDialog.Portal>
       </AlertDialog.Root>
+
+      <NewSceneDialog
+        open={newSceneDialogOpen}
+        defaultName={`Scene ${scenes.list.length + 1}`}
+        onCancel={() => setNewSceneDialogOpen(false)}
+        onConfirm={(name) => {
+          setNewSceneDialogOpen(false);
+          onOp({
+            op: 'new_scene',
+            after_index: effectiveSceneIdx,
+            name,
+          });
+        }}
+      />
     </div>
   );
 };

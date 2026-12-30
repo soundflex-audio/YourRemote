@@ -11,6 +11,7 @@ import { ChannelMenu } from './components/ChannelMenu';
 import { ChannelStrip, EmptyChannelSlot } from './components/ChannelStrip';
 import { HostDialogModal } from './components/HostDialogModal';
 import { LayerPanel } from './components/LayerPanel';
+import { NewSceneDialog } from './components/NewSceneDialog';
 import { Lv1SplashScreen } from './components/Lv1SplashScreen';
 import { PresetMenu } from './components/PresetMenu';
 import { StripColorDialog } from './components/StripColorPicker';
@@ -177,6 +178,7 @@ export function App() {
 
   const [wmsdStore, setWmsdStore] = useState<WmsdClientStore | null>(null);
   const [colorDialogOpen, setColorDialogOpen] = useState(false);
+  const [newSceneDialogOpen, setNewSceneDialogOpen] = useState(false);
   const [channelExtMeterTracks, setChannelExtMeterTracks] = useState<TrackId[]>([]);
   const [winSize, setWinSize] = useState<{ w: number; h: number }>(readWindowSize);
   const [viewportBox, setViewportBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -1093,12 +1095,18 @@ export function App() {
             <DropdownMenu.Trigger asChild>
               <button type="button" className="lv1-scene-trigger">
                 <span className="lv1-scene-label-row">
-                  <span className="lv1-scene-prefix">Scenes:</span>
                   {currentSceneObj ? (
-                    <span className="lv1-scene-cur">{currentSceneObj.name}</span>
-                  ) : scenes.list.length > 0 ? (
-                    <span className="lv1-scene-cur">{scenes.list.length}</span>
-                  ) : null}
+                    <span className="lv1-scene-cur">
+                      {`${currentSceneObj.index + 1}:${currentSceneObj.name}`}
+                    </span>
+                  ) : (
+                    <>
+                      <span className="lv1-scene-prefix">Scenes:</span>
+                      {scenes.list.length > 0 ? (
+                        <span className="lv1-scene-cur">{scenes.list.length}</span>
+                      ) : null}
+                    </>
+                  )}
                 </span>
                 <span className="lv1-pill-caret" aria-hidden="true">⌄</span>
               </button>
@@ -1133,13 +1141,7 @@ export function App() {
                 </DropdownMenu.Item>
                 <DropdownMenu.Item
                   className="lv1-menu-item"
-                  onSelect={() =>
-                    handleOp({
-                      op: 'new_scene',
-                      after_index: scenes.current ?? null,
-                      name: `Scene ${scenes.list.length + 1}`,
-                    })
-                  }
+                  onSelect={() => setNewSceneDialogOpen(true)}
                 >
                   Store New Scene
                 </DropdownMenu.Item>
@@ -1156,7 +1158,7 @@ export function App() {
                           className={`lv1-menu-item${isCur ? ' is-current' : ''}`}
                           onSelect={() => handleOp({ op: 'recall_scene', index: sc.index })}
                         >
-                          <span className="lv1-menu-item-label">{sc.name}</span>
+                          <span className="lv1-menu-item-label">{`${sc.index + 1}: ${sc.name}`}</span>
                         </DropdownMenu.Item>
                       );
                     })
@@ -1813,6 +1815,19 @@ export function App() {
         onClose={() => setColorDialogOpen(false)}
       />
       <CommandErrorBanner />
+      <NewSceneDialog
+        open={newSceneDialogOpen}
+        defaultName={`Scene ${scenes.list.length + 1}`}
+        onCancel={() => setNewSceneDialogOpen(false)}
+        onConfirm={(name) => {
+          setNewSceneDialogOpen(false);
+          handleOp({
+            op: 'new_scene',
+            after_index: scenes.current ?? null,
+            name,
+          });
+        }}
+      />
       <HostDialogModal store={wmsdStore} />
       <PatchOverwriteModal
         request={pendingPatchOverwrite}
