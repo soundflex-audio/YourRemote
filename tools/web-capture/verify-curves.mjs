@@ -39,6 +39,12 @@ import {
   computeEmoD5Eq,
   computeEmoD5Transfer,
 } from '../../web/src/guitree/custom/emoD5Math.ts';
+import {
+  C6_DEFAULT_FREQ_MULT,
+  C6_MAX_FREQ,
+  C6_MIN_FREQ,
+  computeC6Curves,
+} from '../../web/src/guitree/custom/c6Math.ts';
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
@@ -550,6 +556,94 @@ async function runLatencyBenchmark(client, track, slot) {
   console.log(`  min=${Math.min(...times)}ms  avg=${avg}ms  max=${Math.max(...times)}ms`);
 }
 
+function verifyC6Slot(slot, enumRes, graphRes) {
+  const params = enumRes.params || [];
+  const sampleRate = graphRes.sample_rate || 48000;
+  const curvesByName = new Map((graphRes.curves || []).map((c) => [c.param_name, c]));
+
+  const readFreq = (name, fb) => {
+    const n = getParamNormalized(params, name);
+    return n !== null ? quantize(logNormToRealWorld(n, C6_MIN_FREQ, C6_MAX_FREQ), 1) : fb;
+  };
+  const readGain = (name, fb = 0) => {
+    const n = getParamNormalized(params, name);
+    return n !== null ? quantize(linNormToRealWorld(n, -18, 18), 0.1) : fb;
+  };
+  const readRange = (name, fb = 0) => {
+    const n = getParamNormalized(params, name);
+    return n !== null ? quantize(linNormToRealWorld(n, -24, 18), 0.1) : fb;
+  };
+  const readQ = (name, fb = 1.65) => {
+    const n = getParamNormalized(params, name);
+    return n !== null ? quantize(logNormToRealWorld(n, 0.35, 60.0), 0.05) : fb;
+  };
+  const readMainBand = (guiNum) => ({
+    gainDb: readGain(`Band ${guiNum} Gain`, 0),
+    rangeDb: readRange(`Band ${guiNum} Range`, 0),
+    bypass: getParamDiscrete(params, `Band ${guiNum} Bypass`, 0) >= 1,
+    solo: getParamDiscrete(params, `Band ${guiNum} Solo`, 0) >= 1,
+    listenSc: false,
+  });
+  const readExtraBand = (guiNum, fbFreq) => ({
+    ...readMainBand(guiNum),
+    freq: readFreq(`Band ${guiNum} Frequency`, fbFreq),
+    q: readQ(`Band ${guiNum} Q`, 1.65),
+    freqMult: C6_DEFAULT_FREQ_MULT,
+  });
+
+  const xoQN = getParamNormalized(params, 'Crossover Q');
+  const computed = computeC6Curves(
+    {
+      lowMidFreq: readFreq('Low Crossover', 92),
+      midPrsncFreq: readFreq('Mid Crossover', 4000),
+      prsncHighFreq: readFreq('High Crossover', 11071),
+      xoverQ: xoQN !== null ? quantize(linNormToRealWorld(xoQN, 0.1, 0.75), 0.01) : 0.6,
+      mainBands: [readMainBand(2), readMainBand(3), readMainBand(4), readMainBand(5)],
+      extraBands: [readExtraBand(1, 200), readExtraBand(6, 5003)],
+    },
+    { sampleRate },
+  );
+
+  const DRAW_H = 160;
+  const rows = [];
+  let allPass = true;
+  const checks = [
+    ['PARAM_LOW_MID_FRQ', 'top', computed.main0],
+    ['PARAM_MID_PRSNC_FRQ', 'top', computed.main1],
+    ['PARAM_PRSNC_HIGH_FRQ', 'top', computed.main2],
+    ['PARAM_XOVER_Q', 'top', computed.main3],
+    ['PARAM_WNS_FILTER_BAND_01_FC', 'top', computed.extra0],
+    ['PARAM_WNS_FILTER_BAND_02_FC', 'top', computed.extra1],
+    ['PARAM_GRAPH_SHADE', 'top', computed.shadeTop],
+    ['PARAM_GRAPH_SHADE', 'bottom', computed.shadeBottom],
+  ];
+  for (const [pName, side, jsPts] of checks) {
+    const native = curvesByName.get(pName);
+    const natPts = native ? native[side] : null;
+    if (!natPts || natPts.length === 0) {
+      rows.push({ curve: `${pName}:${side}`, status: 'MISSING_NATIVE' });
+      allPass = false;
+      continue;
+    }
+    const cmp = comparePointSeries(natPts, jsPts, DRAW_H);
+    const pass = cmp.n > 0 && cmp.maxDx === 0 && cmp.maxDyPx <= THRESHOLD_PX;
+    if (!pass) allPass = false;
+    rows.push({ curve: `${pName}:${side}`, status: pass ? 'PASS' : 'FAIL', ...cmp });
+  }
+  const attnNat = curvesByName.get('PARAM_GRAPH_ATTN')?.top;
+  const attnCmp = attnNat && attnNat.length > 0 ? comparePointSeries(attnNat, computed.attn, DRAW_H) : null;
+  const attnNote = attnCmp
+    ? `idle baseline maxDx=${attnCmp.maxDx} maxDy=${attnCmp.maxDyShort}/1000 (${attnCmp.maxDyPx} px) rms=${attnCmp.rmsDyPx} px`
+    : 'missing in native WCGraphData';
+  return {
+    slotLabel: `${slot.trackName} S${slot.slot} ${slot.name} [${slot.subcomp}]`,
+    sampleRate,
+    allPass,
+    rows,
+    attnNote,
+  };
+}
+
 async function main() {
   const client = new Lv1WsClient(WS_URL);
   await client.connect();
@@ -580,7 +674,8 @@ async function main() {
       const isEmoF2 = /^emo-f2$/i.test(slot.name);
       const isEmoQ4 = /^emo-q4$/i.test(slot.name);
       const isEmoD5 = /^emo-d5$/i.test(slot.name);
-      const isVerifiable = isF6 || isEmoF2 || isEmoQ4 || isEmoD5;
+      const isC6 = /^c6$/i.test(slot.name);
+      const isVerifiable = isF6 || isEmoF2 || isEmoQ4 || isEmoD5 || isC6;
       if (!isVerifiable && !SHOW_ALL_INVENTORY && !FILTER) continue;
 
       const [enumRes, graphRes] = await Promise.all([
@@ -608,7 +703,9 @@ async function main() {
             ? verifyEmoF2Slot(slot, enumRes, graphRes)
             : isEmoQ4
               ? verifyEmoQ4Slot(slot, enumRes, graphRes)
-              : verifyEmoD5Slot(slot, enumRes, graphRes);
+              : isC6
+                ? verifyC6Slot(slot, enumRes, graphRes)
+                : verifyEmoD5Slot(slot, enumRes, graphRes);
         console.log(`\n=== ${res.slotLabel} (fs=${res.sampleRate} Hz, threshold=${THRESHOLD_PX} px) ===`);
         for (const r of res.rows) {
           if (r.status === 'MISSING_NATIVE') {

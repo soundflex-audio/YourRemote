@@ -10,6 +10,15 @@ import {
   EmoD5TransferGraphWidget,
 } from './EmoD5Graph';
 import { EmoQ4GraphWidget } from './EmoQ4Graph';
+import {
+  C6Band1MarkerWidget,
+  C6Band2MarkerWidget,
+  C6Band3MarkerWidget,
+  C6Band4MarkerWidget,
+  C6Band5MarkerWidget,
+  C6Band6MarkerWidget,
+  C6GraphWidget,
+} from './C6Graph';
 import { F6GraphWidget } from './F6Graph';
 import { GraphCFiltersWidget } from './GraphCFilters';
 
@@ -43,6 +52,15 @@ export {
   EmoD5LimMarkerWidget,
   EmoD5DeEsserMarkerWidget,
 } from './EmoD5Graph';
+export {
+  C6GraphWidget,
+  C6Band1MarkerWidget,
+  C6Band2MarkerWidget,
+  C6Band3MarkerWidget,
+  C6Band4MarkerWidget,
+  C6Band5MarkerWidget,
+  C6Band6MarkerWidget,
+} from './C6Graph';
 export { F6GraphWidget } from './F6Graph';
 
 /**
@@ -75,4 +93,13 @@ export const BUILTIN_CUSTOM_WIDGETS: CustomWidgetRegistry = {
 
   // F6 / F6-RTA (6-band Floating-Band Dynamic EQ + HPF/LPF)
   'F6::CAnalyzerGraph': F6GraphWidget,
+
+  // C6 (4-band multiband compressor + 2 floating bands)
+  'C6::Graph': C6GraphWidget,
+  'C6::Band 1 Marker': C6Band1MarkerWidget,
+  'C6::Band 2 Marker': C6Band2MarkerWidget,
+  'C6::Band 3 Marker': C6Band3MarkerWidget,
+  'C6::Band 4 Marker': C6Band4MarkerWidget,
+  'C6::Band 5 Marker': C6Band5MarkerWidget,
+  'C6::Band 6 Marker': C6Band6MarkerWidget,
 };
