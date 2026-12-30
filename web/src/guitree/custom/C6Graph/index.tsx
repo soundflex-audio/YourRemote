@@ -91,6 +91,7 @@ function readC6ParamsFromProps(props: GuiWidgetProps) {
  */
 export const C6GraphWidget: React.FC<GuiWidgetProps> = (props) => {
   const { controller, resolveSprite, subComp } = props;
+  const sampleRate = props.sampleRate && props.sampleRate > 0 ? props.sampleRate : 48000;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const bgSrc = controller.backgroundImages[0]
@@ -117,7 +118,7 @@ export const C6GraphWidget: React.FC<GuiWidgetProps> = (props) => {
       : controller.rect;
   const cw = Math.max(1, Math.round(da.w));
   const ch = Math.max(1, Math.round(da.h));
-  const stateSig = JSON.stringify([c6Params, narrowMarkerEdge]);
+  const stateSig = JSON.stringify([c6Params, narrowMarkerEdge, sampleRate]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -126,7 +127,7 @@ export const C6GraphWidget: React.FC<GuiWidgetProps> = (props) => {
     if (!ctx) return;
 
     const curves = computeC6Curves(c6Params, {
-      sampleRate: 48000,
+      sampleRate,
       minFreq: C6_MIN_FREQ,
       maxFreq: C6_MAX_FREQ,
       narrowMarkerEdge,
@@ -252,6 +253,7 @@ const C6_MARKER_SPECS: C6MarkerBindingSpec[] = [
 function createC6MarkerWidget(spec: C6MarkerBindingSpec): React.FC<GuiWidgetProps> {
   const C6MarkerWidget: React.FC<GuiWidgetProps> = (props) => {
     const { controller, binding, resolveSprite, disabled = false, subComp } = props;
+    const sampleRate = props.sampleRate && props.sampleRate > 0 ? props.sampleRate : 48000;
     const [hovered, setHovered] = useState(false);
     const [dragging, setDragging] = useState(false);
     const dragRef = useRef<{
@@ -267,11 +269,11 @@ function createC6MarkerWidget(spec: C6MarkerBindingSpec): React.FC<GuiWidgetProp
 
     const c6Params = readC6ParamsFromProps(props);
     const narrowMarkerEdge = isNarrowMarkerEdge(subComp);
-    const markerSig = JSON.stringify([c6Params, narrowMarkerEdge]);
+    const markerSig = JSON.stringify([c6Params, narrowMarkerEdge, sampleRate]);
     const [mx, my] = useMemo(
       () =>
         computeC6MarkerPoint(c6Params, spec.guiIdx, {
-          sampleRate: 48000,
+          sampleRate,
           minFreq: C6_MIN_FREQ,
           maxFreq: C6_MAX_FREQ,
           narrowMarkerEdge,

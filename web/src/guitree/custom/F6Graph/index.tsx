@@ -61,6 +61,7 @@ function shortsToCanvasPoints(pts: Array<[number, number]>, cw: number, ch: numb
  */
 export const F6GraphWidget: React.FC<GuiWidgetProps> = (props) => {
   const { controller, paramTable, resolveSprite, bypassed = false } = props;
+  const sampleRate = props.sampleRate && props.sampleRate > 0 ? props.sampleRate : 48000;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const bgSrc = controller.backgroundImages[0] ? resolveSprite(controller.backgroundImages[0]) : undefined;
@@ -100,7 +101,7 @@ export const F6GraphWidget: React.FC<GuiWidgetProps> = (props) => {
   const cw = Math.max(1, Math.round(da.w));
   const ch = Math.max(1, Math.round(da.h));
 
-  const stateSig = JSON.stringify([bands, hpfOn, hpfFreq, hpfSlopeIdx, lpfOn, lpfFreq, lpfSlopeIdx, bypassed]);
+  const stateSig = JSON.stringify([bands, hpfOn, hpfFreq, hpfSlopeIdx, lpfOn, lpfFreq, lpfSlopeIdx, bypassed, sampleRate]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -115,7 +116,7 @@ export const F6GraphWidget: React.FC<GuiWidgetProps> = (props) => {
         lpf: { enabled: lpfOn, freq: lpfFreq, slopeIdx: lpfSlopeIdx },
         bypassed,
       },
-      { sampleRate: 48000, minFreq, maxFreq },
+      { sampleRate, minFreq, maxFreq },
     );
 
     // 1. Native HPF (Band 7) & LPF (Band 8) translucent roll-off shadows

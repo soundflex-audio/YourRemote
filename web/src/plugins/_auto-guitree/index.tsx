@@ -12,6 +12,7 @@ import {
   usePluginParams,
   useWmsdStoreVersion,
 } from '../../wmsdClient';
+import { useMixerStore } from '../../stores/mixerStore';
 import { FallbackPageTablePanel, type PluginPanelProps } from '../_fallback-pagetable';
 import '../plugins.css';
 
@@ -38,6 +39,8 @@ export const AutoGuiTreePanel: React.FC<AutoGuiTreePanelProps> = ({
   onSwitchViewMode,
 }) => {
   const zipVersion = useZipAssetsVersion();
+  const systemSampleRate = useMixerStore((s) => s.systemHealth.sample_rate_hz);
+  const effectiveSampleRate = systemSampleRate > 0 ? systemSampleRate : 48000;
   const hookRes = usePluginParams(paramsOverride ? null : store, track, slot);
   const overrideVersion = useWmsdStoreVersion(paramsOverride ? store : null, track, slot);
   const storeVersion = paramsOverride ? overrideVersion : hookRes.version;
@@ -114,6 +117,7 @@ export const AutoGuiTreePanel: React.FC<AutoGuiTreePanelProps> = ({
           bundle={bundleEntry.name}
           subComp={effectiveSubcomp || undefined}
           bypassed={bypassed}
+          sampleRate={effectiveSampleRate}
           binding={binding}
           customWidgets={mergedCustomWidgets}
           scaleMode="fit"

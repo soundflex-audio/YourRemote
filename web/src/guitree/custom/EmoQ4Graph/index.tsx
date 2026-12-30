@@ -83,6 +83,7 @@ export const EmoQ4GraphWidget: React.FC<GuiWidgetProps> = (props) => {
   const cw = Math.max(1, Math.round(da.w));
   const ch = Math.max(1, Math.round(da.h));
 
+  const sampleRate = props.sampleRate && props.sampleRate > 0 ? props.sampleRate : 48000;
   const bandsSig = JSON.stringify([bandsL, bandsR]);
 
   useEffect(() => {
@@ -92,12 +93,12 @@ export const EmoQ4GraphWidget: React.FC<GuiWidgetProps> = (props) => {
     if (!ctx) return;
 
     if (isStereo && bandsR.length > 0) {
-      const ptsR = shortsToCanvasPoints(computeEmoQ4Curve(bandsR, 48000, minFreq, maxFreq), cw, ch);
+      const ptsR = shortsToCanvasPoints(computeEmoQ4Curve(bandsR, sampleRate, minFreq, maxFreq), cw, ch);
       drawLineStrip(ctx, ptsR, rightColor, rightWidth);
     }
-    const ptsL = shortsToCanvasPoints(computeEmoQ4Curve(bandsL, 48000, minFreq, maxFreq), cw, ch);
+    const ptsL = shortsToCanvasPoints(computeEmoQ4Curve(bandsL, sampleRate, minFreq, maxFreq), cw, ch);
     drawLineStrip(ctx, ptsL, leftColor, leftWidth);
-  }, [cw, ch, minFreq, maxFreq, isStereo, leftColor, leftWidth, rightColor, rightWidth, bandsSig]);
+  }, [cw, ch, sampleRate, minFreq, maxFreq, isStereo, leftColor, leftWidth, rightColor, rightWidth, bandsSig]);
 
   return (
     <GraphCanvasShell

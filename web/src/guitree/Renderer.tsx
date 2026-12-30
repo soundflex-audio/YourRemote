@@ -50,6 +50,8 @@ export interface WavesGUITreeRendererProps {
   subComp?: string;
   /** Whether the hosting plugin/module is currently bypassed */
   bypassed?: boolean;
+  /** Effective host/session sample rate in Hz (defaults to 48000 when unavailable) */
+  sampleRate?: number;
   binding: GuiTreeBinding;
   /** Pluggable overrides keyed by exact controller Name or `<Class Type="...">` */
   customWidgets?: CustomWidgetRegistry;
@@ -159,6 +161,7 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
   bundle,
   subComp,
   bypassed = false,
+  sampleRate = 48000,
   binding,
   customWidgets,
   parsedTree,
@@ -1373,6 +1376,7 @@ export const WavesGUITreeRenderer: React.FC<WavesGUITreeRendererProps> = ({
             scale={effectiveScale}
             subComp={subComp}
             bypassed={bypassed}
+            sampleRate={sampleRate}
             controllersByName={activeTree.controllersByName}
           />
         );

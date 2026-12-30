@@ -191,6 +191,7 @@ export const EmoD5EqGraphWidget: React.FC<GuiWidgetProps> = (props) => {
 
   const bgResId = controller.backgroundImages[0] ?? '200';
   const bgSrc = resolveSprite(bgResId);
+  const sampleRate = props.sampleRate && props.sampleRate > 0 ? props.sampleRate : 48000;
 
   const deesserOn = readParamBool(props, 'PARAM_DEESSER_ON', false);
   const deesserFreq = readParamRealWorld(props, 'PARAM_DEESSER_FREQ', 4490);
@@ -258,7 +259,7 @@ export const EmoD5EqGraphWidget: React.FC<GuiWidgetProps> = (props) => {
         deesserQ,
         deesserRangeDb,
       },
-      48000,
+      sampleRate,
     );
 
     // 1. Native purple-blue 0 dB baseline (`PARAM_DEESSER_GRAPH`)
@@ -298,6 +299,7 @@ export const EmoD5EqGraphWidget: React.FC<GuiWidgetProps> = (props) => {
   }, [
     cw,
     ch,
+    sampleRate,
     deesserOn,
     deesserFreq,
     deesserRangeDb,
@@ -734,6 +736,7 @@ export const EmoD5LimMarkerWidget: React.FC<GuiWidgetProps> = (props) => {
 
 /** EMO-D5 DeEsser frequency marker (`DeEsserMarker`). */
 export const EmoD5DeEsserMarkerWidget: React.FC<GuiWidgetProps> = (props) => {
+  const sampleRate = props.sampleRate && props.sampleRate > 0 ? props.sampleRate : 48000;
   const freqNorm = clamp01(props.binding.getValue('PARAM_DEESSER_FREQ'));
   const eqCurves = computeEmoD5Eq(
     {
@@ -751,7 +754,7 @@ export const EmoD5DeEsserMarkerWidget: React.FC<GuiWidgetProps> = (props) => {
       deesserQ: readParamRealWorld(props, 'PARAM_DEESSER_Q', Math.SQRT1_2),
       deesserRangeDb: readParamRealWorld(props, 'PARAM_DEESSER_RANGE', -6),
     },
-    48000,
+    sampleRate,
   );
   const idx = Math.max(0, Math.min(99, Math.trunc(freqNorm * 99 + 0.5)));
   const yShort = eqCurves.deesserRangeBottom[idx]?.[1] ?? 500;

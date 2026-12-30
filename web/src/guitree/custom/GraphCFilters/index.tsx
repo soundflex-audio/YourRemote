@@ -72,6 +72,7 @@ export const GraphCFiltersWidget: React.FC<GuiWidgetProps> = (props) => {
   const rightWidth = rightDc?.lineThickness ?? 1.5;
 
   const da = controller.drawArea && controller.drawArea.w > 0 ? controller.drawArea : controller.rect;
+  const sampleRate = props.sampleRate && props.sampleRate > 0 ? props.sampleRate : 48000;
   const cw = Math.max(1, Math.round(da.w));
   const ch = Math.max(1, Math.round(da.h));
 
@@ -92,7 +93,7 @@ export const GraphCFiltersWidget: React.FC<GuiWidgetProps> = (props) => {
             lpfFreq: lpfRFreq,
             lpfQ: lpfRQ,
           },
-          48000,
+          sampleRate,
           minFreq,
           maxFreq,
         ),
@@ -112,7 +113,7 @@ export const GraphCFiltersWidget: React.FC<GuiWidgetProps> = (props) => {
           lpfFreq: lpfLFreq,
           lpfQ: lpfLQ,
         },
-        48000,
+        sampleRate,
         minFreq,
         maxFreq,
       ),
@@ -123,6 +124,7 @@ export const GraphCFiltersWidget: React.FC<GuiWidgetProps> = (props) => {
   }, [
     cw,
     ch,
+    sampleRate,
     minFreq,
     maxFreq,
     isStereo,

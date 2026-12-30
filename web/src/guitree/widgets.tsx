@@ -77,6 +77,8 @@ export interface GuiWidgetProps {
   scale: number;
   subComp?: string;
   bypassed?: boolean;
+  /** Effective host/session sample rate in Hz (defaults to 48000 when unavailable). */
+  sampleRate?: number;
   controllersByName?: Map<string, GuiController>;
 }
 
