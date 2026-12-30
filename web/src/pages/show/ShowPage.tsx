@@ -149,6 +149,7 @@ export const ShowPage: React.FC<ShowPageProps> = ({
               <button
                 type="button"
                 className="lv1-show-cmd-btn"
+                disabled={scenes.current == null}
                 onClick={() => onOp({ op: 'store_scene' })}
               >
                 Store

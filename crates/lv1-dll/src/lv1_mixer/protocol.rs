@@ -972,6 +972,28 @@ pub(super) fn read_cur_scene_index(core: usize, api_get_param: usize) -> Option<
     }
 }
 
+pub(super) fn read_scene_count(core: usize, api_get_param: usize) -> Option<u16> {
+    let count = read_mixer_param_i32(core, api_get_param, 2)?;
+    if (0..=1000).contains(&count) {
+        Some(count as u16)
+    } else {
+        None
+    }
+}
+
+/// Map a 0-based `after_index` onto LV1's msg=1 insertion index (which inserts at `+0x40`, or appends on `-1`).
+pub(super) fn resolve_new_scene_insert_index(
+    after_index: Option<u16>,
+    scene_count: Option<u16>,
+) -> Option<u16> {
+    let after = after_index?;
+    let next = after.saturating_add(1);
+    match scene_count {
+        Some(count) if next >= count => None,
+        _ => Some(next),
+    }
+}
+
 pub(super) fn is_scene_locked(core: usize, api_get_param: usize) -> Result<bool, String> {
     read_mixer_param_i32(core, api_get_param, 0x7e8)
         .map(|v| v != 0)
@@ -3273,6 +3295,10 @@ mod tests {
         assert_eq!(read_i32_le(&new_cmd, 0x20), 1);
         assert_eq!(read_i32_le(&new_cmd, 0x40), 4);
         assert_eq!(&new_cmd[0x48..0x4E], b"Chorus");
+        assert_eq!(resolve_new_scene_insert_index(None, Some(0)), None);
+        assert_eq!(resolve_new_scene_insert_index(Some(0), Some(1)), None);
+        assert_eq!(resolve_new_scene_insert_index(Some(0), Some(3)), Some(1));
+        assert_eq!(resolve_new_scene_insert_index(Some(2), Some(3)), None);
 
         let dup_cmd = build_duplicate_scene_cmd(2, Some(5));
         assert_eq!(read_i32_le(&dup_cmd, 0x20), 6);

@@ -1131,6 +1131,18 @@ export function App() {
                 >
                   Store Scene
                 </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className="lv1-menu-item"
+                  onSelect={() =>
+                    handleOp({
+                      op: 'new_scene',
+                      after_index: scenes.current ?? null,
+                      name: `Scene ${scenes.list.length + 1}`,
+                    })
+                  }
+                >
+                  Store New Scene
+                </DropdownMenu.Item>
                 <DropdownMenu.Separator className="lv1-menu-sep" />
                 <div className="lv1-scene-list">
                   {scenes.list.length === 0 ? (

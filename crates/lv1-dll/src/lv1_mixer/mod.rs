@@ -15,7 +15,7 @@ mod native_abi;
 mod protocol;
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -222,6 +222,8 @@ struct BridgeQueues {
     plugin_scan_acc: BTreeSet<SessionPluginInfo>,
     plugin_scan_dirty: bool,
     plugin_scan_due: Instant,
+    delayed_resync_due: Option<Instant>,
+    pending_scene_recall: Option<u16>,
     scenes_dirty: bool,
     show_filters_dirty: bool,
     scope_scene_target: Option<u16>,
@@ -258,6 +260,7 @@ pub struct Lv1Bridge {
     wake_hwnd: AtomicUsize,
     wake_pending: AtomicBool,
     wake_init_tried: AtomicBool,
+    last_scene_dirty_raw: AtomicI32,
     log: fn(&str),
 }
 
@@ -298,6 +301,8 @@ impl Lv1Bridge {
                 plugin_scan_acc: BTreeSet::new(),
                 plugin_scan_dirty: false,
                 plugin_scan_due: Instant::now(),
+                delayed_resync_due: None,
+                pending_scene_recall: None,
                 scenes_dirty: false,
                 show_filters_dirty: false,
                 scope_scene_target: None,
@@ -325,6 +330,7 @@ impl Lv1Bridge {
             wake_hwnd: AtomicUsize::new(0),
             wake_pending: AtomicBool::new(false),
             wake_init_tried: AtomicBool::new(false),
+            last_scene_dirty_raw: AtomicI32::new(-1),
             log,
         }
     }
@@ -431,6 +437,7 @@ impl Lv1Bridge {
     }
 
     pub fn attach_host(&self, core: usize, api: [usize; 7], topology: &[TrackGroupInfo]) {
+        self.last_scene_dirty_raw.store(-1, Ordering::Release);
         let mut candidates = Vec::new();
         for &tt in STRIP_TRACK_TYPES {
             if let Some(group) = topology.iter().find(|g| g.track_type == tt as usize) {
@@ -472,6 +479,8 @@ impl Lv1Bridge {
             q.refresh_strip.clear();
             q.refresh_send.clear();
             q.sends_sync_queue.clear();
+            q.delayed_resync_due = None;
+            q.pending_scene_recall = None;
             q.scenes_dirty = false;
             q.spill_dirty = false;
             q.spill_dirty_delay = 0;
@@ -521,6 +530,8 @@ impl Lv1Bridge {
             q.sync_seen.clear();
             q.sync_in_progress = false;
             q.resync_pending = false;
+            q.delayed_resync_due = None;
+            q.pending_scene_recall = None;
             q.plugin_scan_dirty = false;
             q.plugin_scan_queue.clear();
             q.plugin_scan_acc.clear();
@@ -615,6 +626,29 @@ impl Lv1Bridge {
         }
     }
 
+    /// Ignore duplicate SceneDirty (param 9) notifications; LV1 emits param 9 periodically
+    /// even when the dirty flag has not changed.
+    pub fn on_scene_dirty_param(&self, pm: *const u8) {
+        if pm.is_null() || !win_safe::is_readable(pm, 0x34) {
+            return;
+        }
+        let val = unsafe { std::ptr::read_unaligned(pm.add(0x2c) as *const i32) };
+        if self.last_scene_dirty_raw.swap(val, Ordering::AcqRel) != val {
+            self.mark_scenes_dirty();
+        }
+    }
+
+    fn schedule_delayed_full_sync(&self, delay: Duration) {
+        let target = Instant::now() + delay;
+        if let Ok(mut q) = self.queues.lock() {
+            // Prefer the sooner deadline so LV1's param-1 change notification accelerates the fallback timer.
+            q.delayed_resync_due = Some(match q.delayed_resync_due {
+                Some(existing) => existing.min(target),
+                None => target,
+            });
+        }
+    }
+
     pub fn mark_show_filters_dirty(&self) {
         if let Ok(mut q) = self.queues.lock() {
             q.show_filters_dirty = true;
@@ -663,8 +697,17 @@ impl Lv1Bridge {
         if let Some((rev, scenes)) = self.store.set_current_scene(current) {
             self.emit_delta(rev, StatePatch::ScenesUpdated { scenes });
         }
-        if let Ok(mut q) = self.queues.lock() {
-            q.scenes_dirty = true;
+        let recall_in_flight = {
+            if let Ok(mut q) = self.queues.lock() {
+                q.scenes_dirty = true;
+                q.pending_scene_recall.is_some()
+            } else {
+                false
+            }
+        };
+        if !recall_in_flight {
+            // External console scene switch: schedule a fallback resync in case no scene-loaded broadcast arrives.
+            self.schedule_delayed_full_sync(Duration::from_millis(250));
         }
         self.mark_plugin_scan_dirty(Duration::from_millis(350));
     }
@@ -722,12 +765,37 @@ impl Lv1Bridge {
     /// Handles `0x3a` (WSSurfaceCustomLayersNamesCommand) for Mixer 1 (`src=0`) and Mixer 2 (`src=1`),
     /// and schedules debounced `0x3a` refresh when a view posts `msg 0` state updates.
     pub fn on_mixer_message(&self, msg_ptr: *const u8) {
-        if msg_ptr.is_null() || !win_safe::is_readable(msg_ptr, 0x460) {
+        if msg_ptr.is_null() || !win_safe::is_readable(msg_ptr, 0x28) {
             return;
         }
         let struct_type = unsafe { std::ptr::read_unaligned(msg_ptr.add(0x04) as *const u32) };
         let envelope_id = unsafe { std::ptr::read_unaligned(msg_ptr.add(0x24) as *const u32) };
-        if struct_type != 4 || envelope_id != 0xfbf {
+        if struct_type == 4 && envelope_id != 0xfbf {
+            let msg_id = unsafe { std::ptr::read_unaligned(msg_ptr.add(0x20) as *const u32) };
+            // LV1 emits (struct_type=4, msg_id=0, arg=1) immediately after LoadScene finishes applying state.
+            let scene_load_done = msg_id == 0 && envelope_id == 1 && {
+                if let Ok(mut q) = self.queues.lock() {
+                    if q.pending_scene_recall.take().is_some() {
+                        q.delayed_resync_due = None;
+                        q.scenes_dirty = true;
+                        q.spill_dirty = true;
+                        q.patch_dirty = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if scene_load_done {
+                self.enqueue_full_sync(false);
+                self.mark_plugin_scan_dirty(Duration::from_millis(200));
+                self.post_driver_wake();
+            }
+            return;
+        }
+        if struct_type != 4 || !win_safe::is_readable(msg_ptr, 0x460) {
             return;
         }
         let data = unsafe { std::ptr::read_unaligned(msg_ptr.add(0x448) as *const *const u8) };
@@ -1240,7 +1308,17 @@ impl Lv1Bridge {
         if initialized {
             let need_retry = {
                 let Ok(mut q) = self.queues.lock() else { return };
-                if q.sync_in_progress {
+                let delayed_due = q
+                    .delayed_resync_due
+                    .is_some_and(|due| Instant::now() >= due);
+                if delayed_due {
+                    q.delayed_resync_due = None;
+                    q.pending_scene_recall = None;
+                    q.scenes_dirty = true;
+                    q.spill_dirty = true;
+                    q.patch_dirty = true;
+                    true
+                } else if q.sync_in_progress {
                     false
                 } else if q.resync_pending {
                     q.resync_pending = false;
@@ -1267,11 +1345,12 @@ impl Lv1Bridge {
             }
         }
 
-        // 5. Incrementally read strip state (10 strips per tick so LV1 UI stays silky smooth).
+        // 5. Incrementally read strip state within a soft 12ms per-tick budget (capped at 32 strips)
+        //    so post-recall full sync finishes in a few ticks without stalling LV1's UI thread.
         let (sync_batch, log_first_probe) = {
             let Ok(mut q) = self.queues.lock() else { return };
             let mut batch = Vec::new();
-            for _ in 0..10 {
+            for _ in 0..32 {
                 if let Some(id) = q.sync_queue.pop_front() {
                     batch.push(id);
                 } else {
@@ -1286,8 +1365,14 @@ impl Lv1Bridge {
         };
 
         if !sync_batch.is_empty() {
+            let batch_start = Instant::now();
             let mut seen_in_batch = Vec::new();
+            let mut leftover = Vec::new();
             for (idx, id) in sync_batch.into_iter().enumerate() {
+                if idx >= 10 && batch_start.elapsed() >= Duration::from_millis(12) {
+                    leftover.push(id);
+                    continue;
+                }
                 if log_first_probe && idx == 0 {
                     let name_dbg = call_ctl_get_name_debug(core, api_get, id);
                     let fader_dbg = call_ctl_get(core, api_get, id, 7, 0, 3);
@@ -1309,6 +1394,13 @@ impl Lv1Bridge {
                     }
                     self.store.upsert_strip(strip);
                     seen_in_batch.push(id);
+                }
+            }
+            if !leftover.is_empty() {
+                if let Ok(mut q) = self.queues.lock() {
+                    for id in leftover.into_iter().rev() {
+                        q.sync_queue.push_front(id);
+                    }
                 }
             }
 
@@ -1697,7 +1789,20 @@ impl Lv1Bridge {
             return;
         }
         let mut list = read_scene_list(core, api_get_param);
-        let current = read_cur_scene_index(core, api_get_param);
+        // Preserve optimistic target index while LV1's async LoadScene is still in flight.
+        let recall_in_flight = self
+            .queues
+            .lock()
+            .is_ok_and(|q| q.pending_scene_recall.is_some());
+        let current = if recall_in_flight {
+            self.store
+                .full_snapshot()
+                .scenes
+                .current
+                .or_else(|| read_cur_scene_index(core, api_get_param))
+        } else {
+            read_cur_scene_index(core, api_get_param)
+        };
         let hot_list = protocol::read_hot_scenes(core, api_get_param);
         let dirty = protocol::read_i32_param(core, api_get_param, 9)
             .map(|v| v != 0)
@@ -2006,13 +2111,14 @@ impl Lv1Bridge {
                 if rc != 0 {
                     return Err(format!("LV1 RecallScene({index}) failed (rc={rc})"));
                 }
-                let (_, patches) = self.store.apply_op(op)?;
                 if let Ok(mut q) = self.queues.lock() {
-                    q.scenes_dirty = true;
-                    q.spill_dirty = true;
-                    q.patch_dirty = true;
+                    q.pending_scene_recall = Some(index);
                 }
-                self.enqueue_full_sync(false);
+                let (_, patches) = self.store.apply_op(op)?;
+                // Triggered primarily by LV1's (type=4, msg_id=0, arg=1) broadcast in on_mixer_message;
+                // keep a 500ms fallback timer if a no-op recall omits that broadcast.
+                self.schedule_delayed_full_sync(Duration::from_millis(500));
+                self.mark_plugin_scan_dirty(Duration::from_millis(550));
                 return Ok(patches);
             }
             MixerOp::StoreScene => {
@@ -2031,7 +2137,8 @@ impl Lv1Bridge {
                 if let Ok(mut q) = self.queues.lock() {
                     q.scenes_dirty = true;
                 }
-                let (_, patches) = self.store.apply_op(&MixerOp::RecallScene { index: cur })?;
+                let _ = self.store.set_current_scene(Some(cur));
+                let (_, patches) = self.store.apply_op(op)?;
                 self.mark_plugin_scan_dirty(Duration::from_millis(350));
                 return Ok(patches);
             }
@@ -2191,12 +2298,40 @@ impl Lv1Bridge {
                 if api[6] == 0 {
                     return Err("LV1 SendMixerMessage API unavailable".into());
                 }
-                let rc = protocol::send_new_scene(core, api[6], *after_index, name);
+                if is_scene_locked(core, api[5])? {
+                    return Err("LV1 scenes are locked".into());
+                }
+                let clean = name.trim();
+                if clean.is_empty() {
+                    return Err("Scene name cannot be empty".into());
+                }
+                let count_before = protocol::read_scene_count(core, api[5]);
+                let insert_index =
+                    protocol::resolve_new_scene_insert_index(*after_index, count_before);
+                let rc = protocol::send_new_scene(core, api[6], insert_index, clean);
                 if rc != 0 {
                     return Err(format!("LV1 NewScene failed (rc={rc})"));
                 }
+                let post_cur = read_cur_scene_index(core, api[5]);
+                let new_cur = insert_index
+                    .or(count_before)
+                    .or(post_cur)
+                    .ok_or_else(|| "LV1 NewScene did not select a scene".to_string())?;
+                if post_cur != Some(new_cur) {
+                    (self.log)(&format!(
+                        "NewScene target/param1 mismatch: target={new_cur}, post_cur={post_cur:?}, count_before={count_before:?}, insert_index={insert_index:?}"
+                    ));
+                }
+                // msg=1 only inserts metadata and updates the active index; snapshot current mixer state explicitly.
+                let store_rc = send_store_snapshot(core, api[6], new_cur);
+                if store_rc != 0 {
+                    return Err(format!(
+                        "LV1 NewScene created scene {new_cur}, but StoreSnapshot failed (rc={store_rc})"
+                    ));
+                }
                 let (_, patches) = self.store.apply_op(op)?;
                 self.mark_scenes_dirty();
+                self.mark_plugin_scan_dirty(Duration::from_millis(350));
                 return Ok(patches);
             }
             MixerOp::RenameScene { index, name } => {
