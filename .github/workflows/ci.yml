@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-dll:
+    name: Build YourRemote_Control.dll (windows-x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Typecheck web UI
+        run: pnpm --dir web run typecheck
+
+      - name: Run web unit tests
+        run: pnpm --dir web run test
+
+      # Builds web/dist/index.html, which crates/server embeds via include_str!
+      - name: Build web UI
+        run: pnpm --dir web run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
+
+      # Default features embed the web UI directly for a standalone single-file DLL
+      - name: Build release DLL
+        run: cargo build --release --locked -p yourremote-lv1-dll
+
+      - name: Stage DLL and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = 'target/release/YourRemote_Control.dll'
+          if (-not (Test-Path $dll)) {
+            throw "Expected DLL not found at $dll"
+          }
+          New-Item -ItemType Directory -Force -Path 'dist-ci' | Out-Null
+          Copy-Item -Force $dll 'dist-ci/YourRemote_Control.dll'
+          $hash = (Get-FileHash -Algorithm SHA256 'dist-ci/YourRemote_Control.dll').Hash.ToLowerInvariant()
+          "$hash  YourRemote_Control.dll" | Set-Content -Encoding ascii -NoNewline 'dist-ci/YourRemote_Control.dll.sha256'
+          "`n" | Add-Content -Encoding ascii -NoNewline 'dist-ci/YourRemote_Control.dll.sha256'
+          Get-Item 'dist-ci/*' | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload DLL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YourRemote_Control-windows-x64
+          path: dist-ci/
+          if-no-files-found: error
